@@ -1144,8 +1144,6 @@ pub struct Session {
     /// `RINGO_NATIVE_TOOLS=strict`: and nothing else for files and commands. Claude is started without its built-in
     /// tools and Codex without its shell and with a sandbox its own edits cannot leave a mark in.
     pub native_strict: bool,
-    /// The turn being started is a schedule's (`launch_scheduled_agent`).
-    starting_scheduled: bool,
     /// True when this `Session` is running a closed-Ringo scheduled turn (`ringo schedule run`): bare env, no secrets.
     pub scheduled_closed: bool,
     /// Snapshotted `PATH` for a closed-Ringo scheduled turn (5.5 bare env).
@@ -2035,7 +2033,6 @@ impl Session {
             native_choice,
             native_strict,
             native_cli,
-            starting_scheduled: false,
             scheduled_closed: false,
             scheduled_path: None,
             background: Vec::new(),
@@ -3591,7 +3588,7 @@ impl Session {
             undone: false,
             elsewhere: Default::default(),
             asks: VecDeque::new(),
-            scheduled: self.starting_scheduled || self.scheduled_closed,
+            scheduled: self.scheduled_closed,
             #[cfg(unix)]
             secret_broker: None,
             lane: None,
@@ -3695,7 +3692,8 @@ impl Session {
         Ok(id)
     }
 
-    /// Launch a turn started by a schedule: clamped to `mode` (never `full`) and marked `scheduled` so secrets are refused.
+    /// Launch a turn started by a schedule: clamped to `mode` (never `full`) and marked `scheduled` before command
+    /// preparation so no `SecretBroker` or `--secret-socket` is ever created for it.
     pub fn launch_scheduled_agent(
         &mut self,
         agent: Agent,
@@ -3705,9 +3703,7 @@ impl Session {
     ) -> Result<usize, String> {
         let saved = self.mode;
         self.mode = schedules::ScheduleMode::from_session(mode).to_session();
-        self.starting_scheduled = true;
-        let launched = self.launch_agent(agent, write, prompt);
-        self.starting_scheduled = false;
+        let launched = self.launch_turn(agent, write, prompt, None, By::Scheduled);
         self.mode = saved;
         launched
     }
@@ -3843,7 +3839,7 @@ impl Session {
             self.thread_models.insert(agent, effective_model);
         }
         let kind = Kind::Agent { agent, write };
-        let (owners, mut going_on) = (matches!(by, By::Owner), None);
+        let (owners, mut going_on) = (matches!(by, By::Owner | By::Scheduled), None);
         // Peer questions and generated prompts can also use By::Owner. Only
         // text captured at the owner's input may open a path for this session.
         if owners
@@ -3855,6 +3851,11 @@ impl Session {
         let mut followup_wt: Option<PathBuf> = None;
         let id = match by {
             By::Owner => self.new_job(kind, prompt)?,
+            By::Scheduled => {
+                let id = self.new_job(kind, prompt)?;
+                self.jobs[id - 1].scheduled = true;
+                id
+            }
             By::Handoff(from) => {
                 let id = self.new_job(kind, prompt)?;
                 self.jobs[id - 1].handoff_from = Some(from);
@@ -10482,8 +10483,9 @@ sleep 10 & wait $!"#;
         s.max_jobs = 4;
         let agent = Agent::from_name("claude").unwrap();
         let mut turn = |started: Mode, scheduled: bool, boxed: bool| {
-            (s.mode, s.starting_scheduled) = (started, scheduled);
+            s.mode = started;
             let id = s.new_job(Kind::Agent { agent, write: false }, "x").unwrap();
+            s.jobs[id - 1].scheduled = scheduled;
             let file = s.dir.join(format!("access-{id}.json"));
             s.jobs[id - 1].leave = Some(Leave {
                 file,
@@ -10495,7 +10497,6 @@ sleep 10 & wait $!"#;
         };
         let (planned, owners) = (turn(Mode::Ask, true, true), turn(Mode::Ask, false, true));
         let (planned_read, planned_auto) = (turn(Mode::Read, true, true), turn(Mode::Auto, true, true));
-        s.starting_scheduled = false;
         // the owner widens the shell's mode while they run
         for wider in [Mode::Auto, Mode::Full] {
             s.mode = wider;
@@ -10516,8 +10517,8 @@ sleep 10 & wait $!"#;
         (s.native_strict, s.native_tools, s.mode) = (true, true, Mode::Ask);
         let agent = Agent::from_name("claude").unwrap();
         let mut asked = |boxed: bool, scheduled: bool| {
-            s.starting_scheduled = scheduled;
             let id = s.new_job(Kind::Agent { agent, write: false }, "x").unwrap();
+            s.jobs[id - 1].scheduled = scheduled;
             let state = s.dir.join(format!("secret-{id}"));
             fs::create_dir_all(&state).unwrap();
             s.jobs[id - 1].judged = true;
@@ -13193,6 +13194,35 @@ mod release_home_tests {
         std::fs::write(dir.join("ringo.py"), "").unwrap();
         assert_eq!(super::release_home(Some(&exe), &dir, "commit"), dir);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scheduled_open_shell_turn_never_spawns_secret_broker() {
+        use super::*;
+        let root = std::env::temp_dir().join(format!("ringo-sched-broker-{}", task::request_id()));
+        let repo = root.join("repo");
+        let state = root.join("state");
+        let home = root.join("home");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let mut s = Session::with_state_home(&repo, &state, &home).unwrap();
+        s.native_tools = true;
+        s.native_strict = true;
+        s.mode = Mode::Ask;
+        let agent = Agent::from_name("claude").unwrap();
+        s.programs.insert(agent, PathBuf::from("/usr/bin/true"));
+        let id = s
+            .launch_scheduled_agent(agent, false, "check status", Mode::Ask)
+            .unwrap();
+        let job = &s.jobs[id - 1];
+        assert!(job.scheduled, "scheduled flag must be set before command preparation");
+        assert!(
+            job.secret_broker.is_none(),
+            "open-shell scheduled turn must never start SecretBroker or bind secret.sock"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
 

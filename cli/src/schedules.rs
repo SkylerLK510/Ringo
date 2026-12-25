@@ -33,6 +33,8 @@ pub const DEFAULT_CLOSED_TIMEOUT_SECS: u64 = 30 * 60;
 pub const SCHEDULES_FILE: &str = "schedules.json";
 /// File name storing the result of the latest `/schedule check`.
 pub const CHECK_FILE: &str = "schedule-check.json";
+/// macOS launchd job label for Ringo's single per-user schedule timer.
+pub const LAUNCHD_LABEL: &str = "com.ringo.schedule";
 
 /// Calendar date + clock minute in local wall time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1279,9 +1281,6 @@ impl TimerBackend {
     }
 }
 
-/// launchd's name for the one timer entry.
-const LAUNCHD_LABEL: &str = "com.ringo.schedule";
-
 /// Rendered OS timer file(s) to show the owner before consent and to write once agreed.
 pub fn render_timer_files(
     backend: TimerBackend,
@@ -1325,6 +1324,7 @@ pub fn render_timer_files(
                      <key>Minute</key><integer>{}</integer>\n\
                    </dict>\n\
                    <key>RunAtLoad</key><false/>\n\
+                   <key>AbandonProcessGroup</key><true/>\n\
                  </dict>\n\
                  </plist>\n",
                 dt.month, dt.day, dt.hour, dt.minute
@@ -1812,6 +1812,17 @@ pub struct ClosedRun<'a> {
     pub by_timer: bool,
 }
 
+/// How far back a limit still counts: the longest, a week's, and a day more.
+const LIMIT_MEMORY_SECS: u64 = 8 * 86_400;
+
+/// Whether the usage log's last limit for `agent_name` has not started over yet.
+pub fn is_agent_exhausted_at(state_root: &Path, agent_name: &str, now_unix: u64) -> bool {
+    let ledger = crate::usage_ledger::JsonlUsageLedger::new(state_root.join("usage.jsonl"));
+    crate::usage_ledger::limits_hit_since(&ledger, LIMIT_MEMORY_SECS)
+        .into_iter()
+        .any(|(agent, _kind, _at, resets_at)| agent == agent_name && resets_at.is_some_and(|r| r > now_unix))
+}
+
 /// Entry point invoked by the OS timer (`ringo schedule run`): runs due schedules whose folder has no open shell,
 /// one a start, always using a detached worktree copy for editing turns, declining any permission prompt, timing out after
 /// `closed_timeout_secs`, sending a sanitized desktop notification, re-arming the single timer, and exiting.
@@ -1839,7 +1850,7 @@ pub fn run_due_closed(run: &ClosedRun<'_>) -> Result<String, String> {
             now,
             pid,
         },
-        |_| false,
+        |agent_name| is_agent_exhausted_at(state_root, agent_name, now.max(0) as u64),
         |repo| is_shell_open(state_root, repo),
         |pid| runner_alive(state_root, pid),
     )?;
@@ -2408,7 +2419,7 @@ mod tests {
         let st = load_store(&dir).unwrap();
         assert_eq!(st.schedules[0].status, ScheduleStatus::Stopped);
 
-        // Render macOS and Linux timer files without any secrets
+        // Render macOS and Linux timer files without any secrets, including AbandonProcessGroup for launchd re-arming.
         let mac = render_timer_files(
             TimerBackend::Launchd,
             Path::new("/Users/me"),
@@ -2419,6 +2430,11 @@ mod tests {
         );
         assert_eq!(mac.len(), 1);
         assert!(mac[0].1.contains("com.ringo.schedule") && mac[0].1.contains("<string>run</string>"));
+        assert!(
+            mac[0].1.contains("<key>AbandonProcessGroup</key><true/>"),
+            "launchd plist must keep AbandonProcessGroup=true so detached re-arm survives job exit: {}",
+            mac[0].1
+        );
         let linux = render_timer_files(
             TimerBackend::SystemdUser,
             Path::new("/home/me"),
@@ -2608,6 +2624,83 @@ mod tests {
             unit.contains(r#"ExecStart="/home/me/100%%/a \"b\"/ringo" schedule run"#),
             "{unit}"
         );
+    }
+
+    #[test]
+    fn closed_exhaustion_check_skips_active_limit_without_burning_failures() {
+        use crate::usage_ledger::UsageWriter;
+        let dir = std::env::temp_dir().join(format!("ringo-sched-exhaust-{}", crate::task::request_id()));
+        let repo = dir.join("proj");
+        fs::create_dir_all(&repo).unwrap();
+        let now = crate::limits::unix_now();
+        let ledger = crate::usage_ledger::JsonlUsageLedger::new(dir.join("usage.jsonl"));
+        assert!(ledger.append(&serde_json::json!({
+            "at": now.saturating_sub(60),
+            "agent": "claude",
+            "limit": { "kind": "5h", "resets_at": now + 3600 }
+        })));
+        assert!(ledger.append(&serde_json::json!({
+            "at": now.saturating_sub(120),
+            "agent": "codex",
+            "limit": { "kind": "5h", "resets_at": now.saturating_sub(60) }
+        })));
+
+        assert!(is_agent_exhausted_at(&dir, "claude", now));
+        assert!(!is_agent_exhausted_at(&dir, "codex", now));
+        assert!(!is_agent_exhausted_at(&dir, "agy", now));
+
+        let tz = FakeDstTz;
+        let now_i = now as i64;
+        add_schedule(
+            &dir,
+            Schedule {
+                id: 0,
+                repo: repo.clone(),
+                agent: "claude".into(),
+                text: "check status".into(),
+                cadence: Cadence::EverySecs { secs: 600 },
+                mode: ScheduleMode::Read,
+                status: ScheduleStatus::Active,
+                created_at: now_i - 1200,
+                due_at: now_i - 60,
+                max_runs: 5,
+                ends_at: Some(now_i + 86_400),
+                runs_started: 0,
+                runs_finished: 0,
+                skipped: 0,
+                consecutive_failures: 0,
+                tokens_used: None,
+                tokens_partial: false,
+                last_fired_at: None,
+                last_note: None,
+                running_pid: None,
+                last_late: false,
+                saved_path: None,
+                agent_paths: BTreeMap::new(),
+                closed_timeout_secs: DEFAULT_CLOSED_TIMEOUT_SECS,
+            },
+        )
+        .unwrap();
+
+        let claimed = claim_next_due(
+            &dir,
+            ClaimRequest {
+                repo_filter: None,
+                tz: &tz,
+                now: now_i,
+                pid: 4242,
+            },
+            |name| is_agent_exhausted_at(&dir, name, now),
+            |_| false,
+            |_| false,
+        )
+        .unwrap();
+        assert!(claimed.is_empty(), "exhausted agent must not be claimed");
+        let store = load_store(&dir).unwrap();
+        assert_eq!(store.schedules[0].skipped, 1);
+        assert_eq!(store.schedules[0].consecutive_failures, 0);
+        assert_eq!(store.schedules[0].status, ScheduleStatus::Active);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
