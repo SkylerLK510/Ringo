@@ -330,6 +330,7 @@ Not covered:
 | `type [@N] TEXT`, `type [@N] <<END` | [Types](#typing-into-a-program) into what `start` or `term` runs |
 | `term COMMAND`, `press [@N] KEY...` | The same in a real terminal, with any key |
 | `run! COMMAND`, `start! COMMAND`, `term! COMMAND` | The same outside [Ringo's sandbox](#ringos-sandbox), once you say yes |
+| `run --secret NAME: COMMAND` | [One command with a secret](#a-command-with-a-secret) that you type and the agent never sees |
 | `agent TASK`, `agent! TASK`, `agent @NAME TASK`, `agent @N TASK` | [Helpers](#helpers), not with `additive` |
 | `more` | Prints the steps that the short description leaves out |
 
@@ -341,6 +342,24 @@ inside a function) and Rattle (`.rt`, read by the rules for Rust, whose syntax i
 
 The parser also accepts what models already write: `*** Begin Patch` envelopes, unified diffs, SEARCH/REPLACE blocks,
 and `cat`, `rg`, `grep` and `sed -n 10,20p` as steps.
+
+## A command with a secret
+
+`run --secret NAME [--why TEXT]: COMMAND` asks you for a password or token for that one command. Ringo runs the command,
+not the agent. You see the name, the reason, whether the command has the network, and the whole command, and type or paste
+the value into a hidden box, or name where it is: `op://vault/item/field` (1Password's `op`) or
+`keychain:SERVICE/ACCOUNT` (macOS).
+
+- The value goes in on the command's input where the program reads it there (`sudo -S`, `--password-stdin`), else as the
+  variable `NAME`. It is never an argument, and Ringo writes it nowhere.
+- Where `sudo` is set up to ask for no password, it leaves the password for the program it starts: `sudo -S tee FILE`
+  would then write it to `FILE`.
+- It is taken out of the output as it is, in base64 (also as a part of something longer, such as `curl -v` shows) and in
+  URL form. A command that changes it in another way, saves it to a file or sends it on is not stopped from doing so: that
+  is what the yes is about, and it is asked for each time, in full access too.
+- It has to be the only step of its call. Read mode, helpers, questions from other agents and schedules cannot ask.
+- Refused: values under 6 characters, commands that sign in to a model provider, and an API key for a model program.
+- It needs a turn whose commands you are asked about, on macOS or Linux.
 
 ## What it promises
 

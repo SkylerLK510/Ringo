@@ -13,6 +13,8 @@ const A_TURN: usize = 20;
 /// Who a turn is started for.
 pub(super) enum By {
     Owner,
+    /// Started by a schedule: clamped mode, never allowed to ask for secrets.
+    Scheduled,
     /// Another agent's turn, which handed its work on.
     Handoff(usize),
     /// A turn that wants a report.

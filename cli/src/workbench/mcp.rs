@@ -18,6 +18,8 @@ pub struct Offer<'a> {
     pub keep: bool,
     /// Commands run in Ringo's sandbox, and the owner can be asked to let one out.
     pub leave: bool,
+    /// `run --secret NAME: COMMAND` can be put to the owner's hidden box in this interactive shell turn.
+    pub secret: bool,
     /// Agents that take tasks, the one that asks first.
     pub helpers: &'a [String],
     /// The agent has file tools and a shell of its own beside this one.
@@ -34,6 +36,7 @@ pub fn steps(offer: Offer) -> String {
         run,
         keep,
         leave,
+        secret,
         helpers,
         ..
     } = offer;
@@ -76,6 +79,11 @@ pub fn steps(offer: Offer) -> String {
     }
     if leave {
         out.push_str("run! COMMAND          outside the sandbox, once the owner says yes; also start! and term!\n");
+    }
+    if secret {
+        out.push_str(
+            "run --secret NAME: COMMAND    Ringo asks the owner in a hidden box, runs it itself, and hides the value from output\n",
+        );
     }
     if let [_, others @ ..] = helpers {
         out.push_str(
@@ -136,9 +144,9 @@ fn core(offer: Offer) -> String {
     }
     out.push_str(match (run, helpers.is_empty()) {
         (true, false) => {
-            "more                  the other steps: background commands, terminals, saved output, PDFs, helpers that edit or are other models\n"
+            "more                  the other steps: background commands, terminals, saved output, PDFs, a command with a password, helpers that edit or are other models\n"
         }
-        (true, true) => "more                  the other steps: background commands, terminals, saved output, PDFs\n",
+        (true, true) => "more                  the other steps: background commands, terminals, saved output, PDFs, a command with a password\n",
         _ => "more                  the other steps\n",
     });
     out.push_str(if write {

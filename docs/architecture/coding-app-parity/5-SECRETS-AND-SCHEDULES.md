@@ -3,7 +3,7 @@
 Before: [more agents and one MCP list](4-MORE-AGENTS-AND-MCP.md) · [Back to the plan](../CODING-APP-PARITY-PLAN.md) ·
 Next: [other machines and other clients](6-REMOTE-AND-CLIENTS.md)
 
-**Status:** not built. **Needs:** 2.1 (alerts) and 3.1 (an answer names its question). 5.5 needs 1.1 too. The two halves do
+**Status:** built, except the parts under [Not built yet](#not-built-yet). **Needs:** 2.1 (alerts) and 3.1 (an answer names its question). 5.5 needs 1.1 too. The two halves do
 not need each other.
 
 **Goal:** an agent can use a password without ever seeing it, and work can start later, also with Ringo
@@ -130,6 +130,17 @@ None of them wakes a sleeping machine. Only the macOS line on sleep and the Linu
 systems' own manuals. The rest needs a real try.
 
 Not here: a web address that others call to start work. It would open a port and take orders from outside.
+
+## Not built yet
+
+- With Ringo closed on Windows: Task Scheduler was not tried, so `/schedule closed on` says that Ringo has to be open.
+  `run --secret` needs a Unix socket, so it is not there either.
+- An agent cannot suggest a schedule. The owner makes each one.
+- MCP servers cannot name a password manager's reference yet; that waits for 4.3.
+- A closed run knows that a plan is used up from the usage log. When the log has nothing about it, the run finds out
+  itself and is then counted as skipped.
+- The macOS timer was tried for real, with a stand-in agent: it set itself again between two runs and was gone after the
+  last. Sleep past a due time, the Linux timer, `op` and a live keychain were not.
 
 ## Tests
 

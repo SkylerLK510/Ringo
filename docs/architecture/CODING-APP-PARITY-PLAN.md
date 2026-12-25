@@ -1,6 +1,6 @@
 # Coding app parity plan
 
-**Status:** 24 December 2026. Files 1 and 2 are built, the rest is a plan. Every claim about Ringo was checked against
+**Status:** 24 December 2026. Files 1, 2 and 5 are built, the rest is a plan. Every claim about Ringo was checked against
 `main` at `a669e01`, before either was built. What other coding apps offer comes from the earlier draft and was not checked again.
 
 The aim is for Ringo to cover the whole of a coding day, as T3 Code, Cursor, the Codex app and Claude Code Desktop do,
@@ -30,8 +30,8 @@ at, agreeing on a plan) and after it (reviewing part of a change, getting it to 
 | **`/env` does not run anything remotely** | It saves SSH, Docker and cloud targets and tells the agent about them | Running a turn there |
 | **Only Claude, Codex and agy have real adapters** | Grok and added agents give plain text, with no usage and no permission prompts | An [Agent Client Protocol](https://agentclientprotocol.com/) adapter |
 | **MCP servers are managed elsewhere** | `/connect` pauses known services and the web | Adding or removing a server once for every agent |
-| **An agent cannot use a password safely** | API keys are taken out of every agent's environment | A way for Ringo to run a command with a secret that the agent never sees |
-| **No timed work** | Vendors' scheduling tools are turned off | A schedule Ringo owns, which also runs with Ringo closed |
+| **An agent cannot use a password safely** | API keys are taken out of every agent's environment | **Built** (file 5): a way for Ringo to run a command with a secret that the agent never sees |
+| **No timed work** | Vendors' scheduling tools are turned off | **Built** (file 5): a schedule Ringo owns, which also runs with Ringo closed |
 | **Someone with only an API key cannot use the shell** | Keys are removed, and an agent signed in with one is turned away | A choice for each agent to bill an API key, off until the owner turns it on |
 | **No other program can join a conversation** | One shell, in one terminal | A protocol for other clients |
 

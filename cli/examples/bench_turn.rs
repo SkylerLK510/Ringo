@@ -28,14 +28,14 @@ fn main() -> Result<(), String> {
     let mut timeout = false;
     while s.job(id)?.running() {
         s.pump();
-        while let Some((pending, _)) = s.pending() {
-            let p = s.pending().map(|(_, p)| p.clone()).unwrap();
+        while let Some((pending, p)) = s.pending() {
+            let p = p.clone();
             if env::var_os("BENCH_APPROVE").is_some() && !s.always_asks(&p) {
-                s.decide(pending, Decision::Session)?;
+                s.decide(pending, &p.id, Decision::Session)?;
                 approved += 1;
                 continue;
             }
-            s.decide(pending, Decision::Deny)?;
+            s.decide(pending, &p.id, Decision::Deny)?;
             denied += 1;
         }
         if s.job(id)?.running() && s.job(id)?.age() >= limit {

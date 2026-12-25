@@ -30,6 +30,7 @@ Subscriptions, access & updates:
   ringo connect             manage connected services (GitHub, Git, ClickUp...) and web access (yes/no)
   ringo env                 manage workspace targets for prompt context (--json, add, probe)
   ringo doctor | status     check connected subscriptions, billing hygiene, Python/git & limits (--json, --limits, --compliance)
+  ringo schedule ...        list, drop, run, or manage closed-Ringo schedules (refused under RINGO_CHILD)
   ringo update              check and apply updates for Ringo, connected agents & pipelines (--check, --json, --auto on|off)
 
 Pipelines:
@@ -66,6 +67,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "workspace",
     "doctor",
     "status",
+    "schedule",
     "update",
     "review",
     "design",
@@ -188,6 +190,11 @@ fn main() -> ExitCode {
         Some("connect") => connect::run_cli(&args[1..]),
         Some("env" | "workspace") => run_env_cli(&args[1..]),
         Some("doctor" | "status") => doctor::run_cli(&args[1..]),
+        Some("schedule") => {
+            let rest: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            let access = connect::AccessConfig::load();
+            ExitCode::from(ringo_cli::schedules::run_cli(&rest, access.web_access, access.paused_keywords()) as u8)
+        }
         Some("update") => updates::run_cli(&args[1..]),
         Some("-V" | "--version" | "version") => {
             match &ringo_cli::COMMIT[..ringo_cli::COMMIT.len().min(7)] {
