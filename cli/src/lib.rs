@@ -7,6 +7,7 @@ mod agent_command;
 pub mod awake;
 mod background;
 pub mod base_prompt;
+pub mod billing;
 pub mod blackboard_lock;
 pub mod compaction_hooks;
 pub mod context_policy;
@@ -25,6 +26,7 @@ pub mod imports;
 pub mod interface_digest;
 pub mod limits;
 pub mod local_agent;
+pub mod mcp_list;
 pub mod orchestrate;
 mod outside;
 pub mod parse;
@@ -289,6 +291,7 @@ fn rebuilds_prompt(program: &std::ffi::OsStr) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    agent_env(&mut ask);
     let Ok(mut child) = ask.spawn() else { return false };
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut pause = Duration::from_millis(2);
@@ -531,6 +534,10 @@ pub struct Job {
     pub undone: bool,
     /// The places outside the project that the turn was let into; at its end, those it changed (`outside`).
     elsewhere: outside::Places,
+    /// The servers of `/mcp` this turn was given, by name.
+    pub servers: Vec<String>,
+    /// The account whose API key this turn bills (`/billing`); None for the plan.
+    pub billed: Option<&'static str>,
     /// True when this turn was launched by a schedule (open shell or closed-Ringo): cannot ask for secrets.
     pub scheduled: bool,
     /// Single-use in-memory secret command runner for this turn (Unix only; dropped/zeroized on cancel or exit).
@@ -741,6 +748,17 @@ impl Job {
         self.tokens.total() + self.live.total()
     }
 
+    /// Whether the turn's agent ran and its protocol told no count: what it used is unknown, which is not zero.
+    pub fn tokens_unknown(&self) -> bool {
+        let silent = matches!(self.kind, Kind::Agent { agent, .. }
+            if agent.spec().adapter.protocol().usage_coverage() == routing::UsageCoverage::Unknown);
+        silent && self.pid.is_some() && self.tokens_so_far() == 0
+    }
+
+    fn speaks_acp(&self) -> bool {
+        matches!(self.kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Acp)
+    }
+
     pub fn running(&self) -> bool {
         self.status == Status::Running
     }
@@ -859,7 +877,7 @@ fn step_poll_key(step: &str) -> Option<String> {
 
 /// Codex's retries as the output thread sees them (since when, the last error), shared with the runner so a turn
 /// that keeps retrying and then goes quiet is still stopped (`Session::check_retry_stalls`); `stalled` is the message
-/// the output thread ends the job with.
+/// the output thread ends the job with. Of an ACP agent, since when it has been starting.
 #[derive(Default)]
 pub(crate) struct RetryWatch {
     pub(crate) since: Option<Instant>,
@@ -882,6 +900,22 @@ impl RetryWatch {
         }
         clock
     }
+}
+
+/// How long an ACP agent has to act on what it was told (a cancel, its closed input) before it is stopped.
+const ACP_GRACE: Duration = Duration::from_secs(2);
+
+/// Stops an agent's process group after `ACP_GRACE`, unless it has ended by then: its pid is then no longer its own.
+/// `stopped` says afterwards that the end was Ringo's doing.
+fn stop_later(watch: Arc<Mutex<RetryWatch>>, pid: u32, stopped: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        thread::sleep(ACP_GRACE);
+        let watch = watch.lock().unwrap_or_else(|e| e.into_inner());
+        if !watch.done {
+            stopped.store(true, Ordering::SeqCst);
+            stop_group(pid, Duration::from_secs(1), false);
+        }
+    });
 }
 
 /// How many of the owner's lines went to a running turn, and whether its stdin has closed: the sender and the reader
@@ -1033,6 +1067,9 @@ pub struct Session {
     start: usize,
     /// The running total each resumable conversation last reported, by agent and conversation id.
     usage_so_far: HashMap<(Agent, String), Tokens>,
+    /// What Claude Code last said each conversation had cost, in dollars: its total takes in the turns before, so a
+    /// turn's own cost is what it added.
+    cost_so_far: HashMap<(Agent, String), f64>,
     /// Thread-cumulative reasoning tokens last reported (Codex `reasoningOutputTokens`), same key as `usage_so_far`.
     reasoning_so_far: HashMap<(Agent, String), u64>,
     /// Conversations whose `usage_so_far` this process has actually observed a provider total for. A watermark
@@ -1099,6 +1136,9 @@ pub struct Session {
     /// these reach the owner-rules ledger (`handoff`); a launch takes them, so a launch they were not set for (an
     /// agent's ask, a launch refused before its handoff) adds no owner rule and takes none back.
     pub owner_words: Option<String>,
+    /// For a turn Ringo takes again by itself: the names of the servers of `/mcp` that the first one had. Its words are
+    /// not the owner's to the ledger, which has them already.
+    pub retry_names: Option<String>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
     /// Holds the computer awake while a model call runs (`awake`); off in tests and with RINGO_KEEP_AWAKE=0.
@@ -1123,7 +1163,7 @@ pub struct Session {
     /// Exact byte breakdown of Ringo-appended base instructions per agent (`/context`).
     last_base_parts: HashMap<Agent, base_prompt::BaseBreakdown>,
     /// Locally configured MCP server names discovered once when the session opens.
-    configured_mcps: Vec<String>,
+    pub configured_mcps: Vec<String>,
     /// Whether Resume or Fresh decisions are observed (`decision_ledger`); off only for a matched check without them.
     pub observe_decisions: bool,
     /// Confirmed gateway `task_read` validators per `(agent, task_id)`, gated by thread continuity and delivery.
@@ -1750,7 +1790,7 @@ pub(crate) fn resolved(path: &Path) -> PathBuf {
 
 /// The agent child's environment: no API keys or endpoint overrides (subscription logins only), and RINGO_CHILD
 /// so an agent cannot start another shell; bounded reviews/designs remain available.
-fn agent_env(cmd: &mut Command) {
+pub fn agent_env(cmd: &mut Command) {
     for (key, _) in std::env::vars_os() {
         if withheld(&key.to_string_lossy()) {
             cmd.env_remove(&key);
@@ -1937,7 +1977,7 @@ impl Session {
         let codex_home = std::env::var_os("CODEX_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".codex"));
-        let configured_mcps = base_prompt::discover_configured_mcps(&home, &codex_home, &repo);
+        let configured_mcps = base_prompt::discover_configured_mcps(&home, &codex_home);
         let verify_gate = verify_gate::VerificationGate::load(&repo);
         let [native_tools, native_choice, native_strict, native_cli] =
             native_tools(&std::env::var("RINGO_NATIVE_TOOLS").unwrap_or_default());
@@ -1998,6 +2038,7 @@ impl Session {
             returned: Vec::new(),
             start: 1,
             usage_so_far: HashMap::new(),
+            cost_so_far: HashMap::new(),
             reasoning_so_far: HashMap::new(),
             usage_synced: HashSet::new(),
             mode: Mode::Ask,
@@ -2022,6 +2063,7 @@ impl Session {
             allowed_free: BTreeSet::new(),
             routed: VecDeque::new(),
             owner_words: None,
+            retry_names: None,
             tx,
             rx,
             awake: (!cfg!(test) && !awake::disabled(std::env::var("RINGO_KEEP_AWAKE").ok().as_deref()))
@@ -2288,7 +2330,7 @@ impl Session {
     }
 
     pub fn steer(&mut self, id: usize, text: &str) -> bool {
-        if !self.steerable(id) {
+        if !self.steerable(id) || billing::typed_key(text) {
             return false;
         }
         let needs_connectors = self.wants_connectors(text);
@@ -2296,8 +2338,13 @@ impl Session {
         let Kind::Agent { agent, .. } = job.kind else {
             return false;
         };
-        // a line that names a connector needs a turn started with them
-        if needs_connectors && !job.connectors {
+        // a line that names a connector, or a server of `/mcp`, needs a turn started with them
+        let has = |(name, _): &(String, _)| job.servers.contains(name);
+        if needs_connectors && !job.connectors
+            || !mcp_list::for_turn(&self.root, &self.repo, &self.paused_connectors, agent, text)
+                .iter()
+                .all(has)
+        {
             return false;
         }
         let Ok(content) = images::content(agent.spec().adapter, text, text) else {
@@ -2479,6 +2526,16 @@ impl Session {
                         output,
                     },
                 );
+            }
+        }
+        let costs: Vec<(String, String, f64)> = kept
+            .get_mut("cost")
+            .map(serde_json::Value::take)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        for (name, thread, cost) in costs {
+            if let Some(agent) = Agent::from_name(&name) {
+                self.cost_so_far.insert((agent, thread), cost);
             }
         }
         // Same watermark for Codex reasoning tokens, so a resumed thread's next turn counts only what it adds.
@@ -2827,13 +2884,23 @@ impl Session {
             .collect();
         last_turn_wall.sort();
         let copies = self.kept_copies();
+        // Claude's totals, for the conversations handed on and those of the copies
+        let mut cost: Vec<(&str, &str, f64)> = self
+            .cost_so_far
+            .iter()
+            .filter(|((agent, thread), _)| {
+                self.threads.get(agent) == Some(thread) || copies.iter().any(|c| c.task_thread.as_ref() == Some(thread))
+            })
+            .map(|((agent, thread), usd)| (agent.name(), thread.as_str(), *usd))
+            .collect();
+        cost.sort_by_key(|&(agent, thread, _)| (agent, thread));
         let kept = serde_json::json!({"threads": self.threads(), "told": self.carry(), "records": self.carry_record(),
                                       "separate": self.separate, "reached": reached, "usage": usage,
                                       "reasoning": reasoning, "refresh": refresh, "last_turn_wall": last_turn_wall,
                                       "observed_cache_ttl": observed_cache_ttl,
                                       "windows": windows, "conversation": conversation, "folder": self.repo,
                                       "about": about, "name": self.name, "saved": saved, "task": self.selected_task, "trace": self.trace,
-                                      "copies": copies});
+                                      "copies": copies, "cost": cost});
         let (path, part) = (self.dir.join(KEPT), self.dir.join(format!("{KEPT}.part")));
         // written whole, then renamed: a crash mid-write leaves the last one
         fs::write(&part, kept.to_string())
@@ -3257,12 +3324,13 @@ impl Session {
         lines.join("\n")
     }
 
-    /// The agents `agent`'s turn may ask (`peers`): the others set up that work in this folder and are installed.
+    /// The agents `agent`'s turn may ask (`peers`): the others set up that work in this folder and are installed. Not one
+    /// that bills a key: only the owner starts a turn that costs money.
     fn askable(&self, agent: Agent) -> Vec<Agent> {
         self.peers
             .iter()
             .copied()
-            .filter(|a| *a != agent && a.spec().read && self.installed(*a))
+            .filter(|a| *a != agent && a.spec().read && self.installed(*a) && !billing::bills_key(&self.root, *a))
             .collect()
     }
 
@@ -3612,6 +3680,8 @@ impl Session {
             changed: Vec::new(),
             undone: false,
             elsewhere: Default::default(),
+            servers: Vec::new(),
+            billed: None,
             asks: VecDeque::new(),
             scheduled: self.scheduled_closed,
             #[cfg(unix)]
@@ -3765,6 +3835,14 @@ impl Session {
         // the owner's words are this launch's alone: one refused below never hands them to a later launch
         let owner_words = self.owner_words.take();
         let owner_typed = owner_words.as_deref() == Some(prompt) && followup_from.is_none();
+        let retry_names = self.retry_names.take();
+        // A schedule's text is the owner's words. A helper or peer in a closed run is marked scheduled too, and its
+        // prompt is an agent's.
+        let schedules_text = matches!(by, By::Scheduled);
+        if owner_words.as_deref().is_some_and(billing::typed_key) {
+            return Err(billing::NOT_SENT.into());
+        }
+        let key = billing::for_turn(&self.root, agent)?;
         if let Some(model) = model
             && let Some(problem) = routing::model_problem(agent, model)
         {
@@ -3997,6 +4075,41 @@ impl Session {
             && prompt.trim() != "/compact"
             && (self.wants_connectors(prompt)
                 || (!write && self.paused_connectors.is_empty() && self.reached(agent, id)));
+        // The servers of `/mcp` that the owner's own line names, or a schedule's. Not in read mode: Ringo cannot tell what
+        // a server's tool does.
+        let line = match schedules_text {
+            true => Some(prompt),
+            false => owner_words.as_deref().or(retry_names.as_deref()),
+        };
+        let mut servers = match line.filter(|l| l.trim() != "/compact" && self.mode != Mode::Read) {
+            Some(line) => mcp_list::for_turn(&self.root, &self.repo, &self.paused_connectors, agent, line),
+            None => Vec::new(),
+        };
+        if !matches!(spec.adapter, Adapter::Claude | Adapter::Codex | Adapter::Acp) {
+            for (server, _) in servers.drain(..) {
+                self.jobs[id - 1].push_log(format!(
+                    "@{name} takes no MCP server from Ringo: it goes without {server}"
+                ));
+            }
+        }
+        if let Some(line) = line {
+            for server in mcp_list::waiting(&self.root, &self.repo, line) {
+                self.jobs[id - 1].push_log(format!(
+                    "this turn goes without {server}, which this project suggests: /mcp on {server} shows what it would start"
+                ));
+            }
+        }
+        for (server, spec) in &servers {
+            self.jobs[id - 1].push_log(format!("this turn has the MCP server {server}"));
+            for var in spec.env.iter().filter(|v| std::env::var_os(v).is_none()) {
+                self.jobs[id - 1].push_log(format!(
+                    "{server} goes without {var}: it is not set where Ringo was started"
+                ));
+            }
+        }
+        let job = &mut self.jobs[id - 1];
+        job.servers = servers.iter().map(|(server, _)| server.clone()).collect();
+        job.billed = key.as_ref().map(|k| k.account);
         // the bytes of Ringo's records inside `sent` (the handoff record, the turns before a restart): the report's
         // anchor/record component
         let mut record_bytes = 0usize;
@@ -4213,6 +4326,23 @@ impl Session {
             job.fresh_thread = resume.is_none();
             job.sent_bytes = sent.len() as u64;
         }
+        if key.is_some()
+            && let Some(thread) = resume.clone()
+        {
+            let no_total = match spec.adapter {
+                Adapter::Claude => !self.cost_so_far.contains_key(&(agent, thread)),
+                _ if write => self.jobs[id - 1].so_far.total() == 0,
+                _ => !self.usage_so_far.contains_key(&(agent, thread)),
+            };
+            if no_total {
+                self.jobs[id - 1].push_log(
+                    "Ringo kept no total for this conversation, so what /billing counts for this turn may include \
+                     earlier turns"
+                        .into(),
+                );
+            }
+        }
+        let acp_prompt = (spec.adapter == Adapter::Acp).then(|| sent.clone());
         let agent_command::PreparedCommand {
             cmd,
             style,
@@ -4238,6 +4368,8 @@ impl Session {
             ws_in_prefix,
             raw_owner_turn: raw_owner_turn(owner_typed, write, resume.as_deref(), &sent, prompt),
             sent,
+            servers: &servers,
+            key: key.as_ref(),
         }) {
             Ok(prepared) => prepared,
             Err(why) => {
@@ -4254,8 +4386,16 @@ impl Session {
                 let (home, chosen) = (self.codex_home.clone(), chosen_model.clone());
                 move |model: Option<&str>| limits::codex_default_effort(&home, model.or(chosen.as_deref()))
             });
-        let mut parser = Parser::new(style);
+        let mut parser = Parser::new(style).billing_key(key.is_some());
         parser.capture_commands = self.select_record;
+        if let Some(prompt) = acp_prompt {
+            parser = parser.with_acp(
+                cwd.to_string_lossy().into_owned(),
+                prompt,
+                mcp_list::acp_servers(&servers),
+                resume.clone(),
+            );
+        }
         let parser = match turn {
             Some(turn) => parser.with_turn(turn),
             None => parser,
@@ -4276,7 +4416,10 @@ impl Session {
         // process kept for the next turn would go on using (`take_asks` reads only running jobs' folders).
         // A turn that mounts Track B's `ringo_tools` (opt-in) stays cold too: a warmed process keeps its original MCP
         // configuration, and the task grant and usage log it is bound to are this turn's.
+        // One that bills a key stays cold: its `--max-budget-usd` is for what one process spends, and no process that
+        // holds the key is to outlive its turn.
         let warm_eligible = !write
+            && key.is_none()
             && !broker_active
             && !self.jobs[id - 1].can_ask
             && !self.jobs[id - 1]
@@ -4317,6 +4460,12 @@ impl Session {
             // the agent never got this turn's handoff, so its next turn is told those turns again
             self.roll_back_turn(id, agent, heard, untold);
             return Err(e);
+        }
+        if let Some(account) = self.jobs[id - 1].billed {
+            let turn = self.jobs[id - 1].dir.display().to_string();
+            if let Err(why) = billing::turn_started(&self.root, account, &turn) {
+                self.jobs[id - 1].push_log(format!("this turn is not counted in /billing: {why}"));
+            }
         }
         if let Some(from) = followup_from {
             // Ownership of the copy transfers to the new follow-up job only after spawn succeeds so COPIES, /quit,
@@ -4745,7 +4894,7 @@ impl Session {
         // The stdin text, then until the turn's result Claude's answers from the owner and Codex's turn request;
         // None closes the pipe.
         let (lines, queued) = channel::<Option<String>>();
-        let keep_open = matches!(style, Style::Claude | Style::Codex);
+        let keep_open = matches!(style, Style::Claude | Style::Codex | Style::Acp);
         let mut closer = None;
         if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
             let _ = lines.send(Some(text));
@@ -4766,6 +4915,9 @@ impl Session {
         let (tx, cancel, pid) = (self.tx.clone(), self.jobs[id - 1].cancel.clone(), child.id());
         let gate = self.jobs[id - 1].gate.clone();
         let watch = self.jobs[id - 1].retry.clone();
+        if style == Style::Acp {
+            watch.lock().unwrap_or_else(|e| e.into_inner()).since = Some(Instant::now());
+        }
         let stdout = child.stdout.take();
         thread::spawn(move || {
             // An agent's raw stream; a pipeline's would only copy its trace.jsonl.
@@ -4782,6 +4934,8 @@ impl Session {
                 framing::MAX_EVENTS_LOG,
             );
             let mut stdin_close_requested = false;
+            // an ACP agent that stayed after its answer, and was stopped: the turn is done all the same
+            let stopped = Arc::new(AtomicBool::new(false));
             let mut handle = |line: &str, parser: &mut Parser| {
                 events.write(line);
                 for note in parser.line(line) {
@@ -4793,6 +4947,9 @@ impl Session {
                         stop_group(pid, Duration::from_secs(3), false); // fail closed: stop the turn now
                     }
                     let _ = tx.send(Event::Note(id, note));
+                }
+                if style == Style::Acp && parser.acp_prompted() {
+                    watch.lock().unwrap_or_else(|e| e.into_inner()).since = None;
                 }
                 if style == Style::Codex {
                     let mut w = watch.lock().unwrap_or_else(|e| e.into_inner());
@@ -4814,6 +4971,9 @@ impl Session {
                     {
                         gate.closed = true;
                         stdin_close_requested = close.send(None).is_ok();
+                        if style == Style::Acp {
+                            stop_later(watch.clone(), pid, stopped.clone());
+                        }
                     }
                 }
             };
@@ -4898,6 +5058,25 @@ impl Session {
             for note in parser.leftover(end) {
                 let _ = tx.send(Event::Note(id, note));
             }
+            // An ACP agent may close its output and stay. It gets the same moment, here, because nothing may signal it
+            // once it is reaped.
+            if style == Style::Acp {
+                let until = Instant::now() + ACP_GRACE;
+                loop {
+                    let mut w = watch.lock().unwrap_or_else(|e| e.into_inner());
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        w.done = true;
+                        break;
+                    }
+                    if Instant::now() >= until {
+                        stopped.store(true, Ordering::SeqCst);
+                        stop_group(pid, Duration::from_secs(1), false);
+                        break;
+                    }
+                    drop(w);
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
             // Set under the watch's lock before the process is reaped: the runner signals under the same lock, so it
             // either signals a process that is still there or sees `done` and leaves it alone.
             watch.lock().unwrap_or_else(|e| e.into_inner()).done = true;
@@ -4928,7 +5107,7 @@ impl Session {
                 }
             } else {
                 match &exit {
-                    Ok(code) if code.success() => Status::Done,
+                    Ok(code) if code.success() || stopped.load(Ordering::SeqCst) => Status::Done,
                     Ok(code) if sigterm_exit.is_some() && stdin_close_requested && parser.settled(sent) => {
                         let why = exit_reason(code, &stderr_tail(&dir.join("stderr.txt")));
                         let _ = tx.send(Event::Note(
@@ -5148,6 +5327,19 @@ impl Session {
             }
             let _ = t.write_to_job_dir(&job.dir);
         }
+        if let Some(account) = job.billed.filter(|_| job.pid.is_some()) {
+            let cost = match account {
+                "claude" => job.cost_usd,
+                _ => (used.total() > 0).then_some(used.total() as f64),
+            };
+            let kept = match cost {
+                Some(cost) => billing::turn_cost(&self.root, account, &job.dir.display().to_string(), cost),
+                None => Err("the agent did not say what it used".into()),
+            };
+            if let Err(why) = kept {
+                job.push_log(format!("this turn is not in today's total of /billing: {why}"));
+            }
+        }
         // A turn that ran into a limit is a row too, with nothing used: /usage says which limit was hit and when it ends.
         let mut usage_row = None;
         if job.counted || used.total() > 0 || unknown || job.limit.is_some() {
@@ -5176,7 +5368,7 @@ impl Session {
                 Kind::Ringo { .. } => ("pipeline", "unknown"),
             };
             record["surface"] = surface.into();
-            record["billing"] = billing.into();
+            record["billing"] = job.billed.map_or(billing, |_| "api").into();
             if job.calls > 0 {
                 record["calls"] = job.calls.into();
             }
@@ -5974,22 +6166,30 @@ impl Session {
         .min()
     }
 
-    /// Stops a Codex turn that has been retrying for `CODEX_RETRY_STALL` with no progress at `now`, with its last
-    /// error as the failure. The parser counts the same ten minutes when another retry error arrives; this is the
-    /// look from outside for the turn that retries and then says nothing more. `now` is a parameter so a test can say
-    /// what time it is.
+    /// Stops an ACP turn whose agent has not taken its prompt within `ACP_START_LIMIT`, and a Codex turn that has been
+    /// retrying for `CODEX_RETRY_STALL` with no progress at `now`, with its last error as the failure. The parser counts
+    /// the same ten minutes when another retry error arrives; this is the look from outside for the turn that retries
+    /// and then says nothing more. `now` is a parameter so a test can say what time it is.
     pub fn check_retry_stalls(&mut self, now: Instant) {
         for job in self.jobs.iter_mut().filter(|j| j.running()) {
             let Some(pid) = job.pid else { continue };
+            let acp = job.speaks_acp();
+            let limit = match acp {
+                true => limits::ACP_START_LIMIT,
+                false => limits::CODEX_RETRY_STALL,
+            };
             let stalled = {
                 let mut w = job.retry.lock().unwrap_or_else(|e| e.into_inner());
                 match w.since {
-                    Some(since)
-                        if !w.done
-                            && w.stalled.is_none()
-                            && now.saturating_duration_since(since) >= limits::CODEX_RETRY_STALL =>
-                    {
-                        let message = limits::retry_stall_message(&w.last);
+                    Some(since) if !w.done && w.stalled.is_none() && now.saturating_duration_since(since) >= limit => {
+                        let message = match acp {
+                            true => format!(
+                                "the agent did not start its turn within {} s: check that its command speaks ACP and \
+                                 that it is signed in",
+                                limit.as_secs()
+                            ),
+                            false => limits::retry_stall_message(&w.last),
+                        };
                         w.stalled = Some(message.clone());
                         w.stopped_at.get_or_insert(now);
                         // still under the lock: the process cannot have been reaped, so its pid is still its own
@@ -6418,7 +6618,8 @@ impl Session {
                             helped = Some(None);
                         }
                         Note::Command(command) => job.keep_command(&command),
-                        Note::Connector => job.reached = true,
+                        // a server of `/mcp` is no connector: the next turn has it when its line names it
+                        Note::Connector => job.reached |= job.connectors || job.servers.is_empty(),
                         Note::Turn { thread, turn } => job.codex_turn = Some((thread, turn)),
                         Note::Refused(n) => {
                             if let (Some(text), Kind::Agent { agent, .. }) =
@@ -6463,7 +6664,25 @@ impl Session {
                                 job.first_unknown_event = Some(kind);
                             }
                         }
-                        Note::CostUsd(usd) => job.cost_usd = Some(job.cost_usd.unwrap_or(0.0) + usd),
+                        Note::CostUsd(total) => {
+                            if let Kind::Agent { agent, .. } = job.kind {
+                                let session = job.task_thread.clone().or_else(|| job.task_resume.clone());
+                                let before = [session.as_ref(), job.task_resume.as_ref()]
+                                    .into_iter()
+                                    .flatten()
+                                    .find_map(|s| self.cost_so_far.get(&(agent, s.clone())).copied())
+                                    .unwrap_or(0.0);
+                                // a session that crashed can report zero, which counts nothing
+                                if total > 0.0 || before == 0.0 {
+                                    // a total below the one before is a count that started again
+                                    let added = if total >= before { total - before } else { total };
+                                    job.cost_usd = Some(job.cost_usd.unwrap_or(0.0) + added);
+                                    if let Some(session) = session {
+                                        self.cost_so_far.insert((agent, session), total);
+                                    }
+                                }
+                            }
+                        }
                         Note::Permission(_) | Note::Unserved(_) => {} // handled above
                     }
                     if let Some(touched) = helped
@@ -6522,6 +6741,11 @@ impl Session {
     /// and the record is one short line a job (a year of daily use is a few MB).
     pub fn used_windows(&self, secs: &[u64]) -> (Vec<BTreeMap<String, Tokens>>, Option<u64>) {
         usage_ledger::used_windows(self.usage_ledger.as_ref(), secs)
+    }
+
+    /// The agents with a turn in the last `secs` seconds whose tokens are unknown: their counts above are not all.
+    pub fn unknown_since(&self, secs: u64) -> std::collections::BTreeSet<String> {
+        usage_ledger::unknown_since(self.usage_ledger.as_ref(), secs)
     }
 
     /// The limits turns ran into in the last `secs` seconds, from `usage.jsonl` (every session's): for each agent the
@@ -6978,6 +7202,12 @@ impl Session {
 
     /// The same, with what an agent whose protocol has room for it (Claude's) is told of a no.
     fn send_said(&self, id: usize, p: &Permission, allow: bool, why_not: &str) {
+        if matches!(self.jobs[id - 1].kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Acp) {
+            if let Some(input) = &self.jobs[id - 1].input {
+                let _ = input.send(Some(format!("{}\n", parse::acp_permission_answer(p, allow))));
+            }
+            return;
+        }
         if matches!(self.jobs[id - 1].kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Codex) {
             // Codex's id is a number or a string, kept as its JSON (`Parser::codex`)
             let request: serde_json::Value = serde_json::from_str(&p.id).unwrap_or_default();
@@ -7090,6 +7320,15 @@ impl Session {
             .filter(|_| job.running())
             .ok_or(format!("#{id} is not running"))?;
         job.request_cancel();
+        if job.speaks_acp()
+            && let (Some(session), Some(input)) = (&job.task_thread, &job.input)
+            && input.send(Some(parse::acp_cancel(session, job.asks.iter()))).is_ok()
+        {
+            // the agent gets a moment to act on the cancel before the signal; its questions are answered by it
+            stop_later(job.retry.clone(), pid, Default::default());
+            self.jobs[id - 1].asks.clear();
+            return Ok(());
+        }
         stop_group(pid, Duration::from_secs(3), matches!(job.kind, Kind::Ringo { .. }));
         Ok(())
     }
@@ -7915,6 +8154,9 @@ pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
     if adapter == Adapter::Local {
         return SignIn::Yes("local".into());
     }
+    if let Some(key) = billing::signed_in(&state_root(), agent) {
+        return key.map_or_else(SignIn::No, |()| SignIn::Yes("your API key".into()));
+    }
     let Some(args) = adapter.protocol().sign_in_status_args() else {
         return SignIn::Unknown;
     };
@@ -8123,7 +8365,7 @@ pub fn plan(agent: Agent, program: &Path) -> Result<Plan, String> {
             }
             Ok(codex_plan(&v["result"]))
         }
-        Adapter::Agy | Adapter::Local | Adapter::Plain => Err("reports no plan usage".into()),
+        Adapter::Agy | Adapter::Local | Adapter::Plain | Adapter::Acp => Err("reports no plan usage".into()),
     }
 }
 
@@ -10699,6 +10941,8 @@ sleep 10 & wait $!"#;
                     ws_ctx: None,
                     ws_in_prefix: false,
                     raw_owner_turn: true,
+                    servers: &[],
+                    key: None,
                 })
                 .unwrap();
             let args: Vec<String> = prepared
@@ -10827,6 +11071,8 @@ sleep 10 & wait $!"#;
                 ws_ctx: None,
                 ws_in_prefix: false,
                 raw_owner_turn: true,
+                servers: &[],
+                key: None,
             })
             .unwrap();
         assert!(
@@ -10854,6 +11100,8 @@ sleep 10 & wait $!"#;
                 ws_ctx: None,
                 ws_in_prefix: false,
                 raw_owner_turn: true,
+                servers: &[],
+                key: None,
             })
             .unwrap();
         assert!(
@@ -10930,6 +11178,8 @@ sleep 10 & wait $!"#;
                     ws_ctx: None,
                     ws_in_prefix: false,
                     raw_owner_turn: edits,
+                    servers: &[],
+                    key: None,
                 })
                 .unwrap();
             prepared
@@ -13056,6 +13306,10 @@ sleep 10 & wait $!"#;
         let sent = rx.try_recv().unwrap().unwrap();
         assert!(sent.contains("jira"), "{sent}");
 
+        // A typed key never goes into a running turn.
+        assert!(!s.steer(id, &format!("use sk-ant-{}", "a1".repeat(20))));
+        assert!(rx.try_recv().is_err());
+
         // Once connectors are mounted on the running job, custom MCP steers go through directly.
         s.jobs[id - 1].connectors = true;
         assert!(s.steer(id, "query supabase for active users"));
@@ -13397,6 +13651,8 @@ mod compaction_gap_tests {
                     ws_ctx: None,
                     ws_in_prefix: false,
                     raw_owner_turn: true,
+                    servers: &[],
+                    key: None,
                 })
                 .unwrap();
             prepared
