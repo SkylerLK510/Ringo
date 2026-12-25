@@ -928,6 +928,25 @@ pub enum Event {
     Diagnostic(String, String),
 }
 
+/// Live prompt-cache warmth snapshot for an agent, computed on demand from wall-clock idle time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheWarmth {
+    pub idle_s: u64,
+    pub ttl_s: u64,
+    pub remaining_s: u64,
+    pub warm: bool,
+    pub measured: bool,
+}
+
+/// Formats remaining cache-warmth seconds for `/context` and the TUI (`"18m left"`, or `"<1m left"` under 60s).
+pub fn format_cache_remaining(remaining_s: u64) -> String {
+    if remaining_s >= 60 {
+        format!("{}m left", remaining_s / 60)
+    } else {
+        "<1m left".into()
+    }
+}
+
 pub struct Session {
     pub repo: PathBuf,
     /// Whether `repo` is a git project; outside one, agents can read and answer but not edit in a worktree.
@@ -3064,6 +3083,79 @@ impl Session {
         })
     }
 
+    /// Guardrail for silent warm-resume cache busts (e.g. mid-thread prefix/plugin/tool-schema drift):
+    /// when a resumed turn within the agent's effective TTL carries >= 10k tokens on the same model and
+    /// Call #1 hits < 50% of input (with uncached >= half of carried), records a `/dev` diagnostic.
+    fn check_warm_cache_bust(&mut self, id: usize) -> Option<String> {
+        let job = &self.jobs[id - 1];
+        let Kind::Agent { agent, write: false } = job.kind else {
+            return None;
+        };
+        let (idle_s, prior_fills, base) = job.opening_resumed?;
+        let (read, write) = job.opening_cache?;
+        let input = *job.call_inputs.first()?;
+        if job.resume_lost || input == 0 {
+            return None;
+        }
+        let before = self.jobs[..id - 1]
+            .iter()
+            .rev()
+            .find(|j| j.lane == job.lane && matches!(j.kind, Kind::Agent { agent: a, write: false } if a == agent));
+        if before.is_some_and(|j| j.model.is_some() && job.model.is_some() && j.model != job.model) {
+            return None;
+        }
+        let ttl_s = self.effective_cache_ttl_s(agent);
+        if idle_s > ttl_s {
+            return None;
+        }
+        let carried = prior_fills.saturating_sub(base);
+        if carried < 10_000 {
+            return None;
+        }
+        let uncached = input.saturating_sub(read);
+        let hit_pct = (read.min(input) as f64 / input as f64) * 100.0;
+        if hit_pct >= 50.0 || uncached < carried / 2 {
+            return None;
+        }
+        let detail = format!(
+            "{} warm resume cache bust at {}m{}s idle (ttl {}m): call #1 hit {:.1}% (read {}, write {}, carried {})",
+            agent.name(),
+            idle_s / 60,
+            idle_s % 60,
+            ttl_s / 60,
+            hit_pct,
+            fmt_k(read),
+            fmt_k(write),
+            fmt_k(carried),
+        );
+        self.record_diagnostic("cache-bust", detail.clone());
+        self.dev_mode.then(|| format!("dev cache-bust: {detail}"))
+    }
+
+    /// Live prompt-cache warmth for `agent` when it has an active conversation and a recorded last-turn end time.
+    /// Returns `None` while the agent is running, has no active conversation, or has no idle timestamp.
+    pub fn cache_warmth(&self, agent: Agent) -> Option<CacheWarmth> {
+        if !self.has_conversation(agent) {
+            return None;
+        }
+        let lane = self.lane(agent, self.jobs.len() + 1);
+        let last = lane
+            .iter()
+            .rev()
+            .find(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
+            .copied();
+        let idle_s = self.idle_secs(agent, last)?;
+        let ttl_s = self.effective_cache_ttl_s(agent);
+        let default_s = agent.spec().adapter.protocol().cache_ttl_s();
+        Some(CacheWarmth {
+            idle_s,
+            ttl_s,
+            remaining_s: ttl_s.saturating_sub(idle_s),
+            warm: idle_s <= ttl_s,
+            measured: ttl_s != default_s,
+        })
+    }
+
     /// Wall-clock seconds since `agent`'s last completed turn ended, surviving Mac sleep and `/restart`.
     /// Prefers the in-session `Job::wall_end`, then persisted `last_turn_wall` from `resume.json`;
     /// falls back to monotonic elapsed if `wall_end` is unset or the system wall clock moved backwards.
@@ -3124,7 +3216,11 @@ impl Session {
             };
             let warmth = match idle_s {
                 Some(i) if i > ttl_s => format!("cold ({}m idle{measured})", i / 60),
-                Some(i) => format!("warm ({}m idle{measured})", i / 60),
+                Some(i) => format!(
+                    "warm · {} ({}m idle{measured})",
+                    format_cache_remaining(ttl_s.saturating_sub(i)),
+                    i / 60
+                ),
                 None if !measured.is_empty() => format!("— (ttl {}m measured)", ttl_s / 60),
                 None => "—".into(),
             };
@@ -5175,6 +5271,18 @@ impl Session {
             if let Some(base) = job.first_base {
                 record["ctx_first_base"] = base.into();
             }
+            if let (Some(&first_in), Some((first_cr, first_cw))) = (job.call_inputs.first(), job.opening_cache) {
+                record["first_call_input"] = first_in.into();
+                record["first_call_cache_read"] = first_cr.into();
+                record["first_call_cache_write"] = first_cw.into();
+                if first_in > 0 {
+                    let hit_pct = ((first_cr.min(first_in) as f64 / first_in as f64) * 1000.0).round() / 10.0;
+                    record["first_call_hit_pct"] = hit_pct.into();
+                }
+                if let Some((idle_s, _, _)) = job.opening_resumed {
+                    record["first_call_idle_s"] = idle_s.into();
+                }
+            }
             // Additive too: what the turn was sent, component by component (exact bytes; tokens only as an estimate),
             // and how often the provider compacted its conversation in place.
             if let Some(assembly) = &job.assembly {
@@ -5305,10 +5413,13 @@ impl Session {
                 self.start_over(agent);
             }
         }
-        if status == Status::Done
-            && let Some(line) = self.learn_cache_ttl(id)
-        {
-            self.jobs[id - 1].push_log(line);
+        if status == Status::Done {
+            if let Some(line) = self.check_warm_cache_bust(id) {
+                self.jobs[id - 1].push_log(line);
+            }
+            if let Some(line) = self.learn_cache_ttl(id) {
+                self.jobs[id - 1].push_log(line);
+            }
         }
         let job = &mut self.jobs[id - 1];
         job.asks.clear(); // nobody is waiting for these answers any more
@@ -11919,7 +12030,7 @@ sleep 10 & wait $!"#;
             s.jobs[id - 1]
                 .log
                 .iter()
-                .any(|l| l.contains("taken to live 14m, not 30m"))
+                .any(|l| l.contains("taken to live 14m, not 20m"))
         );
         assert!(s.context_report(&[agent]).contains("ttl 14m measured"));
 
@@ -11946,6 +12057,73 @@ sleep 10 & wait $!"#;
             s.end_with(id, Status::Done, "ok".into());
         }
         assert_eq!(s.effective_cache_ttl_s(agent), context_policy::CODEX_TTL_S);
+    }
+
+    #[test]
+    fn usage_ledger_records_first_call_cache_metrics_and_warm_cache_bust_diagnostic() {
+        let (mut s, agent) = ctx_session("claude", 100_000);
+        let ledger_path = s.dir.join("test-usage.jsonl");
+        s.set_usage_ledger(std::sync::Arc::new(usage_ledger::JsonlUsageLedger::new(
+            ledger_path.clone(),
+        )));
+        s.dev_mode = true;
+        let id = s.new_job(Kind::Agent { agent, write: false }, "go on").unwrap();
+        let job = &mut s.jobs[id - 1];
+        job.opening_resumed = Some((97, 100_000, 10_000));
+        job.opening_cache = Some((5_597, 92_111));
+        job.call_inputs = vec![97_708];
+        job.counted = true;
+        job.tokens = Tokens {
+            input: 0,
+            cache_read: 5_597,
+            cache_write: 92_111,
+            output: 200,
+        };
+        job.model = Some("claude-opus-5-5".into());
+        s.end_with(id, Status::Done, "ok".into());
+
+        // Verify additive first_call_* fields in usage.jsonl.
+        let rows = fs::read_to_string(&ledger_path).unwrap();
+        let last: serde_json::Value = serde_json::from_str(rows.lines().last().unwrap()).unwrap();
+        assert_eq!(last["first_call_input"], 97_708);
+        assert_eq!(last["first_call_cache_read"], 5_597);
+        assert_eq!(last["first_call_cache_write"], 92_111);
+        assert_eq!(last["first_call_hit_pct"], 5.7);
+        assert_eq!(last["first_call_idle_s"], 97);
+
+        // Verify warm cache-bust guardrail recorded diagnostic and dev log.
+        assert!(s.diagnostics.iter().any(|d| d.source == "cache-bust" && d.detail.contains("5.7%")));
+        assert!(s.jobs[id - 1].log.iter().any(|l| l.contains("dev cache-bust:")));
+
+        // A healthy warm hit must NOT trigger another cache-bust diagnostic.
+        let before_count = s.diagnostics.len();
+        let id2 = s.new_job(Kind::Agent { agent, write: false }, "next").unwrap();
+        let job2 = &mut s.jobs[id2 - 1];
+        job2.opening_resumed = Some((120, 100_000, 10_000));
+        job2.opening_cache = Some((95_000, 2_000));
+        job2.call_inputs = vec![97_000];
+        job2.model = Some("claude-opus-5-5".into());
+        s.end_with(id2, Status::Done, "ok".into());
+        assert_eq!(s.diagnostics.len(), before_count);
+    }
+
+    #[test]
+    fn cache_warmth_computes_remaining_time_and_cold_state() {
+        let (mut s, agent) = ctx_session("codex", 40_000);
+        s.last_turn_wall
+            .insert(agent, SystemTime::now() - Duration::from_secs(300));
+        let cw = s.cache_warmth(agent).expect("active conversation should report warmth");
+        assert!(cw.warm);
+        assert_eq!(cw.ttl_s, context_policy::CODEX_TTL_S);
+        assert!(cw.remaining_s >= 890 && cw.remaining_s <= 905);
+        assert_eq!(format_cache_remaining(900), "15m left");
+        assert_eq!(format_cache_remaining(45), "<1m left");
+
+        s.last_turn_wall
+            .insert(agent, SystemTime::now() - Duration::from_secs(context_policy::CODEX_TTL_S + 120));
+        let cold = s.cache_warmth(agent).unwrap();
+        assert!(!cold.warm);
+        assert_eq!(cold.remaining_s, 0);
     }
 
     #[test]

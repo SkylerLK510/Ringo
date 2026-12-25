@@ -6998,6 +6998,21 @@ impl App {
             {
                 out.push(Line::styled(fit("next turn: compact (adaptive)"), t.ok));
             }
+            if !job.running()
+                && let Kind::Agent { agent, write: false } = job.kind
+                && let Some(cw) = self.s.cache_warmth(agent)
+            {
+                let (label, style) = if cw.warm {
+                    let style = if cw.remaining_s <= 300 { t.warn } else { t.ok };
+                    (
+                        format!("cache warm · {}", ringo_cli::format_cache_remaining(cw.remaining_s)),
+                        style,
+                    )
+                } else {
+                    (format!("cache cold · {}m idle", cw.idle_s / 60), t.dim)
+                };
+                out.push(Line::styled(fit(&label), style));
+            }
             if let Kind::Agent { agent, .. } = job.kind
                 && let Some(thread) = self.s.trace_thread(agent)
             {

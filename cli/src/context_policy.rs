@@ -257,8 +257,9 @@ pub const CLAUDE_TTL_5M_S: u64 = 300;
 /// compacts mid-way, where with auto-compaction off it would stop with a context-limit error. Checked with Claude Code
 /// 2.1.357: a 1M model compacted a turn at 790k and not at 740k, a 200k model at 190k.
 pub const CLAUDE_ADAPTIVE_BACKSTOP_WINDOW: u64 = 800_000;
-/// Assumed prompt-cache lifetime of a Codex turn, in seconds (not documented by the provider).
-pub const CODEX_TTL_S: u64 = 1800;
+/// Assumed prompt-cache lifetime of a Codex turn, in seconds (not documented by the provider;
+/// local resumed-turn telemetry shows a sharp drop between 20m and 30m idle).
+pub const CODEX_TTL_S: u64 = 1200;
 /// Assumed KV-cache lifetime of a local Ollama/llama.cpp slot, in seconds (default 5 min keep-alive).
 pub const LOCAL_TTL_S: u64 = 300;
 
