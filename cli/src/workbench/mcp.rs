@@ -144,9 +144,9 @@ fn core(offer: Offer) -> String {
     }
     out.push_str(match (run, helpers.is_empty()) {
         (true, false) => {
-            "more                  the other steps: background commands, terminals, saved output, PDFs, helpers that edit or are other models\n"
+            "more                  the other steps: background commands, terminals, saved output, PDFs, a command with a password, helpers that edit or are other models\n"
         }
-        (true, true) => "more                  the other steps: background commands, terminals, saved output, PDFs\n",
+        (true, true) => "more                  the other steps: background commands, terminals, saved output, PDFs, a command with a password\n",
         _ => "more                  the other steps\n",
     });
     out.push_str(if write {

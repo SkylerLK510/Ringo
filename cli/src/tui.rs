@@ -1395,6 +1395,8 @@ struct App {
     schedule_consent_pending: Option<(bool, Option<i64>)>,
     /// Secret value being typed into the hidden prompt box (zeroized on submit/cancel/change/restart).
     secret_input: Vec<char>,
+    /// The question a value was being typed for went away: what still comes is that value, and goes nowhere.
+    secret_spill: bool,
     secret_err: Option<String>,
     /// Open-shell flock held until `App` drops so `ringo schedule run` lets this shell go first for this folder.
     _shell_lock: Option<std::fs::File>,
@@ -1788,6 +1790,7 @@ impl App {
             reviewer: None,
             schedule_consent_pending: None,
             secret_input: Vec::new(),
+            secret_spill: false,
             secret_err: None,
             _shell_lock: shell_lock,
             schedule_next_due_unix,
@@ -1834,6 +1837,16 @@ impl App {
             );
         }
         self.report_closed_schedules();
+        // a run that a shell was killed in is marked so now: nothing else may ever be due here
+        let running = |s: &ringo_cli::schedules::Schedule| s.status == ringo_cli::schedules::ScheduleStatus::Running;
+        if ringo_cli::schedules::load_store(self.s.state()).is_ok_and(|store| {
+            store
+                .schedules
+                .iter()
+                .any(|s| running(s) && s.repo_matches(&self.s.repo))
+        }) {
+            self.poll_schedules();
+        }
     }
 
     fn clear_secret_input(&mut self) {
@@ -1844,6 +1857,16 @@ impl App {
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         self.secret_input.clear();
         self.secret_err = None;
+        self.s.held_ask = None;
+    }
+
+    /// Another question is on the screen, or none. A value that was half typed must not answer it or land in the input.
+    fn drop_secret_input(&mut self) {
+        if !self.secret_input.is_empty() {
+            self.secret_spill = true;
+            self.say("  the question you were typing a secret for is gone: keys do nothing until Enter or Esc");
+        }
+        self.clear_secret_input();
     }
 
     fn refresh_schedule_deadline(&mut self) {
@@ -5820,12 +5843,20 @@ impl App {
     /// A paste goes into the input as it is, its lines kept; nothing is sent until Enter.
     /// When the hidden secret box is open, pasted text goes straight into `secret_input` (never echoed).
     fn paste(&mut self, text: &str) {
-        if self.s.pending().is_some_and(|(_, p)| !p.wants.secrets.is_empty()) && self.input.is_empty() {
+        if self.secret_spill {
+            return;
+        }
+        let secret = self.s.pending().filter(|(_, p)| !p.wants.secrets.is_empty());
+        if let Some(ask) = secret.map(|(id, p)| (id, p.id.clone()))
+            && self.input.is_empty()
+        {
             if self.asked.as_ref().is_some_and(|(_, at)| at.elapsed() < ANSWER_GRACE) {
                 return;
             }
             let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-            self.secret_input.extend(normalized.chars());
+            // the end of the line it was copied with is no part of it
+            self.secret_input.extend(normalized.trim_end_matches('\n').chars());
+            self.s.held_ask = Some(ask);
             self.secret_err = None;
             return;
         }
@@ -5949,6 +5980,13 @@ impl App {
     /// Keys while an agent waits for an answer (or a local confirm dialog is open) and the input is empty.
     /// True when the key was the dialog's.
     fn answer_key(&mut self, k: &KeyEvent) -> bool {
+        if self.secret_spill {
+            if k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c' | 'd')) {
+                return false;
+            }
+            self.secret_spill = !matches!(k.code, KeyCode::Enter | KeyCode::Esc);
+            return true;
+        }
         if self.s.pending().is_none() {
             if self.confirm.is_none() || !self.input.is_empty() {
                 return false;
@@ -6043,6 +6081,7 @@ impl App {
                 }
                 KeyCode::Char(c) if !ctrl && !alt => {
                     self.secret_input.push(c);
+                    self.s.held_ask = Some((id, req_id));
                     self.secret_err = None;
                 }
                 _ => {}
@@ -8186,7 +8225,7 @@ pub fn run(start: Start) -> ExitCode {
         dirty |= app.drain_files();
         let asking = app.s.pending().map(|(job, p)| (job, p.id.clone()));
         if asking != app.asked.as_ref().map(|(k, _)| k.clone()) {
-            app.clear_secret_input();
+            app.drop_secret_input();
             if asking.is_some()
                 && let Some((id, _)) = app.s.pending()
                 && app.s.jobs[id - 1].helper.is_none()
@@ -13708,5 +13747,20 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         assert!(text.contains("demo commit"));
         assert!(a.answer_key(&KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)));
         assert!(a.confirm.is_none());
+    }
+
+    #[test]
+    fn a_half_typed_secret_whose_question_went_away_lands_nowhere() {
+        let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+        let mut a = app(&["claude"]);
+        a.drop_secret_input();
+        assert!(!a.secret_spill && !a.answer_key(&key(KeyCode::Char('y'))));
+        a.secret_input = "hunt".chars().collect();
+        a.drop_secret_input();
+        assert!(a.secret_input.is_empty());
+        a.paste("er2");
+        assert!(a.answer_key(&key(KeyCode::Char('y'))) && a.answer_key(&key(KeyCode::Enter)));
+        assert!(a.input.is_empty());
+        assert!(!a.answer_key(&key(KeyCode::Char('h'))), "and then the input is back");
     }
 }

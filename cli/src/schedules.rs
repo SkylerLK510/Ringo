@@ -925,23 +925,23 @@ fn find_on_path_in(program: &str, path: Option<&str>) -> Option<PathBuf> {
 
 /// When the next schedule of this folder is due.
 pub fn next_due_in(store: &ScheduleStore, repo: &Path) -> Option<i64> {
-    let due = |s: &&Schedule| s.repo_matches(repo) && s.status == ScheduleStatus::Active;
+    let due = |s: &&Schedule| s.repo_matches(repo) && is_waiting(s);
     store.schedules.iter().filter(due).map(|s| s.due_at).min()
 }
 
-/// Earliest due time across all folders, for the single OS timer. A repeating schedule counts while it runs, by its next
-/// time: a shell that dies during a run would otherwise leave no timer behind.
+/// Earliest due time across all folders, for the single OS timer.
 pub fn earliest_global_due(store: &ScheduleStore) -> Option<i64> {
-    store
-        .schedules
-        .iter()
-        .filter(|s| match s.status {
-            ScheduleStatus::Active => true,
-            ScheduleStatus::Running => s.cadence.is_repeating() && !s.is_expired(s.due_at),
-            _ => false,
-        })
-        .map(|s| s.due_at)
-        .min()
+    store.schedules.iter().filter(|s| is_waiting(s)).map(|s| s.due_at).min()
+}
+
+/// Whether a schedule has a time to come. A repeating one counts while it runs, by its next time: a shell that died
+/// during a run would otherwise leave it running for ever, with nothing to notice.
+fn is_waiting(s: &Schedule) -> bool {
+    match s.status {
+        ScheduleStatus::Active => true,
+        ScheduleStatus::Running => s.cadence.is_repeating() && !s.is_expired(s.due_at),
+        _ => false,
+    }
 }
 
 /// Open-shell folder lock path so `ringo schedule run` defers to an open shell on that folder (5.5).
@@ -1304,6 +1304,9 @@ pub fn render_timer_files(
                 )
             });
             let exe = xml_escape(&ringo_exe.to_string_lossy());
+            // launchd makes up for a time that passed asleep, not for one that passed switched off: `run` looks for that
+            // when the owner logs in, and does nothing when nothing is due.
+            let at_load = !is_check;
             let content = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
                  <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -1323,7 +1326,7 @@ pub fn render_timer_files(
                      <key>Hour</key><integer>{}</integer>\n\
                      <key>Minute</key><integer>{}</integer>\n\
                    </dict>\n\
-                   <key>RunAtLoad</key><false/>\n\
+                   <key>RunAtLoad</key><{at_load}/>\n\
                    <key>AbandonProcessGroup</key><true/>\n\
                  </dict>\n\
                  </plist>\n",
@@ -1408,6 +1411,15 @@ fn sync_os_timer_inner(
     if files.is_empty() {
         return Err("closed-Ringo schedules are not supported on this OS".into());
     }
+    // The entry starts a run as it is loaded too, so one that is right already is left alone: each run would load it again
+    // and so start the next.
+    if in_timer_job
+        && files
+            .iter()
+            .all(|(p, c)| fs::read_to_string(p).is_ok_and(|now| now == *c))
+    {
+        return Ok(());
+    }
     for (path, content) in &files {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -1429,10 +1441,13 @@ fn sync_os_timer_inner(
 /// Unloads the launchd entry by its name, then loads it again from its file or takes the file away. Unloading by the
 /// file's path fails once the file is gone, and leaves the entry in place until the owner logs out. launchd ends the
 /// job it unloads, and with a job whatever is left in the job's process group, so from inside a timer run a helper in a
-/// session of its own does this once the run is over.
+/// session of its own does this once the run is over. From anywhere else a run that is going on is left alone: it sets
+/// or removes the entry as it ends.
 fn launchctl(plist: &Path, load: bool, in_timer_job: bool) -> Result<(), String> {
     const SCRIPT: &str = r#"
-[ "$3" = 1 ] && sleep 1
+if [ "$3" = 1 ]; then sleep 1
+elif launchctl print "$1" 2>/dev/null | grep -q 'state = running'; then exit 0
+fi
 [ "$4" = 1 ] || rm -f "$2"
 launchctl bootout "$1" 2>/dev/null
 for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -1670,7 +1685,11 @@ pub fn rearm_timer_if_enabled(state_root: &Path, home: &Path, exe: &Path) -> Res
 fn rearm_timer_if_enabled_inner(state_root: &Path, home: &Path, exe: &Path, in_timer_job: bool) -> Result<(), String> {
     let store = load_store(state_root)?;
     if !store.closed_timer_enabled {
-        return Ok(());
+        // turned off while this run was going
+        return match in_timer_job {
+            true => remove_os_timer_inner(TimerBackend::current(), home, true),
+            false => Ok(()),
+        };
     }
     let due = earliest_global_due(&store);
     sync_os_timer_inner(TimerBackend::current(), home, exe, due, &SystemTz, false, in_timer_job)
@@ -2435,6 +2454,14 @@ mod tests {
             "launchd plist must keep AbandonProcessGroup=true so detached re-arm survives job exit: {}",
             mac[0].1
         );
+        // a time that passed switched off is looked for at login; a check waits for its own time
+        let at_load = |is_check| {
+            let (home, exe) = (Path::new("/Users/me"), Path::new("/usr/local/bin/ringo"));
+            render_timer_files(TimerBackend::Launchd, home, exe, t0, &tz, is_check)[0]
+                .1
+                .contains("<key>RunAtLoad</key><true/>")
+        };
+        assert!(at_load(false) && !at_load(true));
         let linux = render_timer_files(
             TimerBackend::SystemdUser,
             Path::new("/home/me"),
@@ -2551,7 +2578,9 @@ mod tests {
             claimed(&dir, t0 + 3660).as_slice(),
             [ClaimOutcome::Run { late: false, .. }]
         ));
-        assert_eq!(earliest_global_due(&load_store(&dir).unwrap()), Some(t0 + 7200));
+        let store = load_store(&dir).unwrap();
+        assert_eq!(earliest_global_due(&store), Some(t0 + 7200));
+        assert_eq!(next_due_in(&store, &s.repo), Some(t0 + 7200));
         release_unstarted_claim(&dir, s.id).unwrap();
         assert_eq!(only(&dir).runs_started, 0);
         assert!(matches!(

@@ -1144,6 +1144,8 @@ pub struct Session {
     /// `RINGO_NATIVE_TOOLS=strict`: and nothing else for files and commands. Claude is started without its built-in
     /// tools and Codex without its shell and with a sandbox its own edits cannot leave a mark in.
     pub native_strict: bool,
+    /// The question the owner is typing a secret for. It stays the pending one until it is answered or gone.
+    pub held_ask: Option<(usize, String)>,
     /// True when this `Session` is running a closed-Ringo scheduled turn (`ringo schedule run`): bare env, no secrets.
     pub scheduled_closed: bool,
     /// Snapshotted `PATH` for a closed-Ringo scheduled turn (5.5 bare env).
@@ -2031,6 +2033,7 @@ impl Session {
             tools_mcp: env_flag("RINGO_TOOLS_MCP"),
             native_tools,
             native_choice,
+            held_ask: None,
             native_strict,
             native_cli,
             scheduled_closed: false,
@@ -6040,7 +6043,7 @@ impl Session {
                             Some("refused: helpers and peer turns cannot ask for secrets".into())
                         } else if job.scheduled || self.scheduled_closed {
                             Some("refused: scheduled runs cannot ask for secrets".into())
-                        } else if !self.native_tools {
+                        } else if !(self.native_tools || self.has_full()) {
                             Some("refused: `run --secret` requires RINGO_NATIVE_TOOLS".into())
                         } else {
                             #[cfg(unix)]
@@ -6055,8 +6058,7 @@ impl Session {
                             }
                         };
                         if let Some(why) = refuse {
-                            self.answer_secret_log(id, &p, &why);
-                            self.send_answer(id, &p, false);
+                            self.refuse_secret(id, &p, &why);
                         } else {
                             // without a sandbox nothing keeps the command from the network, whatever the settings say
                             let boxed = self.jobs[id - 1].leave.as_ref().is_some_and(|l| l.boxed);
@@ -6504,7 +6506,11 @@ impl Session {
 
     /// The oldest action an agent waits on the owner for, across every job: (job, what it asks).
     pub fn pending(&self) -> Option<(usize, &Permission)> {
-        self.jobs.iter().find_map(|j| j.asks.front().map(|p| (j.id, p)))
+        let held = self.held_ask.as_ref().and_then(|(id, request)| {
+            let asks = &self.jobs.get(id.wrapping_sub(1))?.asks;
+            asks.iter().find(|p| p.id == *request).map(|p| (*id, p))
+        });
+        held.or_else(|| self.jobs.iter().find_map(|j| j.asks.front().map(|p| (j.id, p))))
     }
 
     /// How many actions wait on the owner, across every job.
@@ -6616,15 +6622,14 @@ impl Session {
             .ok_or_else(|| format!("#{id} is no longer waiting for that question"))?;
         let ask = &p.wants.secrets[0];
         if let Some(why) = secrets::refusal(&ask.name, &ask.command) {
-            self.answer_secret_log(id, &p, why);
-            self.send_answer(id, &p, false);
+            self.refuse_secret(id, &p, why);
             return Err(why.into());
         }
         let steps = workbench::gate::steps_of(&p.input);
         if workbench::script::parse(&steps).len() != 1 {
-            self.answer_secret_log(id, &p, "refused (extra steps in secret call)");
-            self.send_answer(id, &p, false);
-            return Err("refused: a `run --secret` step must be the only step in its `do` call".into());
+            let why = "refused: a `run --secret` step must be the only step in its `do` call";
+            self.refuse_secret(id, &p, why);
+            return Err(why.into());
         }
         let steps_hash = trace::sha256_hex(steps.as_bytes())[..32].to_string();
         let cwd = self.copy_of(id).unwrap_or_else(|| self.repo.clone());
@@ -6642,8 +6647,7 @@ impl Session {
         #[cfg(unix)]
         {
             let Some(broker) = self.jobs[id - 1].secret_broker.as_ref() else {
-                self.answer_secret_log(id, &p, "refused (no secret broker)");
-                self.send_answer(id, &p, false);
+                self.refuse_secret(id, &p, "refused: secret runner is not available for this turn");
                 return Err("secret runner is not available for this turn".into());
             };
             broker.approve(secrets::ApprovedSecret {
@@ -6655,17 +6659,29 @@ impl Session {
                 wrap,
                 limit: Duration::from_secs(600),
             });
+            self.keep_what_changes(id, &p);
+            self.answer_secret_log(id, &p, "you allowed (secret)");
+            self.answer_by(id, &p, "you allowed (secret)");
+            Ok(format!("you allowed secret {} once", p.wants.secrets[0].name))
         }
         #[cfg(not(unix))]
         {
             let _ = (steps_hash, cwd, wrap, secret_input);
-            self.answer_secret_log(id, &p, "refused (unsupported platform)");
-            self.send_answer(id, &p, false);
-            return Err("`run --secret` requires Unix domain sockets in this build".into());
+            self.refuse_secret(
+                id,
+                &p,
+                "refused: `run --secret` requires Unix domain sockets in this build",
+            );
+            Err("`run --secret` requires Unix domain sockets in this build".into())
         }
-        self.answer_secret_log(id, &p, "you allowed (secret)");
-        self.answer_by(id, &p, "you allowed (secret)");
-        Ok(format!("you allowed secret {} once", ask.name))
+    }
+
+    /// Turns a secret request away without the owner, and says why to the agent: told that the owner declined, it would
+    /// neither mend its call nor report what happened.
+    fn refuse_secret(&mut self, id: usize, p: &Permission, why: &str) {
+        self.answer_secret_log(id, p, why);
+        self.jobs[id - 1].push_log(why.to_string());
+        self.send_said(id, p, false, why);
     }
 
     /// Log a secret request decision to `actions.jsonl` with only name, command, and answer (never value or length).
@@ -6913,6 +6929,11 @@ impl Session {
     }
 
     fn send_answer(&self, id: usize, p: &Permission, allow: bool) {
+        self.send_said(id, p, allow, "The owner declined this action.");
+    }
+
+    /// The same, with what an agent whose protocol has room for it (Claude's) is told of a no.
+    fn send_said(&self, id: usize, p: &Permission, allow: bool, why_not: &str) {
         if matches!(self.jobs[id - 1].kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Codex) {
             // Codex's id is a number or a string, kept as its JSON (`Parser::codex`)
             let request: serde_json::Value = serde_json::from_str(&p.id).unwrap_or_default();
@@ -6931,7 +6952,7 @@ impl Session {
         let response = if allow {
             serde_json::json!({"behavior": "allow", "updatedInput": p.input})
         } else {
-            serde_json::json!({"behavior": "deny", "message": "The owner declined this action."})
+            serde_json::json!({"behavior": "deny", "message": why_not})
         };
         let line = serde_json::json!({"type": "control_response", "response": {"subtype": "success", "request_id": p.id,
                                       "response": response}});
@@ -7570,6 +7591,10 @@ impl Session {
         }
         // the kept processes between turns: their input closes, and they exit at its end (the stops below are for turns)
         self.warm.shutdown_all();
+        #[cfg(unix)]
+        for broker in self.jobs.iter_mut().filter_map(|j| j.secret_broker.take()) {
+            broker.stop();
+        }
         for job in self.jobs.iter().filter(|j| j.running()) {
             if let Some(pid) = job.pid {
                 job.request_cancel();
@@ -10540,6 +10565,26 @@ sleep 10 & wait $!"#;
         assert!(held.contains("\nnetwork: no\n"), "{held}");
         assert!(free.ends_with("\ncommand:\ndeploy <<EOF\nnetwork: no\nEOF"), "{free}");
         assert_eq!(asked(true, true), None, "a schedule's turn cannot ask");
+
+        // the one a value is being typed for stays on the screen, also when an earlier turn asks something
+        assert_eq!(s.pending().unwrap().0, 1);
+        s.held_ask = Some((2, "0".into()));
+        assert_eq!(s.pending().unwrap().0, 2);
+        s.jobs[1].asks.clear();
+        assert_eq!(s.pending().unwrap().0, 1);
+
+        // Ringo's own no gives its reason, not the owner's name
+        let (input, heard) = std::sync::mpsc::channel();
+        s.jobs[0].input = Some(input);
+        let input = serde_json::json!({"steps": "run ls\nrun --secret TOK: deploy"});
+        let p = parse::work_permission("7".into(), &input, Path::new(""), None);
+        s.tx.send(Event::Note(1, Note::Permission(p))).unwrap();
+        s.pump();
+        let said = heard.try_recv().unwrap().unwrap();
+        assert!(
+            said.contains("must be the only step") && !said.contains("owner"),
+            "{said}"
+        );
     }
 
     #[test]

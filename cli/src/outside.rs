@@ -580,6 +580,7 @@ impl Session {
             commands.extend(p.wants.commands.iter().filter(free).map(|c| c.command.clone()));
             let typed = p.wants.typing.iter().filter(|t| t.held.is_none());
             commands.extend(typed.map(|t| t.typed.text()));
+            commands.extend(p.wants.secrets.iter().map(|s| s.command.clone()));
         } else {
             files.extend(
                 ["file_path", "notebook_path"]

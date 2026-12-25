@@ -428,7 +428,8 @@ output. [What that covers and what it does not](../reference/NATIVE-TOOLS.md#a-c
 
 - A schedule runs in the mode it was made in, or the shell's present one if that allows less, and never in `full`. Each
   time is one turn: no retry, review or handoff follows it.
-- A time missed by up to 12 hours is run once, marked late. A run that was cut short is not run again.
+- A time missed by up to 12 hours, asleep or switched off, is run once, marked late. A run that was cut short is not run
+  again.
 - While a plan is used up, runs are skipped. After 3 failures in a row a schedule stops.
 - With Ringo closed, an agent that may edit works in a copy, which the next shell in that folder offers for `/diff` and
   `/apply`. Questions get a no. `/connect`'s web and connector settings hold.

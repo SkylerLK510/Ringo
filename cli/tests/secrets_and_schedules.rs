@@ -5,9 +5,11 @@ use ringo_cli::schedules::{
     self, Cadence, ClaimOutcome, ClaimRequest, DEFAULT_CLOSED_TIMEOUT_SECS, Schedule, ScheduleMode, ScheduleStatus,
     SystemTz, acquire_shell_lock, add_schedule, claim_next_due, is_shell_open, load_store, run_check_probe,
 };
+#[cfg(unix)]
+use ringo_cli::secrets::SecretBroker;
 use ringo_cli::secrets::{
-    self, ApprovedSecret, BrokerRequest, SecretBroker, SecretInput, SecretRef, SecretValue, request_via_socket,
-    resolve_ref_with, run_secret_command,
+    self, ApprovedSecret, BrokerRequest, SecretInput, SecretRef, SecretValue, request_via_socket, resolve_ref_with,
+    run_secret_command,
 };
 use ringo_cli::workbench::{self, Config, Workbench};
 use ringo_cli::{Decision, Mode, Session};
@@ -365,6 +367,11 @@ fn concurrent_schedule_claims_run_exactly_once_and_shell_lock_works() {
         "second shell must still protect folder"
     );
     drop(l2);
+    // a program another test is starting at this moment has the file open too, until it runs
+    let free = std::time::Instant::now();
+    while is_shell_open(&root, &lock_repo) && free.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(10));
+    }
     assert!(!is_shell_open(&root, &lock_repo));
 
     // Repeating schedule survives a dead running pid (returns Active for future slots without rerunning the dead slot).

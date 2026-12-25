@@ -384,13 +384,17 @@ fn provider_args<'a>(words: &'a [&'a str]) -> Option<&'a [&'a str]> {
     Some(&words[at + 1..])
 }
 
-/// Whether a command would sign in to a provider, however it is started (`sudo`, `sh -c`, `npx`, `timeout`, a path) and
+/// Whether a command would sign in to a provider or out of it, however it is started (`sudo`, `sh -c`, `npx`, `timeout`, a path) and
 /// wherever its options stand. Ringo never holds a provider login; use `/setup`.
 pub fn is_provider_login(command: &str) -> bool {
     segments(command).iter().any(|words| {
         provider_args(words).is_some_and(|args| {
-            args.iter()
-                .any(|w| matches!(*w, "auth" | "login" | "signin" | "sign-in" | "setup-token"))
+            args.iter().any(|w| {
+                matches!(
+                    w.trim_start_matches('/'),
+                    "auth" | "login" | "signin" | "sign-in" | "setup-token" | "logout" | "signout" | "sign-out"
+                )
+            })
         })
     })
 }
@@ -401,7 +405,14 @@ pub fn refusal(name: &str, command: &str) -> Option<&'static str> {
     if is_provider_login(command) {
         return Some("refused: Ringo never handles provider logins with --secret; use /setup instead");
     }
-    if crate::withheld(name) && segments(command).iter().any(|words| provider_args(words).is_some()) {
+    let segments = segments(command);
+    // under its own name, or put there by the command: `OPENAI_API_KEY=$K codex exec hi`
+    let keyed = crate::withheld(name)
+        || segments
+            .iter()
+            .flatten()
+            .any(|w| w.split_once('=').is_some_and(|(to, _)| crate::withheld(to)));
+    if keyed && segments.iter().any(|words| provider_args(words).is_some()) {
         return Some("refused: this would give a model provider's program an API key to bill");
     }
     None
@@ -834,10 +845,22 @@ pub struct SecretBroker {
     approved: Arc<Mutex<Option<ApprovedSecret>>>,
     cancel: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 #[cfg(unix)]
 impl SecretBroker {
+    /// Ends it as `drop` does, and waits until a command it was running is gone: a process that exits at once would
+    /// leave the command behind with the value.
+    pub fn stop(mut self) {
+        let worker = self.worker.take();
+        drop(self);
+        let started = Instant::now();
+        while worker.as_ref().is_some_and(|w| !w.is_finished()) && started.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     pub fn start(state_dir: &Path) -> Result<Self, String> {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
@@ -861,7 +884,7 @@ impl SecretBroker {
         let slot = approved.clone();
         let stop = cancel.clone();
         let quit = done.clone();
-        thread::spawn(move || {
+        let worker = thread::spawn(move || {
             // Waits without waking until the turn's tool calls, or `drop` does.
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { break };
@@ -882,6 +905,7 @@ impl SecretBroker {
             approved,
             cancel,
             done,
+            worker: Some(worker),
         })
     }
 
@@ -1099,6 +1123,15 @@ mod tests {
         assert!(refusal("OPENAI_API_KEY", "npm test").is_none());
         assert!(refusal("ANTHROPIC_API_KEY", "claude -p hi").is_some());
         assert!(refusal("GITHUB_TOKEN", "claude -p hi").is_none());
+        for command in [
+            "ANTHROPIC_API_KEY=$K claude -p hi",
+            "export OPENAI_API_KEY=\"$K\"; codex exec hi",
+            "codex logout",
+            "claude -p /login",
+        ] {
+            assert!(refusal("K", command).is_some(), "{command}");
+        }
+        assert!(refusal("K", "OPENAI_API_KEY=$K npm test").is_none());
     }
 
     #[test]

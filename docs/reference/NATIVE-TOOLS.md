@@ -352,6 +352,8 @@ the value into a hidden box, or name where it is: `op://vault/item/field` (1Pass
 
 - The value goes in on the command's input where the program reads it there (`sudo -S`, `--password-stdin`), else as the
   variable `NAME`. It is never an argument, and Ringo writes it nowhere.
+- Where `sudo` is set up to ask for no password, it leaves the password for the program it starts: `sudo -S tee FILE`
+  would then write it to `FILE`.
 - It is taken out of the output as it is, in base64 (also as a part of something longer, such as `curl -v` shows) and in
   URL form. A command that changes it in another way, saves it to a file or sends it on is not stopped from doing so: that
   is what the yes is about, and it is asked for each time, in full access too.
