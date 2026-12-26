@@ -1777,26 +1777,49 @@ pub(crate) fn private_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Load unexpired per-provider cache TTL observations from `<root>/cache_ttl.json`.
-/// Missing, unreadable, or corrupt files return an empty map so startup never fails.
-fn load_global_cache_ttl(root: &Path) -> HashMap<Agent, context_policy::LearnedTtl> {
-    let Ok(bytes) = fs::read(root.join(GLOBAL_CACHE_TTL)) else {
-        return HashMap::new();
-    };
-    let Ok(pairs) = serde_json::from_slice::<Vec<(String, context_policy::LearnedTtl)>>(&bytes) else {
-        return HashMap::new();
-    };
-    let now = limits::unix_now();
-    let mut out = HashMap::new();
-    for (name, learned) in pairs {
-        if let Some(agent) = Agent::from_name(&name) {
-            let default_s = agent.spec().adapter.protocol().cache_ttl_s();
-            if learned.holds(default_s, now) {
-                out.insert(agent, learned);
-            }
-        }
+/// Every entry of `<root>/cache_ttl.json`, whoever wrote it. A missing or corrupt file has none.
+fn read_global_cache_ttl(root: &Path) -> std::io::Result<Vec<(String, context_policy::LearnedTtl)>> {
+    match fs::read(root.join(GLOBAL_CACHE_TTL)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        read => Ok(serde_json::from_slice(&read?).unwrap_or_default()),
     }
-    out
+}
+
+/// The cache lives in `<root>/cache_ttl.json` that still hold here. A file that cannot be read has none, so that
+/// Ringo always starts.
+fn load_global_cache_ttl(root: &Path) -> HashMap<Agent, context_policy::LearnedTtl> {
+    let now = limits::unix_now();
+    let pairs = read_global_cache_ttl(root).unwrap_or_default();
+    let known = pairs.into_iter().filter_map(|(name, learned)| {
+        let agent = Agent::from_name(&name)?;
+        let default_s = agent.spec().adapter.protocol().cache_ttl_s();
+        learned.holds(default_s, now).then_some((agent, learned))
+    });
+    known.collect()
+}
+
+/// Has `learn` add to what every session knows of one agent's cache, and returns the result. It is read, learned from
+/// and written under one lock, so that no session undoes what another learned meanwhile. The entries of other agents,
+/// and of this one under another assumed life (`default_s`), stay as they are.
+fn update_global_cache_ttl(
+    root: &Path,
+    agent: Agent,
+    default_s: u64,
+    learn: impl Fn(Option<context_policy::LearnedTtl>) -> Option<context_policy::LearnedTtl>,
+) -> std::io::Result<Option<context_policy::LearnedTtl>> {
+    let path = root.join(GLOBAL_CACHE_TTL);
+    let _guard = state_file::lock(&path)?;
+    let mut pairs = read_global_cache_ttl(root)?;
+    let is_this = |(name, l): &(String, context_policy::LearnedTtl)| name == agent.name() && l.default_s == default_s;
+    let shared = pairs.iter().find(|p| is_this(p)).map(|p| p.1);
+    let updated = learn(shared);
+    if updated != shared {
+        pairs.retain(|p| !is_this(p));
+        pairs.extend(updated.map(|l| (agent.name().to_string(), l)));
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        state_file::replace(&path, &serde_json::to_vec(&pairs)?)?;
+    }
+    Ok(updated)
 }
 
 /// An absolute path with symlinks and `..`/`.` components resolved, even when the tail does not exist yet.
@@ -3191,15 +3214,20 @@ impl Session {
         };
         let default_s = agent.spec().adapter.protocol().cache_ttl_s();
         let was = self.effective_cache_ttl_s(agent);
-        let prior = self.observed_cache_ttl.get(&agent).copied();
-        let updated = context_policy::learn_cache_ttl(prior, default_s, limits::unix_now(), sample);
+        let own = self.observed_cache_ttl.get(&agent).copied();
+        let learn = |shared: Option<context_policy::LearnedTtl>| {
+            // what another session learned since counts, and this turn adds to it
+            let prior = own.filter(|o| shared.is_none_or(|s| o.at > s.at)).or(shared);
+            context_policy::learn_cache_ttl(prior, default_s, limits::unix_now(), sample)
+        };
+        let updated = update_global_cache_ttl(&self.root, agent, default_s, learn).unwrap_or_else(|e| {
+            self.record_diagnostic("cache_ttl", format!("{GLOBAL_CACHE_TTL} is not updated: {e}"));
+            learn(None)
+        });
         match updated {
             Some(learned) => self.observed_cache_ttl.insert(agent, learned),
             None => self.observed_cache_ttl.remove(&agent),
         };
-        if updated != prior {
-            self.persist_global_cache_ttl(agent, updated);
-        }
         let now = self.effective_cache_ttl_s(agent);
         (now != was).then(|| {
             format!(
@@ -3284,31 +3312,6 @@ impl Session {
             warm: idle_s <= ttl_s,
             measured: ttl_s != default_s,
         })
-    }
-
-    /// Atomically merge a single provider's updated cache TTL observation into `<root>/cache_ttl.json`.
-    /// Locking and merging on disk ensures concurrent sessions learning different providers do not clobber each other.
-    fn persist_global_cache_ttl(&mut self, agent: Agent, updated: Option<context_policy::LearnedTtl>) {
-        let path = self.root.join(GLOBAL_CACHE_TTL);
-        let write_result = (|| -> std::io::Result<()> {
-            let _guard = state_file::lock(&path)?;
-            let mut entries = load_global_cache_ttl(&self.root);
-            match updated {
-                Some(learned) => { entries.insert(agent, learned); }
-                None => { entries.remove(&agent); }
-            }
-            let mut pairs: Vec<(&str, context_policy::LearnedTtl)> = entries
-                .into_iter()
-                .map(|(a, l)| (a.name(), l))
-                .collect();
-            pairs.sort_by_key(|(name, _)| *name);
-            let bytes = serde_json::to_vec(&pairs)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            state_file::replace(&path, &bytes)
-        })();
-        if let Err(err) = write_result {
-            self.record_diagnostic("cache_ttl", format!("cache_ttl.json write skipped: {err}"));
-        }
     }
 
     /// Wall-clock seconds since `agent`'s last completed turn ended, surviving Mac sleep and `/restart`.
@@ -12518,6 +12521,83 @@ sleep 10 & wait $!"#;
         assert!(s.has_conversation(agent) && s.cache_warmth(agent).is_none());
         let report = s.context_report(&[agent]);
         assert!(report.contains("— (0m idle)") && !report.contains("warm ·"), "{report}");
+    }
+
+    #[test]
+    fn global_cache_ttl_adds_to_what_other_sessions_learned() {
+        let tmp = std::env::temp_dir().join(format!("ringo-shared-ttl-{}", crate::task::request_id()));
+        let [repo, state, home] = ["repo", "state", "home"].map(|name| tmp.join(name));
+        for dir in [&repo, &state, &home] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let file = state.join(GLOBAL_CACHE_TTL);
+        let agent = Agent::from_name("codex").unwrap();
+        let default_s = context_policy::CODEX_TTL_S;
+        let open = || Session::with_state_home(&repo, &state, &home).unwrap();
+        let entry = |ttl_s: u64, default_s: u64, ago: u64| context_policy::LearnedTtl {
+            ttl_s,
+            default_s,
+            at: limits::unix_now() - ago,
+            missed_s: None,
+        };
+        let write = |pairs: &[(&str, context_policy::LearnedTtl)]| {
+            state_file::replace(&file, &serde_json::to_vec(pairs).unwrap()).unwrap();
+        };
+
+        // a corrupt file starts nothing and stops nothing: the first thing learned replaces it
+        for corrupt in ["", "{not json", r#"{"codex": 5}"#, r#"[["codex", {"ttl_s": "long"}]]"#] {
+            fs::write(&file, corrupt).unwrap();
+            let mut s = open();
+            assert_eq!(s.effective_cache_ttl_s(agent), default_s);
+            resumed_turn(&mut s, agent, 900, 12_000, "m");
+            let kept = read_global_cache_ttl(&state).unwrap();
+            assert_eq!((kept.len(), kept[0].1.missed_s), (1, Some(900)), "{corrupt}");
+        }
+
+        // two sessions that opened together each see one early miss: together that is two
+        fs::remove_file(&file).unwrap();
+        let (mut one, mut two) = (open(), open());
+        resumed_turn(&mut one, agent, 900, 12_000, "m");
+        resumed_turn(&mut two, agent, 700, 12_000, "m");
+        assert_eq!(two.effective_cache_ttl_s(agent), 870);
+
+        // a session that holds something older takes the newer life, though its own turn shows nothing new
+        let mut stale = open();
+        stale.observed_cache_ttl.insert(agent, entry(1_200, default_s, 600));
+        write(&[("codex", entry(700, default_s, 60))]);
+        resumed_turn(&mut stale, agent, 60, 12_000, "m");
+        assert_eq!(stale.effective_cache_ttl_s(agent), 700);
+        assert_eq!(read_global_cache_ttl(&state).unwrap()[0].1.ttl_s, 700);
+        // and one whose own is past its time does not remove it
+        stale
+            .observed_cache_ttl
+            .insert(agent, entry(1_200, default_s, context_policy::LEARN_TTL_LIFE_S + 10));
+        resumed_turn(&mut stale, agent, 60, 12_000, "m");
+        assert_eq!(read_global_cache_ttl(&state).unwrap()[0].1.ttl_s, 700);
+
+        // entries this session has no use for are another's: other agents, and another assumed life
+        let others = [
+            ("claude", entry(600, 7, 60)),
+            ("codex", entry(500, 7, 60)),
+            ("later-agent", entry(400, 7, 60)),
+        ];
+        write(&others);
+        resumed_turn(&mut open(), agent, 900, 12_000, "m");
+        let kept = read_global_cache_ttl(&state).unwrap();
+        assert_eq!(kept.len(), 4);
+        for (name, learned) in others {
+            assert!(kept.contains(&(name.to_string(), learned)), "{name}");
+        }
+
+        // a file that cannot be written: the session still learns, and says so
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        let mut s = open();
+        resumed_turn(&mut s, agent, 900, 12_000, "m");
+        resumed_turn(&mut s, agent, 700, 12_000, "m");
+        assert_eq!(s.effective_cache_ttl_s(agent), 870);
+        assert!(s.diagnostics.iter().any(|d| d.source == "cache_ttl"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
