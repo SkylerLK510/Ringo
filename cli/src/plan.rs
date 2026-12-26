@@ -616,6 +616,9 @@ mod tests {
                 "--wait"
             ]
         );
-        assert_eq!(split_editor_command("nvim -u 'my init.lua'"), vec!["nvim", "-u", "my init.lua"]);
+        assert_eq!(
+            split_editor_command("nvim -u 'my init.lua'"),
+            vec!["nvim", "-u", "my init.lua"]
+        );
     }
 }

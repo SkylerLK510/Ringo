@@ -798,6 +798,22 @@ print(json.dumps({key:max(levels,key=levels.get) if levels else qid.startswith('
         self.assertEqual(report['status'], 'error')
         self.assertIn('mutated', report['error'])
 
+    def test_single_pass_claude_review_disables_prompt_caching(self):
+        spec = {k: v for k, v in {**self.spec, 'judge': 'claude'}.items() if k not in ('council', 'rubric', 'samples')}
+        path = self.root / 'task.json'
+        path.write_text(json.dumps(spec))
+        seen_backends = []
+
+        def call(backend, system, message, timeout_s):
+            seen_backends.append((system.startswith('Implement the task'), bool(backend.get('uncached'))))
+            if system.startswith('Implement the task'):
+                return json.dumps(self.proposal('def f(x): return 2*x\n')), {'cost_usd': 0.01}
+            return 'What this change does: adds f.\n\nNo defects found.', {'cost_usd': 0.01}
+
+        report = workflow.run(path, self.root / 'run', call_fn=call)
+        self.assertEqual(report['status'], 'ready_for_review')
+        self.assertEqual(seen_backends, [(True, False), (False, True)])
+
 
 if __name__ == '__main__':
     unittest.main()

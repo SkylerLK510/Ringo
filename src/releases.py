@@ -1,12 +1,10 @@
 """Local, human-approved Ringo releases. Management never runs the active release."""
-import argparse
 import contextlib
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
-import shutil
 import stat
 import sys
 import time
@@ -501,6 +499,7 @@ def update(root, source=HERE, check=False, measure=bench):
                 or {r['measurement']['baseline'] for r in reports} != {active}:
             raise ValueError('the speed check measured other releases')
         return reports
+    import shutil
     import backends
     rid = stage(source, root)
     kept = root / 'checks' / f'{rid}-{active}'
@@ -618,6 +617,7 @@ def execute(bundle, metadata, argv):
     sys.dont_write_bytecode = True
     sys.argv = [str(bundle / 'ringo.py'), *argv]
     if argv in ([], ['--help'], ['-h']):
+        import argparse
         parser = argparse.ArgumentParser(prog='ringo.py', description='Pinned Ringo runtime: review, design, work, research.')
         for name in ('review', 'design', 'work', 'research'):
             parser.add_argument_group(name)
@@ -638,6 +638,7 @@ def execute(bundle, metadata, argv):
 
 
 def main(argv=None):
+    import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state', type=Path)
     commands = parser.add_subparsers(dest='command', required=True)

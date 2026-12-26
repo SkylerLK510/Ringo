@@ -22,13 +22,17 @@ ringo — your coding agents, together in one terminal.
 Interactive shell:
   ringo                     open the shell (on a terminal); type /help there
   ringo --resume | -r       resume a previous conversation in this folder
+  ringo --resume WORDS      search saved conversations in every project
 
 Subscriptions, access & updates:
   ringo setup               connect, re-sign in, or remove coding agents (claude, codex, agy, grok)
   ringo login openai        sign in with ChatGPT (OAuth PKCE) for the `openai-plan` review backend
   ringo connect             manage connected services (GitHub, Git, ClickUp...) and web access (yes/no)
+  ringo mcp                 the MCP servers a line can name, one list for every agent (add, remove, on, off)
+  ringo billing             which agents bill an API key in place of your plan (none, until you say so)
   ringo env                 manage workspace targets for prompt context (--json, add, probe)
   ringo doctor | status     check connected subscriptions, billing hygiene, Python/git & limits (--json, --limits, --compliance)
+  ringo schedule ...        list, drop, run, or manage closed-Ringo schedules (refused under RINGO_CHILD)
   ringo update              check and apply updates for Ringo, connected agents & pipelines (--check, --json, --auto on|off)
 
 Pipelines:
@@ -61,10 +65,13 @@ const KNOWN_COMMANDS: &[&str] = &[
     "setup",
     "login",
     "connect",
+    "mcp",
+    "billing",
     "env",
     "workspace",
     "doctor",
     "status",
+    "schedule",
     "update",
     "review",
     "design",
@@ -118,6 +125,7 @@ fn main() -> ExitCode {
     let info = args.len() == 1 && matches!(command, Some("-h" | "--help" | "help" | "-V" | "--version" | "version"));
     let allowed = info
         || command == Some("ask-server")
+        || command == Some("compaction-hook")
         || command == Some("context-server")
         || command == Some("local-worker")
         || command == Some("tools")
@@ -140,8 +148,24 @@ fn main() -> ExitCode {
         None if terminal() => tui::run(tui::Start::New),
         Some("--resume" | "-r") if args.len() == 1 && terminal() => tui::run(tui::Start::Pick),
         // Keep accepting the handoff from shells built before --restart-from existed.
-        Some("--restart-from" | "--resume" | "-r") if args.len() == 2 && terminal() => {
+        Some("--restart-from") if args.len() == 2 && terminal() => {
             tui::run(tui::Start::Restarted(args[1].clone().into()))
+        }
+        Some("--resume" | "-r") if args.len() == 2 && terminal() => {
+            let path = PathBuf::from(&args[1]);
+            if path.file_name().is_some_and(|n| n == "resume.json") && path.is_file() {
+                tui::run(tui::Start::Restarted(path))
+            } else {
+                tui::run(tui::Start::Search(args[1].to_string_lossy().into_owned()))
+            }
+        }
+        Some("--resume" | "-r") if args.len() > 2 && terminal() => {
+            let words = args[1..]
+                .iter()
+                .map(|w| w.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ");
+            tui::run(tui::Start::Search(words))
         }
         None => {
             eprint!("{USAGE}");
@@ -163,13 +187,39 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
         Some(flag @ ("--resume" | "-r")) => {
-            eprintln!("ringo: {flag} takes at most one path: run `ringo {flag}` and pick the conversation there");
+            eprintln!("ringo: {flag} opens the shell, which needs a terminal: run it in one");
             ExitCode::from(2)
         }
         Some("setup") => setup::run_cli(&args[1..]),
         Some("connect") => connect::run_cli(&args[1..]),
+        Some(name @ ("mcp" | "billing")) => {
+            let words: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            let state = ringo_cli::state_root();
+            let said = if name == "mcp" {
+                let paused = connect::AccessConfig::load().paused_keywords();
+                let (repo, _) = task_binding(&std::env::current_dir().unwrap_or_default());
+                ringo_cli::mcp_list::handle(&state, &repo, &paused, &[], &words)
+            } else {
+                ringo_cli::billing::handle(&state, &words)
+            };
+            match said {
+                Ok(text) => {
+                    println!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("ringo {name}: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
         Some("env" | "workspace") => run_env_cli(&args[1..]),
         Some("doctor" | "status") => doctor::run_cli(&args[1..]),
+        Some("schedule") => {
+            let rest: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            let access = connect::AccessConfig::load();
+            ExitCode::from(ringo_cli::schedules::run_cli(&rest, access.web_access, access.paused_keywords()) as u8)
+        }
         Some("update") => updates::run_cli(&args[1..]),
         Some("-V" | "--version" | "version") => {
             match &ringo_cli::COMMIT[..ringo_cli::COMMIT.len().min(7)] {
@@ -181,6 +231,17 @@ fn main() -> ExitCode {
         Some("wait") => {
             let rest: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
             ExitCode::from(ringo_cli::rt::wait::main(&rest) as u8)
+        }
+        // `ringo compaction-hook <mode> --dir DIR`: a Claude Code hook; Claude Code runs it, not a person
+        Some("compaction-hook") => {
+            let rest: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            match ringo_cli::compaction_hooks::run_cli(&rest, std::io::stdin().lock(), std::io::stdout().lock()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(why) => {
+                    eprintln!("compaction-hook: {why}");
+                    ExitCode::FAILURE // not 2, which would block the agent
+                }
+            }
         }
         // `ringo ask-server DIR PEER...`: serves one turn's asks of other agents; an agent's program runs it, not a person
         Some("ask-server") => {

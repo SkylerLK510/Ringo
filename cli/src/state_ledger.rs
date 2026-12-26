@@ -1,7 +1,8 @@
 //! Session-level Proof-Carrying State Ledger (PCSL), deterministic Epoch Brief renderer,
 //! and Epistemic Completeness Check (ECC) with signed SHA-256 receipts.
 //!
-//! Invariants enforced deterministically (zero LLM calls):
+//! Invariants enforced deterministically (zero LLM calls; the one thing a model adds, `slm_delta`'s quotes of an
+//! agent's reply, is listed as unchecked and touches nothing below):
 //! - **G1 / G2 (Trust Boundary & Monotonic Supersession):** Only the owner's own messages, recorded by the shell
 //!   (`Session::handoff`; not a question one agent relays to another, not the local worker's prompt), may add
 //!   or supersede constraints (`REQUIRE`, `FORBID`, `PROCESS`). Assistant or tool outputs can never
@@ -114,6 +115,11 @@ pub enum LedgerEvent {
         witness_ref: String,
         turn: u32,
     },
+    /// A word-for-word quote of an agent's reply. Nobody checked it.
+    AddAgentStatement {
+        quote: String,
+        turn: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +144,7 @@ pub struct CompactionInvariantReceipt {
     pub evidence_handles: usize,
     /// True only when the brief as first rendered had no issues; an auto-repaired brief does not pass.
     pub ecc_passed: bool,
+    /// True only when the first rendering had issues and the second had none.
     pub auto_repaired: bool,
     pub issues: Vec<String>,
     pub brief_sha256: String,
@@ -155,14 +162,19 @@ pub struct StateLedger {
     interface_contracts: Vec<(String, String, u32)>,
     concurrent_digests: Vec<(String, u32)>,
     rollout_distillates: Vec<(String, String, u32)>,
+    agent_statements: Vec<(String, u32)>,
 }
+
+/// How many agent statements a brief carries, the newest.
+const BRIEF_STATEMENTS: usize = 20;
 
 impl StateLedger {
     pub fn load(session_dir: &Path) -> Self {
         let path = session_dir.join("state_ledger.jsonl");
         let receipts_path = session_dir.join("compaction_receipts.jsonl");
         let mut ledger = Self::empty(path, receipts_path);
-        ledger.reload_from_disk();
+        // a file that cannot be read shows nothing here, and stops a write (`lock_for_write`)
+        let _ = ledger.reload_from_disk();
         ledger
     }
 
@@ -184,20 +196,23 @@ impl StateLedger {
             interface_contracts: Vec::new(),
             concurrent_digests: Vec::new(),
             rollout_distillates: Vec::new(),
+            agent_statements: Vec::new(),
         }
     }
 
-    fn reload_from_disk(&mut self) {
+    fn reload_from_disk(&mut self) -> io::Result<()> {
         self.constraints.clear();
         self.refuted.clear();
         self.files.clear();
         self.interface_contracts.clear();
         self.concurrent_digests.clear();
         self.rollout_distillates.clear();
+        self.agent_statements.clear();
         self.next_turn = 0;
         // Read bytes: a torn multibyte character in the last record must not hide the valid prefix.
-        let Ok(bytes) = fs::read(&self.path) else {
-            return;
+        let bytes = match fs::read(&self.path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            read => read?,
         };
         for line in bytes.split(|b| *b == b'\n') {
             if line.is_empty() {
@@ -213,6 +228,7 @@ impl StateLedger {
                 self.apply_event(ev);
             }
         }
+        Ok(())
     }
 
     pub fn event_count_on_disk(&self) -> usize {
@@ -223,6 +239,17 @@ impl StateLedger {
             .lines()
             .filter(|line| serde_json::from_str::<LedgerEvent>(line).is_ok())
             .count()
+    }
+
+    /// The highest epoch a brief of this session has a receipt for, or 0. Fresh handoffs number theirs by job.
+    pub fn last_epoch(&self) -> u32 {
+        let bytes = fs::read(&self.receipts_path).unwrap_or_default();
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<CompactionInvariantReceipt>(line).ok())
+            .map(|receipt| receipt.epoch)
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn rollout_distillates(&self) -> &[(String, String, u32)] {
@@ -244,6 +271,12 @@ impl StateLedger {
             && self.interface_contracts.is_empty()
             && self.concurrent_digests.is_empty()
             && self.rollout_distillates.is_empty()
+            && self.agent_statements.is_empty()
+    }
+
+    /// What agents said, each with its turn, oldest first.
+    pub fn agent_statements(&self) -> &[(String, u32)] {
+        &self.agent_statements
     }
 
     pub fn active_constraints(&self) -> Vec<&Constraint> {
@@ -329,6 +362,12 @@ impl StateLedger {
                 self.next_turn = self.next_turn.max(turn);
                 self.rollout_distillates.push((text, witness_ref, turn));
             }
+            LedgerEvent::AddAgentStatement { quote, turn } => {
+                self.next_turn = self.next_turn.max(turn);
+                if !self.agent_statements.iter().any(|(old, _)| old == &quote) {
+                    self.agent_statements.push((quote, turn));
+                }
+            }
         }
     }
 
@@ -366,19 +405,48 @@ impl StateLedger {
         Ok(())
     }
 
+    /// Takes the writer lock and reads what is on disk now. An event built while it is held counts its id from every
+    /// writer's entries, so two writers cannot give the same id and lose one. A ledger that cannot be read is not taken
+    /// for an empty one: its ids would be given again.
+    fn lock_for_write(&mut self) -> io::Result<crate::blackboard_lock::LockGuard> {
+        let dir = self
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("missing ledger directory"))?;
+        fs::create_dir_all(dir)?;
+        let guard = crate::blackboard_lock::acquire_blackboard_lock(dir)?;
+        self.reload_from_disk()?;
+        Ok(guard)
+    }
+
+    /// Records quotes of one reply, each once.
+    pub fn record_agent_statements(&mut self, turn: u32, quotes: &[&str]) -> io::Result<()> {
+        let _guard = self.lock_for_write()?;
+        for quote in quotes {
+            if !self.agent_statements.iter().any(|(old, _)| old == quote) {
+                self.append_under_lock(LedgerEvent::AddAgentStatement {
+                    quote: quote.to_string(),
+                    turn,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Reloads under `blackboard.lock`, then appends one event so concurrent writers cannot lose a line.
     pub fn append_event_locked(&mut self, dir: &Path, ev: LedgerEvent) -> io::Result<()> {
         let _guard = crate::blackboard_lock::acquire_blackboard_lock(dir)?;
         if self.path.parent() != Some(dir) {
             return Err(io::Error::other("wrong ledger directory"));
         }
-        self.reload_from_disk();
+        self.reload_from_disk()?;
         self.append_under_lock(ev)
     }
 
     /// Guardrails G1 & G2: deterministic extraction of user constraints and AGM supersession
     /// strictly from an authenticated user turn.
     pub fn record_user_turn(&mut self, turn: u32, user_text: &str) -> io::Result<()> {
+        let _guard = self.lock_for_write()?;
         let sentences = split_sentences(user_text);
         for sentence in sentences {
             let trimmed = sentence.trim();
@@ -398,7 +466,7 @@ impl StateLedger {
                     .map(|c| c.id.clone())
                     .collect();
                 for cid in to_supersede {
-                    self.append_event(LedgerEvent::SupersedeConstraint {
+                    self.append_under_lock(LedgerEvent::SupersedeConstraint {
                         id: cid,
                         by_turn: turn,
                         reason: truncate_chars(trimmed, 120),
@@ -419,7 +487,7 @@ impl StateLedger {
                 // A rule of the opposite kind on the same topic is kept beside the older one, not swapped in for
                 // it: both carry their turn, and the newer turn wins where they truly conflict.
                 let id = format!("C{}", self.constraints.len() + 1);
-                self.append_event(LedgerEvent::AddConstraint {
+                self.append_under_lock(LedgerEvent::AddConstraint {
                     id,
                     kind,
                     text: norm,
@@ -438,6 +506,7 @@ impl StateLedger {
         if claim.is_empty() || witness.is_empty() {
             return Err("Guardrail G3: refuted hypothesis requires both claim and non-empty witness_ref".into());
         }
+        let _guard = self.lock_for_write().map_err(|e| e.to_string())?;
         if self
             .refuted
             .iter()
@@ -446,7 +515,7 @@ impl StateLedger {
             return Ok(());
         }
         let id = format!("R{}", self.refuted.len() + 1);
-        self.append_event(LedgerEvent::AddRefuted {
+        self.append_under_lock(LedgerEvent::AddRefuted {
             id,
             claim: truncate_chars(claim, 200),
             witness_ref: truncate_chars(witness, 120),
@@ -607,6 +676,15 @@ impl StateLedger {
             xml.push_str("  </refuted_hypotheses>\n");
         }
 
+        if !self.agent_statements.is_empty() {
+            xml.push_str("  <agent_statements note=\"said by the agent, not checked\">\n");
+            let older = self.agent_statements.len().saturating_sub(BRIEF_STATEMENTS);
+            for (quote, turn) in &self.agent_statements[older..] {
+                xml.push_str(&format!("    <said turn=\"{turn}\">{}</said>\n", xml_escape(quote)));
+            }
+            xml.push_str("  </agent_statements>\n");
+        }
+
         if !freshness.is_empty() {
             xml.push_str("  <working_set>\n");
             for (path, state) in &freshness {
@@ -636,45 +714,51 @@ impl StateLedger {
         }
     }
 
-    /// Runs the deterministic Epistemic Completeness Check (ECC) over a rendered `EpochBrief`,
-    /// auto-repairs if any invariant is violated, signs the brief with SHA-256, and appends the
-    /// `CompactionInvariantReceipt` to `<session_dir>/compaction_receipts.jsonl`.
-    pub fn verify_and_sign(
-        &self,
-        brief: &mut EpochBrief,
-        evidence_count: usize,
-        repo: Option<&Path>,
-    ) -> CompactionInvariantReceipt {
+    /// What the Epistemic Completeness Check (ECC) finds wrong with a rendered brief, in its text alone.
+    fn ecc_issues(&self, xml: &str) -> Vec<String> {
         let mut issues = Vec::new();
-        let mut auto_repaired = false;
-
         // 1. Every active constraint ID must be present.
         for c in self.active_constraints() {
             let needle = format!("id=\"{}\"", c.id);
-            if !brief.xml.contains(&needle) {
+            if !xml.contains(&needle) {
                 issues.push(format!("missing active constraint {}", c.id));
             }
         }
         // 2. Zero superseded constraint IDs may appear as active constraints.
         for c in self.superseded_constraints() {
             let needle = format!("<constraint id=\"{}\"", c.id);
-            if brief.xml.contains(&needle) {
+            if xml.contains(&needle) {
                 issues.push(format!("superseded constraint {} listed as active", c.id));
             }
             let shown = format!("<superseded id=\"{}\"", c.id);
-            if !brief.xml.contains(&shown) {
+            if !xml.contains(&shown) {
                 issues.push(format!("superseded constraint {} missing from the brief", c.id));
             }
         }
         // 3. Lookup contract must be present.
-        if !brief.xml.contains("<ringo_lookup_contract>") {
+        if !xml.contains("<ringo_lookup_contract>") {
             issues.push("missing <ringo_lookup_contract>".into());
         }
+        issues
+    }
 
-        if !issues.is_empty() {
-            // Deterministic auto-repair: re-render cleanly from authoritative ledger state.
+    /// Runs the ECC over a rendered `EpochBrief`, renders it again from the ledger if any invariant is violated and
+    /// checks that too, fingerprints the brief with SHA-256, and appends the `CompactionInvariantReceipt` to
+    /// `<session_dir>/compaction_receipts.jsonl`.
+    pub fn verify_and_sign(
+        &self,
+        brief: &mut EpochBrief,
+        evidence_count: usize,
+        repo: Option<&Path>,
+    ) -> CompactionInvariantReceipt {
+        let mut issues = self.ecc_issues(&brief.xml);
+        let ecc_passed = issues.is_empty();
+        let mut auto_repaired = false;
+        if !ecc_passed {
             *brief = self.render_epoch_brief(brief.epoch, evidence_count, repo, brief.tools);
-            auto_repaired = true;
+            let left = self.ecc_issues(&brief.xml);
+            auto_repaired = left.is_empty();
+            issues.extend(left.into_iter().map(|issue| format!("after repair: {issue}")));
         }
 
         let mut hasher = Sha256::new();
@@ -691,7 +775,7 @@ impl StateLedger {
             superseded_listed: self.superseded_constraints().len(),
             refuted_hypotheses: self.refuted.len(),
             evidence_handles: evidence_count,
-            ecc_passed: issues.is_empty(),
+            ecc_passed,
             auto_repaired,
             issues,
             brief_sha256,
@@ -758,11 +842,22 @@ fn opens_with<'a>(text: &'a str, word: &str) -> Option<&'a str> {
         .map(|rest| rest.trim_start_matches(|c: char| !c.is_alphanumeric()))
 }
 
+/// The sentences of what the owner typed. A `.` ends one only before a space or the end, a closing quote or bracket
+/// aside, so `src/lib.rs` and `v1.2.3` stay whole.
 fn split_sentences(text: &str) -> Vec<&str> {
-    text.split(['\n', '.', ';'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect()
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (at, mark) in text.match_indices(['\n', ';', '.']) {
+        let after =
+            text[at + 1..].trim_start_matches(['.', '"', '\'', '`', ')', ']', '*', '_', '\u{201d}', '\u{2019}']);
+        if mark != "." || after.is_empty() || after.starts_with(char::is_whitespace) {
+            out.push(text[start..at].trim());
+            start = at + 1;
+        }
+    }
+    out.push(text[start..].trim());
+    out.retain(|s| !s.is_empty());
+    out
 }
 
 pub(crate) fn classify_constraint(lower: &str) -> Option<ConstraintKind> {
@@ -1149,6 +1244,61 @@ mod tests {
         );
         assert_eq!(xml_escape(r#"a&b<c>"d""#), "a&amp;b&lt;c&gt;&quot;d&quot;");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_sentences_preserves_filename_and_version_dots() {
+        let got = split_sentences("Never edit cli/src/state_ledger.rs. Always pin v1.2.3; keep tests green.");
+        assert_eq!(
+            got,
+            vec![
+                "Never edit cli/src/state_ledger.rs",
+                "Always pin v1.2.3",
+                "keep tests green"
+            ]
+        );
+        assert_eq!(
+            split_sentences("\"Never push to main.\" Then (use ruff.) Wait... Read ../a.md"),
+            vec!["\"Never push to main", "\" Then (use ruff", ") Wait", "Read ../a.md"]
+        );
+    }
+
+    #[test]
+    fn a_ledger_that_cannot_be_read_is_not_written_as_if_it_were_empty() {
+        let dir = std::env::temp_dir().join(format!("ringo-ledger-unread-{}", crate::task::request_id()));
+        let file = dir.join("state_ledger.jsonl");
+        fs::create_dir_all(&file).unwrap(); // a folder in its place: reading it fails, and it is there
+        let mut ledger = StateLedger::load(&dir);
+        assert!(ledger.record_user_turn(1, "Never edit a.rs.").is_err());
+        assert!(ledger.active_constraints().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writers_that_loaded_before_each_other_wrote_give_new_ids_and_lose_nothing() {
+        let dir = std::env::temp_dir().join(format!("ringo-ledger-writers-{}", crate::task::request_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let writers: Vec<_> = (0..4).map(|n| (n, StateLedger::load(&dir))).collect();
+        std::thread::scope(|scope| {
+            for (n, mut ledger) in writers {
+                scope.spawn(move || {
+                    for i in 0..5 {
+                        ledger
+                            .record_user_turn(1, &format!("Never edit file {n}-{i}."))
+                            .unwrap();
+                        ledger
+                            .record_refuted(1, &format!("approach {n}-{i}"), "turn:1")
+                            .unwrap();
+                        ledger.record_agent_statements(1, &[&format!("said {n}-{i}")]).unwrap();
+                    }
+                });
+            }
+        });
+        let ledger = StateLedger::load(&dir);
+        assert_eq!(ledger.active_constraints().len(), 20);
+        assert_eq!(ledger.refuted_hypotheses().len(), 20);
+        assert_eq!(ledger.agent_statements().len(), 20);
         let _ = fs::remove_dir_all(&dir);
     }
 }

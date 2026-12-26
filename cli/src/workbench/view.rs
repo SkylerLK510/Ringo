@@ -19,6 +19,8 @@ const LONG: usize = 90;
 const NEAR: usize = 14;
 /// An outline longer than this says less of each symbol instead.
 pub(super) const OUTLINE: usize = 10 << 10;
+/// A single bare file past this many bytes is outlined rather than dumped whole.
+pub(super) const WHOLE_CAP: usize = 36 << 10;
 
 /// Bytes of pictures in one reply: the Messages API takes 5 MB of base64 an image, and base64 is a third longer.
 const MOST_PICTURE: usize = 3_500_000;
@@ -345,7 +347,7 @@ impl Workbench {
             }
         }
         let left = room.saturating_sub(used.len());
-        let size = file.span(s.doc, s.end).len() + 5 * (s.end - s.doc);
+        let size = file.span(s.doc, s.end).len();
         let members: Vec<usize> = (0..file.symbols().len())
             .filter(|&i| file.symbols()[i].parent == Some(hit))
             .collect();
@@ -440,8 +442,8 @@ impl Workbench {
         }
         let head = format!("== {} {n} lines\n", file.path);
         // a lockfile or a data file has long lines that are cut, so its size does not count against it
-        let size: usize = (1..=n).map(|i| file.line(i).len().min(WIDE) + 5).sum();
-        if size + head.len() <= room || file.symbols().len() < 3 {
+        let size: usize = (1..=n).map(|i| file.line(i).len().min(WIDE) + 1).sum();
+        if size + head.len() <= room.min(WHOLE_CAP) || file.symbols().len() < 3 {
             return self.stretch(file, head, 1, n, room);
         }
         let all: Vec<usize> = (0..file.symbols().len())
@@ -485,8 +487,8 @@ impl Workbench {
         head + &self.listing(file, a, b, left)
     }
 
-    /// `N code` lines, an empty line bare. Records them as shown, so an edit may go by their numbers. What does not
-    /// fit is named.
+    /// Clean source lines without per-line numbers. Records them as shown, so line-based edits stay anchored. What
+    /// does not fit is named.
     pub(super) fn listing(&mut self, file: &File, a: usize, b: usize, room: usize) -> String {
         let mut page = Page::new(room.max(200));
         let mut last = a;
@@ -495,7 +497,7 @@ impl Workbench {
             let fits = if line.is_empty() {
                 page.line("")
             } else {
-                page.line(&format!("{n} {}", clip(line, WIDE)))
+                page.line(&clip(line, WIDE))
             };
             if !fits {
                 break;
@@ -553,7 +555,7 @@ impl Workbench {
             }
             Err(why) => return Err(why),
         };
-        let mut tries: Vec<(Result<Regex, regex::Error>, &str)> = Vec::new();
+        let mut tries: Vec<(String, bool, &str)> = Vec::new();
         let build = |pattern: &str, loose: bool| {
             let pattern = if *word {
                 format!(r"\b(?:{pattern})\b")
@@ -569,34 +571,34 @@ impl Workbench {
         };
         let plain = regex::escape(&query);
         if *regex {
-            tries.push((build(&query, *ignore_case), ""));
-            tries.push((build(&plain, *ignore_case), " as plain text"));
-            tries.push((build(&query, true), " in any case"));
+            tries.push((query.clone(), *ignore_case, ""));
+            tries.push((plain.clone(), *ignore_case, " as plain text"));
+            tries.push((query.clone(), true, " in any case"));
         } else {
-            tries.push((build(&plain, *ignore_case), ""));
+            tries.push((plain.clone(), *ignore_case, ""));
             if query.contains(['|', '*', '\\', '[', '^', '$', '+', '?']) {
-                tries.push((build(&query, *ignore_case), " as a pattern"));
+                tries.push((query.clone(), *ignore_case, " as a pattern"));
             }
             // `fn go(|go(` is no pattern, but it is plain what it asks for
             if query.contains('|') {
                 let parts = query.split('|').map(str::trim).filter(|p| !p.is_empty());
                 let any: Vec<String> = parts.map(regex::escape).collect();
-                tries.push((build(&any.join("|"), *ignore_case), ", any of them"));
+                tries.push((any.join("|"), *ignore_case, ", any of them"));
             }
-            tries.push((build(&plain, true), " in any case"));
+            tries.push((plain, true, " in any case"));
             if let Some(loose) = loosely(&query) {
-                tries.push((build(&loose, true), " with its words joined any way"));
+                tries.push((loose, true, " with its words joined any way"));
             }
         }
         // grep's way to write `|`: right after the text as it stands
         if query.contains(r"\|") {
-            tries.insert(1, (build(&query.replace(r"\|", "|"), *ignore_case), " as a pattern"));
+            tries.insert(1, (query.replace(r"\|", "|"), *ignore_case, " as a pattern"));
         }
         let mut wrong = None;
         let mut hits: Vec<(File, Vec<usize>)> = Vec::new();
         let mut how = "";
-        for (re, note) in tries {
-            let re = match re {
+        for (pat, loose, note) in tries {
+            let re = match build(&pat, loose) {
                 Ok(re) => re,
                 Err(e) => {
                     wrong.get_or_insert(e.to_string().lines().last().unwrap_or("a bad pattern").to_string());

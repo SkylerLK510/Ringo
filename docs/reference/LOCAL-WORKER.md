@@ -170,7 +170,8 @@ certification, two-call ceiling or worktree isolation applies.
   owner, outside the repository):
   - `local_threads/*.json`: the whole conversation, file contents included;
   - the evidence store (`evidence/blobs/`) of folded tool output;
-  - the owner-rules ledger, `state_ledger.jsonl`, which holds the owner's own words only;
+  - the state ledger, `state_ledger.jsonl`: the owner's rules (from the owner's own words only), failed approaches and,
+    with [a local model set for it](SHELL.md#a-local-models-quotes), quotes of agents' replies;
   - `compaction_receipts.jsonl` and the `spans.jsonl` hash chain, which `ringo trace-audit SESSION_DIR` checks.
 - A fresh `@ollama` conversation always opens with Ringo's `<ringo_epoch_brief>` (owner rules and evidence
   handles). Claude and Codex get it only with `RINGO_EPOCH_BRIEF=1`, and the `ringo_ctx` tools only with

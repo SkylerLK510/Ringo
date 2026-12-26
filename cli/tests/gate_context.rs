@@ -1368,6 +1368,27 @@ fn embedded_python_units_is_context_py_s() {
 }
 
 #[test]
+fn many_sources_in_one_go_get_the_answers_each_gets_alone() {
+    let sources = [
+        "def f():\n    pass\n",
+        "def (:",
+        "X = 1\n",
+        "class A:\n    def g(self): pass\n",
+    ];
+    let points = BTreeSet::from([2]);
+    let requests: Vec<_> = sources.iter().map(|s| (*s, &points)).collect();
+    let together: Vec<_> = context::python_units_many(&requests).unwrap();
+    assert_eq!(together.len(), sources.len());
+    for (source, answer) in sources.iter().zip(together) {
+        assert_eq!(
+            answer.unwrap(),
+            context::python_units(source, &points).unwrap(),
+            "{source:?}"
+        );
+    }
+}
+
+#[test]
 fn structured_helpers_match_python() {
     let diffs = [
         "@@ -10,2 +9,0 @@\n@@ -20 +19 @@\n",

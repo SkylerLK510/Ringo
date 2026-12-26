@@ -2970,7 +2970,8 @@ impl Work<'_> {
         let judge = role_backend(
             &harness::backend(str_of(getitem(&self.spec, "judge")?)?)?,
             get(roles, "review")?,
-        )?;
+        )?
+        .for_plan(&plan);
         let (text, _) = harness::run_plan(
             &plan,
             &material,
@@ -5239,6 +5240,43 @@ mod tests {
             (kept["planner"].as_str(), kept["builders"].as_i64()),
             (Some("judge"), Some(2))
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_single_pass_claude_review_disables_prompt_caching() {
+        let dir = std::env::temp_dir().join(format!("ringo-uncached-review-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec_path = dir.join("spec.json");
+        let out_dir = dir.join("run");
+        let spec = serde_json::json!({
+            "version": 1,
+            "brief": "Implement f(x) = 2*x.",
+            "files": {"value.py": ""},
+            "checks": [{"name": "ok", "argv": ["true"]}],
+            "writer": "fake",
+            "judge": "claude",
+            "allow_tool_backends": true,
+            "allow_execution": true
+        });
+        std::fs::write(&spec_path, spec.to_string()).unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(bool, bool)>::new()));
+        let seen_c = std::sync::Arc::clone(&seen);
+        let call_fn = CallFn::new(false, move |b, system, _message, _timeout, _model, _watch| {
+            let is_writer = system.starts_with("Implement the task");
+            seen_c.lock().unwrap().push((is_writer, b.uncached));
+            let reply = if is_writer {
+                serde_json::json!({"files": {"value.py": "def f(x): return 2*x\n"}, "rationale": "ok"}).to_string()
+            } else {
+                "What this change does: adds f.\n\nNo defects found.".to_string()
+            };
+            Ok((reply, Some(serde_json::json!({"cost_usd": 0.01}))))
+        });
+        let report = run(&spec_path, &out_dir, Some(&call_fn), &serde_json::json!({})).unwrap();
+        assert_eq!(report["status"], "ready_for_review", "{report}");
+        assert_eq!(*seen.lock().unwrap(), vec![(true, false), (false, true)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

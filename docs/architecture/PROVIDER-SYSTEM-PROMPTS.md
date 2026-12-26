@@ -26,7 +26,7 @@ Two notes matter when reading those numbers:
 
 ### What Ringo already strips vs. what remains
 
-In [`cli/src/agent_command.rs`](../../cli/src/agent_command.rs), the Claude shell adapter already enables `--safe-mode`, `--disable-slash-commands`, attribution suppression (`{"commit":"","pr":""}`), and the 15-tool `OUT_OF_TURN_TOOLS` denylist in [`cli/src/lib.rs`](../../cli/src/lib.rs). Those already cut Claude's trivial-turn cost from ~50.2k down to ~9.3k on `2.1.316` ([Shell reference](../reference/SHELL.md#modes-and-permissions)).
+In [`cli/src/agent_command.rs`](../../cli/src/agent_command.rs), the Claude shell adapter already enables `--safe-mode`, `--disable-slash-commands`, attribution suppression (`{"commit":"","pr":""}`), and the 16-tool `OUT_OF_TURN_TOOLS` denylist in [`cli/src/permissions.rs`](../../cli/src/permissions.rs). Those already cut Claude's trivial-turn cost from ~50.2k down to ~9.3k on `2.1.316` ([Shell reference](../reference/SHELL.md#modes-and-permissions)).
 
 What still loaded on the observed `2.1.353` `"hello"` turn (with `slash_commands: []`, `skills: []`, `mcp_servers: []`):
 
@@ -40,7 +40,7 @@ What still loaded on the observed `2.1.353` `"hello"` turn (with `slash_commands
 Ruled out previously:
 
 - **`--bare` (Claude):** drops OAuth/keychain login and requires API-key authentication ([RRSI campaign](../evaluation/RRSI-CAMPAIGN.md)).
-- **`--setting-sources ""` (Claude):** measured on `2.1.322`; saved only 361 tokens (`10,655 → 10,294`) and dropped the user's deny rules ([Shell reference](../reference/SHELL.md#an-agent-asks-another)).
+- **`--setting-sources ""` (Claude):** measured on `2.1.322`; saved only 361 tokens (`10,655 → 10,294`) and dropped the user's deny rules ([Shell reference](../reference/SHELL.md#an-agent-asks-another)). Used only for a turn that has Ringo's own [hooks](../reference/SHELL.md#hooks-in-claude-turns), which passes those rules on itself.
 
 ## 2. Proposed design
 

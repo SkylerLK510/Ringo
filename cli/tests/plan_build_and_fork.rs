@@ -1,9 +1,9 @@
-//! Offline end-to-end tests for AskKey, question cards, Codex ask-mode approvals,
+//! Offline end-to-end tests for question cards, Codex ask-mode approvals,
 //! /plan approve & build, /fork (native thread/fork + usage baselines), and talk restart survival.
 
 use ringo_cli::parse::{Note, Parser, PermissionKind, Style};
 use ringo_cli::plan::{self, BuildCheck};
-use ringo_cli::{Agent, AskKey, Decision, KeptTalk, Kind, Mode, Session, Status};
+use ringo_cli::{Agent, Decision, KeptTalk, Kind, Mode, Session, Status};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -140,26 +140,24 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"## Goal\nPlan read
     assert_eq!((ask_id, req_id.as_str()), (id, "q1"));
 
     // Wrong request id does nothing.
-    let stale_key = AskKey::new(id, "q0");
     assert!(
-        s.answer_question(&stale_key, Some(vec![vec!["Yes, delete it".into()]]))
+        s.answer_question(id, "q0", Some(vec![vec!["Yes, delete it".into()]]))
             .is_err()
     );
     assert_eq!(s.waiting(), 1);
 
     // Question cannot be answered as a permission allow.
-    let key = AskKey::new(id, "q1");
-    assert!(s.decide(&key, Decision::Once).is_err());
-    assert!(s.decide(&key, Decision::Session).is_err());
+    assert!(s.decide(id, "q1", Decision::Once).is_err());
+    assert!(s.decide(id, "q1", Decision::Session).is_err());
     assert_eq!(s.waiting(), 1);
 
     // Answering supplies updatedInput.answers and adds no permission rule.
-    s.answer_question(&key, Some(vec![vec!["Yes, delete it".into()]]))
+    s.answer_question(id, "q1", Some(vec![vec!["Yes, delete it".into()]]))
         .unwrap();
     assert!(s.allowed.is_empty());
 
     // Repeated/late answer does nothing.
-    assert!(s.answer_question(&key, Some(vec![vec!["No".into()]])).is_err());
+    assert!(s.answer_question(id, "q1", Some(vec![vec!["No".into()]])).is_err());
 
     assert_eq!(wait_done(&mut s, id), Status::Done);
     let argv = fs::read_to_string(format!("{}.argv", claude.display())).unwrap();
@@ -334,31 +332,34 @@ printf '%s\n' '{"method":"turn/completed","params":{"turn":{"id":"turn-a","statu
     // First command: allow for this session.
     let (jid, rid) = wait_for_ask(&mut s);
     assert_eq!((jid, rid.as_str()), (id, "20"));
-    s.decide(&AskKey::new(id, "20"), Decision::Session).unwrap();
+    s.decide(id, "20", Decision::Session).unwrap();
 
     // Second identical command is auto-answered by Ringo (`accept`), NOT prompted again!
     // Third command is `sudo ls` (always-ask): MUST prompt!
     let (_, rid) = wait_for_ask(&mut s);
     assert_eq!(rid, "22", "always-ask sudo must still prompt");
-    s.decide(&AskKey::new(id, "22"), Decision::Session).unwrap();
+    s.decide(id, "22", Decision::Session).unwrap();
 
     // Fourth command is `sudo ls` again: MUST prompt AGAIN even after Decision::Session!
     let (_, rid) = wait_for_ask(&mut s);
     assert_eq!(rid, "23", "always-ask sudo must prompt every time");
-    s.decide(&AskKey::new(id, "23"), Decision::Deny).unwrap();
+    s.decide(id, "23", Decision::Deny).unwrap();
 
     // Fifth request is known fileChange fc1.
     let (_, rid) = wait_for_ask(&mut s);
     assert_eq!(rid, "24");
-    s.decide(&AskKey::new(id, "24"), Decision::Once).unwrap();
+    s.decide(id, "24", Decision::Once).unwrap();
 
     // Missing fileChange fc-missing is declined automatically, then always-ask fileChange asks twice.
     let (_, rid) = wait_for_ask(&mut s);
     assert_eq!(rid, "26", "always-ask fileChange must prompt");
-    s.decide(&AskKey::new(id, "26"), Decision::Session).unwrap();
+    s.decide(id, "26", Decision::Session).unwrap();
     let (_, rid) = wait_for_ask(&mut s);
-    assert_eq!(rid, "27", "always-ask fileChange must prompt again after Decision::Session");
-    s.decide(&AskKey::new(id, "27"), Decision::Deny).unwrap();
+    assert_eq!(
+        rid, "27",
+        "always-ask fileChange must prompt again after Decision::Session"
+    );
+    s.decide(id, "27", Decision::Deny).unwrap();
     assert_eq!(wait_done(&mut s, id), Status::Done);
 
     let thread_req: serde_json::Value =
@@ -613,7 +614,7 @@ fn claude_fork_uses_fork_session_only_at_last_turn_and_edit_at_first_turn_works(
         "fake-claude-cf",
         r#"#!/bin/sh
 for a in "$@"; do printf '%s\n' "$a"; done > "$0.argv"
-cat > "$0.stdin"
+head -n 1 > "$0.stdin"
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"c-forked","apiKeySource":"none"}'
 printf '%s\n' '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"claude ok"}]}}'
 printf '%s\n' '{"type":"result","subtype":"success","result":"claude ok","usage":{"input_tokens":20,"output_tokens":5}}'
@@ -663,8 +664,14 @@ printf '%s\n' '{"method":"turn/completed","params":{"turn":{"id":"turn-cf","stat
     let tm = mid.session.launch_agent(claude_agent, false, "branch mid").unwrap();
     assert_eq!(wait_done(&mut mid.session, tm), Status::Done);
     let argv_mid = fs::read_to_string(format!("{}.argv", claude.display())).unwrap();
-    assert!(!argv_mid.contains("--fork-session"), "earlier Claude turn must start fresh: {argv_mid}");
-    assert!(!argv_mid.contains("--resume"), "earlier Claude turn must not resume parent: {argv_mid}");
+    assert!(
+        !argv_mid.contains("--fork-session"),
+        "earlier Claude turn must start fresh: {argv_mid}"
+    );
+    assert!(
+        !argv_mid.contains("--resume"),
+        "earlier Claude turn must not resume parent: {argv_mid}"
+    );
 
     // /fork 3: Claude is at its last turn, so it passes --resume c-forked --fork-session.
     let mut last = s.fork_at(t3, false).unwrap();
@@ -730,7 +737,7 @@ fi
         &root,
         "fake-claude-mr",
         r#"#!/bin/sh
-cat > "$0.stdin"
+head -n 1 > "$0.stdin"
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"c-mr","apiKeySource":"none"}'
 printf '%s\n' '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"seen"}]}}'
 printf '%s\n' '{"type":"result","subtype":"success","result":"seen","usage":{"input_tokens":10,"output_tokens":5}}'

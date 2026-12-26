@@ -15,7 +15,7 @@ measured by Ringo; `scripts/bench_idle.py` is how Ringo measures its own idle co
 The native Rust shell enforces four idle invariants:
 
 1. **Zero-redraw idle rendering (`cli/src/tui.rs`, `cli/src/mascot.txt`)**:
-   - The TUI only calls `terminal.draw(...)` when `dirty` is set by input, channel events, or an active animation tick.
+   - The TUI only calls `terminal.draw(...)` when `dirty` is set by input, channel events, or an active animation tick, or when the side panel's cache countdown reaches its next minute (looked at when the loop wakes anyway; never once the cache is cold).
    - The `== idle` mascot has a single static frame, and spinner ticks (`SPIN_MS`) only run while `app.s.running() > 0`.
 2. **Deadline-driven event loop (`cli/src/tui.rs`)**:
    - Active streaming polls at `16 ms`; active jobs and in-flight background workers poll at `25 ms`. The agents' update check that runs when the shell opens is not counted as active: its result is shown at the next wake, at most 2 s later.

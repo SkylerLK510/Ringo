@@ -166,7 +166,7 @@ where
         Adapter::Codex => req_lower.contains("codex") || req_lower.contains("openai"),
         Adapter::Agy => req_lower.contains("agy") || req_lower.contains("gemini"),
         Adapter::Local => req_lower.contains("local") || req_lower.contains("ollama"),
-        Adapter::Plain => false,
+        Adapter::Plain | Adapter::Acp => false,
     };
     if !same_family {
         return None;
@@ -176,7 +176,7 @@ where
         Adapter::Codex => &["claude-code"],
         Adapter::Agy => &["codex-chatgpt", "claude-code"],
         Adapter::Local => &["codex-chatgpt", "claude-code"],
-        Adapter::Plain => &[],
+        Adapter::Plain | Adapter::Acp => &[],
     };
     candidates
         .iter()

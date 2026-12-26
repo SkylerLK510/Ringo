@@ -56,6 +56,8 @@ pub struct Wants {
     pub commands: Vec<Asked>,
     /// What goes into programs that run.
     pub typing: Vec<Typing>,
+    /// Secret commands requested via `run --secret NAME: COMMAND` (always asked, never "for this session").
+    pub secrets: Vec<crate::secrets::SecretAsk>,
     /// Files and folders outside, by their full path.
     pub reads: Vec<String>,
     pub writes: Vec<String>,
@@ -112,6 +114,7 @@ pub fn wants(args: &Value, root: &Path, state: Option<&Path>) -> Wants {
     for step in script::parse(&steps_of(args)) {
         match step {
             Step::Run(command) => wants.commands.push(Asked { command, free: false }),
+            Step::Secret(ask) => wants.secrets.push(ask),
             Step::Free { command, start: false } => wants.commands.push(Asked { command, free: true }),
             Step::Start(command) | Step::Term { command, free: false } => {
                 latest = Some(Asked { command, free: false });
@@ -163,7 +166,7 @@ pub fn wants(args: &Value, root: &Path, state: Option<&Path>) -> Wants {
             // each thing it does
             Step::Agent(_) => {}
             Step::Undo => undos += 1,
-            Step::Wait { .. } | Step::Stop(_) | Step::Diff | Step::Bad(_) => {}
+            Step::Wait { .. } | Step::Stop(_) | Step::Diff | Step::More | Step::Bad(_) => {}
         }
     }
     for path in state.map_or(Vec::new(), |dir| super::state::undone(dir, undos)) {
@@ -175,7 +178,11 @@ pub fn wants(args: &Value, root: &Path, state: Option<&Path>) -> Wants {
 impl Wants {
     /// Nothing the owner has a say in.
     pub fn is_empty(&self) -> bool {
-        self.commands.is_empty() && self.typing.is_empty() && self.reads.is_empty() && self.writes.is_empty()
+        self.commands.is_empty()
+            && self.secrets.is_empty()
+            && self.typing.is_empty()
+            && self.reads.is_empty()
+            && self.writes.is_empty()
     }
 
     /// The call as the owner decides about it, a line for each thing.
@@ -183,6 +190,10 @@ impl Wants {
         let commands = self.commands.iter().map(|c| match c.free {
             true => format!("run outside the sandbox: {}", c.command),
             false => format!("run {}", c.command),
+        });
+        let secrets = self.secrets.iter().map(|s| {
+            let why = s.why.as_deref().map(|w| format!("\nwhy: {w}")).unwrap_or_default();
+            format!("secret {}: {}{why}", s.name, s.command)
         });
         let typing = self.typing.iter().map(|t| {
             let what = match &t.typed {
@@ -194,6 +205,7 @@ impl Wants {
         let reads = self.reads.iter().map(|p| format!("read {p}"));
         let writes = self.writes.iter().map(|p| format!("change {p}"));
         commands
+            .chain(secrets)
             .chain(typing)
             .chain(reads)
             .chain(writes)
@@ -202,8 +214,11 @@ impl Wants {
     }
 
     /// The rules "allow for this session" adds. None at all when a part of the call has none: a yes to it would then
-    /// allow less than was shown.
+    /// allow less than was shown. Secret commands never allow "for this session".
     pub fn rules(&self) -> Vec<String> {
+        if !self.secrets.is_empty() {
+            return Vec::new();
+        }
         let commands: Vec<String> = self.commands.iter().map(|c| c.command.clone()).collect();
         let mut out = rules(&commands);
         if out.is_empty() && !commands.is_empty() {
@@ -227,6 +242,21 @@ impl Wants {
             }
         }
         out
+    }
+
+    /// Command rules for steps that explicitly asked to run outside Ringo's sandbox (`free: true`).
+    /// Empty when `self.rules()` is empty so a call that cannot be allowed for the session grants no partial rules.
+    pub fn free_command_rules(&self) -> Vec<String> {
+        if self.rules().is_empty() {
+            return Vec::new();
+        }
+        let commands: Vec<String> = self
+            .commands
+            .iter()
+            .filter(|c| c.free)
+            .map(|c| c.command.clone())
+            .collect();
+        rules(&commands)
     }
 }
 
@@ -487,5 +517,16 @@ mod tests {
         assert!(goes_ahead("cargo test --release", &given));
         assert!(!goes_ahead("cargo test --release && rm x", &given));
         assert!(!goes_ahead("rm x", &given));
+
+        let mixed = wants(&json!("run cargo test\nrun! docker ps"), Path::new("/work"), None);
+        assert_eq!(mixed.rules(), ["Bash(cargo test:*)", "Bash(docker ps)"]);
+        assert_eq!(mixed.free_command_rules(), ["Bash(docker ps)"]);
+
+        let sandboxed_only = wants(&json!("run cargo test"), Path::new("/work"), None);
+        assert_eq!(sandboxed_only.rules(), ["Bash(cargo test:*)"]);
+        assert!(sandboxed_only.free_command_rules().is_empty());
+
+        let wild = wants(&json!("run ls *\nrun! docker ps"), Path::new("/work"), None);
+        assert!(wild.rules().is_empty() && wild.free_command_rules().is_empty());
     }
 }

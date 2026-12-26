@@ -205,7 +205,7 @@ fn claude_is_given_the_tool_only_when_it_is_on_and_only_what_the_turn_may_do() {
         tool["annotations"]["readOnlyHint"] == true && !tool["description"].as_str().unwrap().contains("write PATH")
     );
     assert!(
-        said.contains("2     return x + 1") && said.contains("may read, not edit"),
+        said.contains("\n    return x + 1") && said.contains("may read, not edit"),
         "{said}"
     );
     assert!(
@@ -399,7 +399,10 @@ fn strict_refuses_a_turn_it_cannot_hold_to_instead_of_falling_back() {
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("settings.json"), r#"{"permissions":{"deny":["Read(.env)"]}}"#).unwrap();
     let why = place.strict("logging", Mode::Auto).unwrap_err();
-    assert!(why.contains("settings.json has permission rules or hooks"), "{why}");
+    assert!(
+        why.contains("settings.json has permission rules, which it would not follow"),
+        "{why}"
+    );
 }
 
 #[cfg(unix)]
@@ -641,48 +644,174 @@ fn a_read_only_handoff_opens_just_its_record_without_a_sandbox() {
     );
 }
 
+/// The server a CLI was told of, from its arguments.
+fn server_of(name: &str, args: &[String]) -> Vec<String> {
+    if name == "codex" {
+        let raw = args.iter().find_map(|a| a.strip_prefix("mcp_servers.ringo_work.args="));
+        return strings(&serde_json::from_str(raw.unwrap()).unwrap());
+    }
+    let config: Value = serde_json::from_str(after(args, "--mcp-config")).unwrap();
+    strings(&config["mcpServers"]["ringo_work"]["args"])
+}
+
+fn denied(args: &[String]) -> Vec<&String> {
+    let from = args.iter().position(|a| a == "--disallowed-tools").unwrap() + 1;
+    args[from..].iter().take_while(|a| !a.starts_with("--")).collect()
+}
+
+/// `RINGO_NATIVE_TOOLS=1` and `choice`: the whole tool in few words, beside the file tools and shell each agent has.
 #[test]
-fn choice_guides_both_agents_without_replacing_their_tools() {
-    let place = Place::new("choice");
+fn the_standard_mode_adds_the_whole_tool_and_keeps_the_agents_own() {
+    let place = Place::new("standard");
     for name in ["codex", "logging"] {
-        let args = place.launch(name, Mode::Read, false, false, false, true).unwrap();
-        let server = if name == "logging" {
-            assert!(!args.iter().any(|a| a == "Grep" || a == "Glob"));
-            assert!(args.iter().any(|a| a == "Edit"));
-            let edit = place.launch(name, Mode::Ask, false, false, false, true).unwrap();
-            assert!(edit.iter().any(|a| a == "mcp__ringo_work__do"), "{edit:?}");
-            // a denied tool is an argument of its own after --disallowed-tools
-            assert!(edit.iter().any(|a| a == "--disallowed-tools"));
+        for (mode, native) in [(Mode::Read, true), (Mode::Ask, true), (Mode::Auto, false)] {
+            let args = place.launch(name, mode, native, false, false, true).unwrap();
+            let has = |what: &str| args.iter().any(|a| a == what);
+            // without a sandbox of Ringo's, Codex runs commands in its own shell and keeps its own helpers
+            let whole = name == "logging" || cage::available();
+            if name == "codex" {
+                assert!(!has("features.shell_tool=false"), "{args:?}");
+                assert_eq!(has("agents.enabled=false"), whole, "{args:?}");
+                assert!(!has("include_permissions_instructions=false"), "{args:?}");
+            } else {
+                assert!(!has("--tools") && !has("--safe-mode"), "{args:?}");
+                let off = denied(&args);
+                assert!(off.iter().any(|t| *t == "Agent"), "{off:?}");
+                for own in ["Bash", "Edit", "Write", "Read", "Grep", "Glob"] {
+                    let kept = !off.iter().any(|t| *t == own);
+                    let looks = matches!(own, "Read" | "Grep" | "Glob");
+                    assert_eq!(kept, looks || mode != Mode::Read, "{own} in {off:?}");
+                }
+            }
+            let server = server_of(name, &args);
+            assert!(server.iter().any(|a| a == "--beside"), "{server:?}");
+            assert_eq!(server.iter().any(|a| a == "--helpers"), whole, "{server:?}");
+            let (tool, said) = place.call(&server, "show f\nmore");
+            let told = tool["description"].as_str().unwrap();
+            // it is in every request beside the agent's own tools: half the size of the full list
+            assert!(told.starts_with("Take this first to read"), "{told}");
             assert!(
-                !edit
-                    .iter()
-                    .any(|a| matches!(a.as_str(), "Read" | "Bash" | "Grep" | "Glob" | "Edit" | "Write")),
-                "{edit:?}"
+                told.len() < 2300 && !told.contains("press [@N]"),
+                "{} {told}",
+                told.len()
             );
-            let cfg: Value = serde_json::from_str(after(&args, "--mcp-config")).unwrap();
-            strings(&cfg["mcpServers"]["ringo_work"]["args"])
+            assert_eq!(told.contains("edit TARGET"), mode != Mode::Read, "{told}");
+            // of commands only what is so: a turn that looks has them in a sandbox or not at all
+            let runs = whole && (mode != Mode::Read || cage::available());
+            assert_eq!(told.contains("run COMMAND"), runs, "{told}");
+            assert_eq!(
+                told.contains("What commands reach"),
+                whole && mode != Mode::Read,
+                "{told}"
+            );
+            // and the rest is there for the asking
+            assert!(
+                said.contains("return x + 1") && said.contains("\ndiff ") && said.contains("start COMMAND") == runs,
+                "{said}"
+            );
+        }
+    }
+}
+
+/// The tool is at the front of what a provider caches: were it described in other words after Shift-Tab, the whole
+/// conversation would be paid for in full again.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_change_of_the_mode_leaves_the_tool_as_it_was_described() {
+    if !cage::available() {
+        return;
+    }
+    let place = Place::new("standard-words");
+    for name in ["codex", "logging"] {
+        let mut tools = [Mode::Ask, Mode::Auto, Mode::Full].map(|mode| {
+            let args = place.launch(name, mode, true, false, false, true).unwrap();
+            let (tool, _) = place.call(&server_of(name, &args), "more");
+            if name == "logging" {
+                let off = denied(&args).into_iter().cloned().collect();
+                return (tool, off);
+            }
+            (tool, Vec::new())
+        });
+        let first = std::mem::take(&mut tools[0]);
+        assert!(first.0["description"].as_str().unwrap().contains("the owner's choice"));
+        assert!(tools[1] == first && tools[2] == first, "{first:?}\n{:?}", &tools[1..]);
+    }
+}
+
+/// Each call that may change something or run a command is put to Ringo, but for Codex in auto mode: its one channel for
+/// questions goes to its own reviewer there, which its shell needs, so the tool gets the sandbox and no more.
+#[cfg(target_os = "macos")]
+#[test]
+fn beside_the_agents_own_tools_ringo_still_holds_the_tool_to_the_mode() {
+    let place = Place::new("standard-asks");
+    // a folder outside the project and outside the temporary one
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/standard-cage-{}", std::process::id()));
+    fs::create_dir_all(&out).unwrap();
+    let out = out.canonicalize().unwrap();
+    fs::write(out.join("n.txt"), "one\n").unwrap();
+    for mode in [Mode::Ask, Mode::Auto, Mode::Full] {
+        let args = place.launch("logging", mode, true, false, false, true).unwrap();
+        assert!(!args.iter().any(|a| a == "mcp__ringo_work__do"), "{args:?}");
+        let settings: Value = serde_json::from_str(after(&args, "--settings")).unwrap();
+        assert!(strings(&settings["permissions"]["ask"]).contains(&"mcp__ringo_work__do".to_string()));
+        assert!(server_of("logging", &args).iter().any(|a| a == "--asked"));
+
+        let args = place.launch("codex", mode, true, false, false, true).unwrap();
+        let server = server_of("codex", &args);
+        let judged = mode != Mode::Auto;
+        assert_eq!(server.iter().any(|a| a == "--asked"), judged, "{server:?}");
+        assert_eq!(
+            server.iter().any(|a| a == "--sandbox"),
+            mode != Mode::Full,
+            "{server:?}"
+        );
+        let approval = if judged { "prompt" } else { "approve" };
+        let want = format!("mcp_servers.ringo_work.default_tools_approval_mode=\"{approval}\"");
+        assert!(args.contains(&want), "{want} in {args:?}");
+        let thread = &place.sent("thread/start").pop().unwrap()["params"];
+        // its own shell keeps the sandbox it has without the tool, in full mode too
+        assert_eq!(thread["sandbox"], "workspace-write");
+        if judged {
+            assert_eq!(thread["approvalPolicy"]["granular"]["mcp_elicitations"], true);
+            assert_eq!(thread["approvalPolicy"]["granular"]["sandbox_approval"], false);
+            assert!(thread.get("approvalsReviewer").is_none(), "{thread}");
         } else {
-            let given = |args: &[String]| {
-                let raw = args.iter().find_map(|a| a.strip_prefix("mcp_servers.ringo_work.args="));
-                strings(&serde_json::from_str(raw.unwrap()).unwrap())
-            };
-            // a benchmark turn runs in ask mode: Codex keeps every setting it has without the tool, its shell included
-            let edit = place.launch(name, Mode::Ask, false, false, false, true).unwrap();
-            let settings = |args: &[String]| {
-                let own = args.iter().filter(|a| *a != "-c" && !a.contains("ringo_work"));
-                own.cloned().collect::<Vec<_>>()
-            };
-            assert_eq!(settings(&edit), settings(&place.args(name, Mode::Ask, false, false)));
-            let server = given(&edit);
-            assert!(server.iter().any(|a| a == "--edit"), "{server:?}");
-            assert!(after(&server, "--note").contains("Choose per operation"));
-            given(&args)
-        };
-        let (tool, _) = place.call(&server, "show f");
-        let description = tool["description"].as_str().unwrap();
-        assert!(description.contains("Choose per operation") && description.contains("provider tools"));
-        assert_eq!(tool["annotations"]["readOnlyHint"], true);
-        let plain = place.args(name, Mode::Read, true, false);
-        assert!(!plain.iter().any(|a| a.contains("Choose per operation")));
+            assert_eq!(thread["approvalPolicy"], "on-request");
+            assert_eq!(thread["approvalsReviewer"], "auto_review");
+            // held to the folder, and told of the way out it has
+            let steps = format!(
+                "run echo x > made\nrun echo x > {0}/f\nedit {0}/n.txt one ==> two\nshow {0}/n.txt",
+                out.display()
+            );
+            let (_, said) = place.call(&server, &steps);
+            assert!(place.0.join("repo/made").exists() && !out.join("f").exists(), "{said}");
+            assert!(said.contains("your own shell can ask for more"), "{said}");
+            assert_eq!(fs::read_to_string(out.join("n.txt")).unwrap(), "one\n", "{said}");
+        }
+    }
+    fs::remove_dir_all(&out).unwrap();
+}
+
+/// Only what holds Claude's own tools back keeps Ringo's out of a turn.
+#[test]
+fn settings_that_only_allow_things_do_not_cost_claude_the_tool() {
+    let place = Place::new("standard-settings");
+    let dir = place.0.join("repo/.claude");
+    fs::create_dir_all(&dir).unwrap();
+    let given = |settings: Value| {
+        fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+        let args = place.launch("logging", Mode::Auto, true, false, false, true).unwrap();
+        let on = args.iter().any(|a| a.contains("ringo_work"));
+        (on, after(&args, "--settings").to_string())
+    };
+    let open = json!({"permissions": {"allow": ["Bash(ls:*)"], "deny": []}, "hooks": {"PreToolUse": []},
+                      "enabledPlugins": {"tools@market": true}});
+    let (on, settings) = given(open);
+    let settings: Value = serde_json::from_str(&settings).unwrap();
+    assert!(on && settings["disableAllHooks"] == true, "{settings}");
+    // a plugin's agents would be described in every request; without the tool safe mode drops them too
+    assert_eq!(settings["enabledPlugins"]["tools@market"], false);
+    for rules in [json!({"deny": ["Read(.env)"]}), json!({"ask": ["Edit"]}), json!("odd")] {
+        assert!(!given(json!({"permissions": rules})).0);
     }
 }

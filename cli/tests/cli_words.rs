@@ -16,7 +16,7 @@ fn unknown_words_and_options_get_ringo_s_own_answer_not_ringo_py_s() {
             &["--restart-from", "extra"][..],
             "restart needs a saved session path and a terminal",
         ),
-        (&["--resume", "a", "b"][..], "--resume takes at most one path"),
+        (&["--resume", "a", "b"][..], "opens the shell, which needs a terminal"),
     ] {
         let out = Command::new(ringo)
             .args(args)

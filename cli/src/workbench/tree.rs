@@ -405,6 +405,23 @@ impl<'a> Tree<'a> {
         }
     }
 
+    /// What a path that leads nowhere may have meant: `src/pkg/a.py` where there is `pkg/a.py`, or `tests/` for `test/`.
+    fn guess(&self, rel: &str) -> Option<Found> {
+        let alt = match rel.split_once('/') {
+            Some(("src" | "lib" | "pkg" | "app", rest)) if !rest.is_empty() => rest.to_string(),
+            Some(("tests", rest)) if !rest.is_empty() => format!("test/{rest}"),
+            Some(("test", rest)) if !rest.is_empty() => format!("tests/{rest}"),
+            None if rel == "tests" => "test".into(),
+            None if rel == "test" => "tests".into(),
+            _ => return None,
+        };
+        let full = crate::local_agent::confine_path(self.root, &alt).ok()?;
+        if full.is_file() {
+            return Some(Found::File(alt));
+        }
+        full.is_dir().then_some(Found::Dir(alt))
+    }
+
     /// The file or folder a name means. A name that is not a path is looked for at the end of the listed ones, so
     /// `local_agent.rs` finds `cli/src/local_agent.rs` when there is only one.
     pub fn resolve(&self, name: &str) -> Option<Found> {
@@ -438,12 +455,27 @@ impl<'a> Tree<'a> {
             }
         }
         if !rel.contains(['/', '.']) {
-            return None;
+            return self.guess(&rel);
         }
         let tail = format!("/{rel}");
         let mut hits: Vec<String> = self.list().iter().filter(|f| f.ends_with(&tail)).cloned().collect();
         match hits.len() {
-            0 => None,
+            0 => {
+                if rel.contains('/') {
+                    let mid = format!("/{rel}/");
+                    let mut dirs: Vec<String> = self
+                        .list()
+                        .iter()
+                        .filter_map(|f| f.find(&mid).map(|i| f[..i + mid.len() - 1].to_string()))
+                        .collect();
+                    dirs.sort();
+                    dirs.dedup();
+                    if dirs.len() == 1 {
+                        return dirs.pop().map(Found::Dir);
+                    }
+                }
+                self.guess(&rel)
+            }
             1 => hits.pop().map(Found::File),
             _ => Some(Found::Many(hits)),
         }
@@ -822,6 +854,35 @@ mod tests {
             |path, _| Some(path.to_string()),
         );
         assert_eq!(scanned, vec!["public.txt".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_handles_guessed_prefixes_test_dir_swap_and_nested_dir() {
+        let dir = std::env::temp_dir().join(format!("ringo-tree-resolve-{}", crate::task::request_id()));
+        std::fs::create_dir_all(dir.join("pkg")).unwrap();
+        std::fs::create_dir_all(dir.join("test")).unwrap();
+        std::fs::create_dir_all(dir.join("apps/web/components")).unwrap();
+        std::fs::write(dir.join("pkg/app.py"), "x = 1\n").unwrap();
+        std::fs::write(dir.join("test/test_app.py"), "def test_x(): pass\n").unwrap();
+        std::fs::write(dir.join("apps/web/components/btn.ts"), "export const b = 1;\n").unwrap();
+        let root = canonical(&dir).unwrap();
+        let tree = Tree::new(&root, None);
+
+        // Guessed `src/` prefix stripped when `pkg/app.py` exists
+        assert!(matches!(tree.resolve("src/pkg/app.py"), Some(Found::File(p)) if p == "pkg/app.py"));
+        // `tests/` swapped to `test/`
+        assert!(matches!(tree.resolve("tests/test_app.py"), Some(Found::File(p)) if p == "test/test_app.py"));
+        assert!(matches!(tree.resolve("tests"), Some(Found::Dir(d)) if d == "test"));
+        // a file whose path ends in the name is a better match than a guess
+        std::fs::create_dir_all(dir.join("cli/src")).unwrap();
+        std::fs::write(dir.join("cli/src/main.py"), "").unwrap();
+        std::fs::write(dir.join("main.py"), "").unwrap();
+        let tree = Tree::new(&root, None);
+        assert!(matches!(tree.resolve("src/main.py"), Some(Found::File(p)) if p == "cli/src/main.py"));
+        // Unique nested directory suffix match
+        assert!(matches!(tree.resolve("web/components"), Some(Found::Dir(d)) if d == "apps/web/components"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

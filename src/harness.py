@@ -265,11 +265,19 @@ PAID_STATUSES = ('ok', 'malformed', 'error')  # every attempt is paid for, a fai
 # docs/reference/TOKEN-USAGE.md "Cost-weighted usage (W) and the ledger".
 WEIGHT_KEYS = ('input', 'cache_read', 'cache_write', 'output')
 WEIGHT_UNITS = {'codex_credits': 4_000_000, 'claude_weighted_tokens': 40}   # divisor; dict order = report order
-CODEX_CREDITS = {   # quarter-credits per million tokens; docs/research/EXPERIMENTS.md "Cost" (lines 24-25)
+CODEX_CREDITS = {   # quarter-credits per million tokens; docs/reference/TOKEN-USAGE.md names the source
+    'gpt-6.3-astra': {'input': 800, 'cache_read': 40, 'cache_write': 800, 'output': 4000},   # 200 / 10 / 200 / 1000
+    'gpt-6.2-astra': {'input': 800, 'cache_read': 40, 'cache_write': 800, 'output': 4000},   # 200 / 10 / 200 / 1000
+    'gpt-6-astra': {'input': 1000, 'cache_read': 100, 'cache_write': 1000, 'output': 5000},  # 250 / 25 / 250 / 1250
+    'gpt-6.2-sol': {'input': 200, 'cache_read': 10, 'cache_write': 200, 'output': 1000},  # 50 / 2.5 / 50 / 250
     'gpt-6.1-sol': {'input': 200, 'cache_read': 10, 'cache_write': 200, 'output': 1000},  # 50 / 2.5 / 50 / 250
+    'gpt-6-sol': {'input': 200, 'cache_read': 20, 'cache_write': 200, 'output': 1000},    # 50 / 5 / 50 / 250
+    'gpt-6.1-terra': {'input': 100, 'cache_read': 5, 'cache_write': 100, 'output': 500},  # 25 / 1.25 / 25 / 125
     'gpt-6-luna': {'input': 10, 'cache_read': 1, 'cache_write': 10, 'output': 50},        # 2.5 / 0.25 / 2.5 / 12.5
 }
 CLAUDE_WEIGHTS = {  # fortieths of uncached input: 1 / (0.05|0.025|0.10) / 2.0 / 5
+    'claude-opus-5-6': {'input': 40, 'cache_read': 2, 'cache_write': 80, 'output': 200},
+    'claude-sonnet-5-6': {'input': 40, 'cache_read': 2, 'cache_write': 80, 'output': 200},
     'claude-opus-5-5': {'input': 40, 'cache_read': 2, 'cache_write': 80, 'output': 200},
     'claude-sonnet-5-5': {'input': 40, 'cache_read': 2, 'cache_write': 80, 'output': 200},
     'claude-fable-5-1': {'input': 40, 'cache_read': 1, 'cache_write': 80, 'output': 200},
@@ -553,6 +561,14 @@ def codex_reply(output, name='codex-chatgpt', tools=()):
     return messages[-1], usage
 
 
+def for_plan(backend, plan):
+    """The backend for a run of plan. Claude Code writes every prompt to its cache, which on a subscription costs
+    twice the tokens' price. Passes share their material, so a plan of several reads it back. A plan of one never does."""
+    if backend['style'] != 'claude' or len(plan['passes']) != 1:
+        return backend
+    return {**backend, 'uncached': True}
+
+
 def call(backend, system, message, timeout_s, model=None, watch=None):
     """(reply text, usage) of one isolated, single-turn call through backends.run_isolated (empty folder, no
     TypeSafe key, the whole process session killed on exit). usage is None when the backend does not report it.
@@ -592,7 +608,7 @@ def call(backend, system, message, timeout_s, model=None, watch=None):
         try:
             out = backends.run_isolated([*argv, '--system-prompt-file', str(path), '--output-format', 'json'],
                                        message, timeout_s, subscription_auth=backend.get('subscription_auth', False),
-                                       watch=watch)
+                                       uncached=backend.get('uncached', False), watch=watch)
         except backends.JudgeError as exc:  # a failed call may still have reported its cost
             try:
                 reply = json.loads(getattr(exc, 'stdout', '') or 'null')
@@ -1371,7 +1387,7 @@ def task(args, kind):
         return (time.perf_counter_ns() - started) / 1_000_000_000
     try:
         with TerminalProgress(run, getattr(args, 'progress', 'auto')):
-            text, stats = run_plan(plan, material, b, run, timeout_s=args.timeout, checker_spec=c)
+            text, stats = run_plan(plan, material, for_plan(b, plan), run, timeout_s=args.timeout, checker_spec=c)
     except (backends.JudgeError, ValueError, OSError, subprocess.TimeoutExpired, BudgetExceeded,
             pipelines.NeedVerdicts, KeyboardInterrupt) as exc:
         interrupted = isinstance(exc, KeyboardInterrupt)

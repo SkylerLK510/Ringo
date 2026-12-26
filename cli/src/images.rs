@@ -221,8 +221,154 @@ end run"#;
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn clipboard(_: &Path) -> Result<String, String> {
-    Err("clipboard images are supported on macOS; use /attach PATH here".into())
+pub fn clipboard(session: &Path) -> Result<String, String> {
+    clipboard_from_tools(session, clipboard_image_tools())
+}
+
+/// Tools that print a PNG of the clipboard, in the order they are tried.
+#[cfg(not(target_os = "macos"))]
+fn clipboard_image_tools() -> Vec<Vec<String>> {
+    #[cfg(windows)]
+    {
+        vec![powershell_clipboard()]
+    }
+    #[cfg(not(windows))]
+    {
+        let mut tools = vec![
+            vec!["wl-paste".into(), "--type".into(), "image/png".into()],
+            vec![
+                "xclip".into(),
+                "-selection".into(),
+                "clipboard".into(),
+                "-t".into(),
+                "image/png".into(),
+                "-o".into(),
+            ],
+        ];
+        if crate::is_wsl() {
+            tools.push(powershell_clipboard());
+        }
+        tools
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn powershell_clipboard() -> Vec<String> {
+    let program = if cfg!(windows) { "powershell" } else { "powershell.exe" };
+    vec![
+        program.into(),
+        "-NoProfile".into(),
+        "-Command".into(),
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         $img = [System.Windows.Forms.Clipboard]::GetImage(); \
+         if ($img -eq $null) { exit 1 }; \
+         $ms = New-Object System.IO.MemoryStream; \
+         $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); \
+         $bytes = $ms.ToArray(); \
+         [Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)"
+            .into(),
+    ]
+}
+
+/// Run the first tool that is there, with the same 5 s and 20 MiB limits as macOS, and keep only a real picture.
+#[cfg(any(test, not(target_os = "macos")))]
+pub(crate) fn clipboard_from_tools(session: &Path, tools: Vec<Vec<String>>) -> Result<String, String> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let total = tools.len();
+    let mut missing = 0usize;
+    for tool in tools {
+        let Some((program, args)) = tool.split_first() else {
+            continue;
+        };
+        let mut child = match Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => {
+                missing += 1;
+                continue;
+            }
+        };
+        let stdout = child.stdout.take();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(pipe) = stdout {
+                let mut pipe = pipe.take(MAX_BYTES + 1);
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            let _ = tx.send(bytes);
+        });
+        let start = Instant::now();
+        let bytes = loop {
+            if start.elapsed() > Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("clipboard access timed out; use /attach PATH".into());
+            }
+            if let Ok(bytes) = rx.try_recv() {
+                break bytes;
+            }
+            if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(bytes) => break bytes,
+                    Err(_) => break Vec::new(),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err("each image must be at most 20 MiB".into());
+        }
+        if status.success() && !bytes.is_empty() {
+            return attach_bytes(&bytes, session);
+        }
+    }
+    if missing == total {
+        return Err(missing_clipboard_tool());
+    }
+    Err("no image on the clipboard; copy a screenshot, or use /attach PATH".into())
+}
+
+#[cfg(any(test, not(target_os = "macos")))]
+fn missing_clipboard_tool() -> String {
+    #[cfg(windows)]
+    {
+        "clipboard images need PowerShell; use /attach PATH".into()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if crate::is_wsl() {
+            "install wl-clipboard, xclip, or use Windows PowerShell; or /attach PATH".into()
+        } else {
+            "install wl-clipboard (wl-paste) or xclip; or use /attach PATH".into()
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "clipboard images are supported on macOS; use /attach PATH here".into()
+    }
+}
+
+#[cfg(any(test, not(target_os = "macos")))]
+fn attach_bytes(bytes: &[u8], session: &Path) -> Result<String, String> {
+    let dir = session.join("images");
+    crate::private_dir(&dir)?;
+    let temporary = dir.join(format!(
+        "clipboard-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&temporary, bytes).map_err(|e| e.to_string())?;
+    let result = attach(&temporary, session);
+    let _ = fs::remove_file(&temporary);
+    result
 }
 
 #[cfg(test)]
@@ -367,5 +513,48 @@ mod tests {
         }
         assert_eq!(path("shot.png", cwd), cwd.join("shot.png"));
         assert_eq!(path("'", cwd), cwd.join("'"));
+    }
+
+    #[cfg(unix)]
+    fn standin(dir: &Path, name: &str, body: &str) -> Vec<String> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        vec![path.to_string_lossy().into_owned()]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standin_clipboard_tools_work_hang_are_missing_and_reject_non_pictures() {
+        let dir = dir();
+        let session = dir.join("session");
+        fs::create_dir_all(&session).unwrap();
+        let png = STANDARD.decode(PNG).unwrap();
+        let png_path = dir.join("one.png");
+        fs::write(&png_path, &png).unwrap();
+        let ok = standin(&dir, "ok-paste", &format!("cat '{}'", png_path.display()));
+        let marker = clipboard_from_tools(&session, vec![ok]).unwrap();
+        assert!(marker.starts_with("[image:"), "{marker}");
+
+        let hang = standin(&dir, "hang-paste", "sleep 10");
+        let start = std::time::Instant::now();
+        let err = clipboard_from_tools(&session, vec![hang]).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(8));
+
+        let missing = clipboard_from_tools(&session, vec![vec!["ringo-no-such-paste".into()]]).unwrap_err();
+        assert!(
+            missing.contains("wl-paste")
+                || missing.contains("xclip")
+                || missing.contains("PowerShell")
+                || missing.contains("macOS"),
+            "{missing}"
+        );
+
+        let junk = standin(&dir, "junk-paste", "printf 'not a picture'");
+        let err = clipboard_from_tools(&session, vec![junk]).unwrap_err();
+        assert!(err.contains("PNG") || err.contains("image"), "{err}");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

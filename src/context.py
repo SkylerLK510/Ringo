@@ -251,9 +251,11 @@ def diff_texts(repo, mb, head, pairs):
     return sections if sections is not None else [pair_diff(repo, mb, head, old, new) for old, new in pairs]
 
 
-def all_hunks(repo, mb, head, pairs):
+def all_hunks(repo, mb, head, pairs, texts=None):
     """hunks() of every pair (see diff_texts)."""
-    return [hunks(repo, mb, head, old, new, text=text) for (old, new), text in zip(pairs, diff_texts(repo, mb, head, pairs))]
+    if texts is None:
+        texts = diff_texts(repo, mb, head, pairs)
+    return [hunks(repo, mb, head, old, new, text=text) for (old, new), text in zip(pairs, texts)]
 
 
 def change_counts(text):
@@ -305,22 +307,40 @@ def python_symbols(source, lines):
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
         return None
+    from bisect import bisect_left, bisect_right
     defs = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    const_re = re.compile(r'[A-Z][A-Z0-9_]{2,}')
+    ordered = sorted(lines)
     found, owners = set(), set()
 
-    def span(node):
-        start = min([node.lineno, *(d.lineno for d in getattr(node, 'decorator_list', []))])
-        return set(range(start, (node.end_lineno or node.lineno) + 1))
+    def bounds(node):
+        decs = getattr(node, 'decorator_list', None)
+        start = min(node.lineno, *(d.lineno for d in decs)) if decs else node.lineno
+        return start, node.end_lineno or node.lineno
+
+    def slice_lines(start, end):
+        lo = bisect_left(ordered, start)
+        hi = bisect_right(ordered, end, lo)
+        return ordered[lo:hi]
+
+    def has_line(start, end):
+        lo = bisect_left(ordered, start)
+        return lo < len(ordered) and ordered[lo] <= end
 
     def walk(node, owner):
         for child in ast.iter_child_nodes(node):
             if isinstance(child, defs):
-                own = lines & span(child)
-                if not own:
+                start, end = bounds(child)
+                own_list = slice_lines(start, end)
+                if not own_list:
                     continue
+                own = set(own_list)
                 for inner in ast.walk(child):
                     if inner is not child and isinstance(inner, defs):
-                        own -= span(inner)
+                        istart, iend = bounds(inner)
+                        own.difference_update(slice_lines(istart, iend))
+                        if not own:
+                            break
                 if own:  # some changed line belongs to child itself, not to a def nested in it
                     dunder = child.name.startswith('__') and child.name.endswith('__')
                     found.add(owner.name if dunder and isinstance(owner, ast.ClassDef) else child.name)
@@ -328,9 +348,9 @@ def python_symbols(source, lines):
                         owners.add(owner.name)
                 walk(child, child)
                 continue
-            if isinstance(child, (ast.Assign, ast.AnnAssign)) and lines & set(range(child.lineno, (child.end_lineno or child.lineno) + 1)):
+            if isinstance(child, (ast.Assign, ast.AnnAssign)) and has_line(child.lineno, child.end_lineno or child.lineno):
                 targets = child.targets if isinstance(child, ast.Assign) else [child.target]
-                found.update(t.id for t in targets if isinstance(t, ast.Name) and re.fullmatch(r'[A-Z][A-Z0-9_]{2,}', t.id))
+                found.update(t.id for t in targets if isinstance(t, ast.Name) and const_re.fullmatch(t.id))
             walk(child, owner)
 
     walk(tree, tree)
@@ -355,30 +375,39 @@ def python_units(source, points):
     def span(node):
         return min([node.lineno, *(d.lineno for d in node.decorator_list)]), node.end_lineno or node.lineno
 
+    children = {}
+
     def direct(node):
         """The defs under node that no other def under node encloses, in source order (iterative: no recursion)."""
+        key = id(node)
+        cached = children.get(key)
+        if cached is not None:
+            return cached
         out, stack = [], list(reversed(list(ast.iter_child_nodes(node))))
         while stack:
             child = stack.pop()
             if isinstance(child, defs):
-                out.append(child)
+                s, e = span(child)
+                out.append((s, e, child))
             else:
                 stack.extend(reversed(list(ast.iter_child_nodes(child))))
+        children[key] = out
         return out
 
     found = set()
     for point in sorted(points):
-        node, unit = tree, None
+        node, unit, uspan = tree, None, None
         while True:
-            inner = next((d for d in direct(node) if span(d)[0] <= point <= span(d)[1]), None)
-            if inner is None:
+            hit = next((item for item in direct(node) if item[0] <= point <= item[1]), None)
+            if hit is None:
                 break
+            s, e, inner = hit
             if isinstance(inner, funcs):
-                unit = inner  # the outermost function: nested defs are part of it
+                unit, uspan = inner, (s, e)  # the outermost function: nested defs are part of it
                 break
-            unit, node = inner, inner  # a class: look for a method inside it
+            unit, uspan, node = inner, (s, e), inner  # a class: look for a method inside it
         if unit is not None:
-            found.add((*span(unit), unit.name))
+            found.add((uspan[0], uspan[1], unit.name))
     return [list(u) for u in sorted(found)]
 
 
@@ -394,11 +423,11 @@ def text_symbols(headers, changed):
     return found
 
 
-def symbols(repo, mb, head, pairs, objects=None):
+def symbols(repo, mb, head, pairs, objects=None, texts=None):
     """(changed symbol names, classes searched for subclasses only), each sorted, with common words and names
     under three characters left out."""
     found, owners = set(), set()
-    for (old, new), (olds, news, headers, minus, plus) in zip(pairs, all_hunks(repo, mb, head, pairs)):
+    for (old, new), (olds, news, headers, minus, plus) in zip(pairs, all_hunks(repo, mb, head, pairs, texts=texts)):
         sides = [(old, mb, olds, minus), (new, head, news, plus)]
         for path, rev, lines, changed in sides:
             if not path or not lines or PurePosixPath(path).suffix.lower() in PROSE:
@@ -422,24 +451,49 @@ def is_noise(path):
             or name.endswith(NOISE_SUFFIXES))
 
 
+_TEST_DIRS = frozenset(('test', 'tests', 'spec', 'specs', '__tests__', 'testing'))
+_TEST_SUFFIX = re.compile(r'(_test|_spec|\.test|\.spec|Tests?)\.\w+$')
+
+
 def is_test(path):
     parts = PurePosixPath(path).parts
     name = parts[-1]
-    return (any(p in ('test', 'tests', 'spec', 'specs', '__tests__', 'testing') for p in parts[:-1])
-            or re.match(r'test_', name) is not None
-            or re.search(r'(_test|_spec|\.test|\.spec|Tests?)\.\w+$', name) is not None)
+    return (any(p in _TEST_DIRS for p in parts[:-1])
+            or name.startswith('test_')
+            or _TEST_SUFFIX.search(name) is not None)
+
+
+_KIND_CACHE = {}
+
+
+def _kind_res(sym):
+    res = _KIND_CACHE.get(sym)
+    if res is None:
+        s = re.escape(sym)
+        res = (
+            re.compile(rf'\b(?:def|class|function|fn|func|struct|enum|trait|interface|type|const|static|protocol)\s+'
+                       rf'(?:\([^)]*\)\s*)?{s}\b'),
+            re.compile(rf'\s*(?:export\s+)?{s}\s*(?::[^=]*)?=(?!=)'),
+            re.compile(rf'\bclass\s+{IDENT}\s*(?:\[[^\]]*\])?\s*\([^)]*\b{s}\b'),
+            re.compile(rf'\b(?:extends|implements)\b[^{{]*\b{s}\b'),
+            re.compile(rf'\b(?:class|struct|object)\s+{IDENT}[^{{(]*:\s*[^{{]*\b{s}\b'),
+            re.compile(rf'\bimpl\b(?:<[^>]*>)?\s+(?:[\w:]+::)?{s}\b[^{{]*\bfor\b'),
+        )
+        if len(_KIND_CACHE) >= 2048:
+            _KIND_CACHE.clear()
+        _KIND_CACHE[sym] = res
+    return res
 
 
 def kind(line, sym):
     """How a matching line relates to sym: it defines it, subclasses/implements it, or refers to it."""
-    s = re.escape(sym)
-    if re.search(rf'\b(?:def|class|function|fn|func|struct|enum|trait|interface|type|const|static|protocol)\s+'
-                 rf'(?:\([^)]*\)\s*)?{s}\b', line) or re.match(rf'\s*(?:export\s+)?{s}\s*(?::[^=]*)?=(?!=)', line):
+    r_def, r_assign, r_py_sub, r_ext, r_colon_sub, r_impl = _kind_res(sym)
+    if r_def.search(line) or ('=' in line and r_assign.match(line)):
         return 'definition'
-    if (re.search(rf'\bclass\s+{IDENT}\s*(?:\[[^\]]*\])?\s*\([^)]*\b{s}\b', line)
-            or re.search(rf'\b(?:extends|implements)\b[^{{]*\b{s}\b', line)
-            or re.search(rf'\b(?:class|struct|object)\s+{IDENT}[^{{(]*:\s*[^{{]*\b{s}\b', line)
-            or re.search(rf'\bimpl\b(?:<[^>]*>)?\s+(?:[\w:]+::)?{s}\b[^{{]*\bfor\b', line)):
+    if (('class' in line and r_py_sub.search(line))
+            or (('extends' in line or 'implements' in line) and r_ext.search(line))
+            or (':' in line and ('class' in line or 'struct' in line or 'object' in line) and r_colon_sub.search(line))
+            or ('impl' in line and 'for' in line and r_impl.search(line))):
         return 'subclass'
     return 'reference'
 
@@ -481,18 +535,28 @@ def matches(repo, head, syms, owners, exclude):
     only_subclass = set(owners)
     found = {}
     prefix = f'{head}:'
+    plen = len(prefix)
+    last_path = None
+    last_skip = False
+    last_test = False
     for rec in out.split('\n'):
         bits = rec.split('\0')
         if len(bits) < 3 or not bits[0].startswith(prefix):
             continue
-        path, lineno, text = bits[0][len(prefix):], int(bits[1]), '\0'.join(bits[2:])
-        if path in exclude or is_noise(path):
+        path = bits[0][plen:]
+        lineno = int(bits[1])
+        if path != last_path:
+            last_path = path
+            last_skip = path in exclude or is_noise(path)
+            last_test = False if last_skip else is_test(path)
+        if last_skip:
             continue
+        text = bits[2] if len(bits) == 3 else '\0'.join(bits[2:])
         why = set()
         for sym in dict.fromkeys(word.findall(text)):
             k = kind(text, sym)
             if sym not in only_subclass or k == 'subclass':
-                why.add(('test' if is_test(path) else k, sym))
+                why.add(('test' if last_test else k, sym))
         if why:
             entry = found.setdefault(path, {'lines': set(), 'why': set()})
             entry['lines'].add(lineno)
@@ -1038,8 +1102,10 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
     sections = added_sections(diff_bytes, pairs) if compact else {}
     # windowed, by change index: (added, removed) line counts, new-side changed lines, and how it counts as generated
     stats, points, kinds, neighbors = {}, {}, {}, {}
+    u0_texts = None
     if windowed:
-        for i, ((old, new), text) in enumerate(zip(pairs, diff_texts(repo, mb, head_id, pairs))):
+        u0_texts = diff_texts(repo, mb, head_id, pairs)
+        for i, ((old, new), text) in enumerate(zip(pairs, u0_texts)):
             stats[i], points[i] = change_counts(text), new_points(text)
             kinds[i] = None if compact and new in READMES else generated_kind_of(repo, mb, head_id, old, new, objects)
             if structured:
@@ -1115,7 +1181,7 @@ def _build(repo, base, head, pr_text, budget, objects, windowed=False, window=CH
             parts.append(f'=== {readme} ===\n{text}')
     required = '\n'.join(parts)
     change_bytes = len(required.encode())
-    syms, owners = symbols(repo, mb, head_id, pairs, objects)
+    syms, owners = symbols(repo, mb, head_id, pairs, objects, texts=u0_texts)
     found = matches(repo, head_id, syms, owners, set(changed) | ({readme} if readme else set()))
 
     added, skipped, unreadable = [], [], []

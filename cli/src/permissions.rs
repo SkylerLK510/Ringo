@@ -5,22 +5,6 @@ use crate::{resolved, workbench};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Names the exact waiting request so a late answer cannot settle a newer one.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AskKey {
-    pub job: usize,
-    pub request: String,
-}
-
-impl AskKey {
-    pub fn new(job: usize, request: impl Into<String>) -> Self {
-        Self {
-            job,
-            request: request.into(),
-        }
-    }
-}
-
 /// The owner's answer to a permission prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -89,7 +73,7 @@ fn own_rules(root: &Path, key: &str) -> Vec<String> {
 }
 
 /// Claude Code tools that act outside the agent's turn, denied in every Claude turn Ringo starts.
-pub const OUT_OF_TURN_TOOLS: [&str; 15] = [
+pub const OUT_OF_TURN_TOOLS: [&str; 16] = [
     "CronCreate",
     "CronDelete",
     "CronList",
@@ -102,14 +86,15 @@ pub const OUT_OF_TURN_TOOLS: [&str; 15] = [
     "ExitWorktree",
     "DesignSync",
     "ReportFindings",
+    "SavePlugin",
     "Workflow",
     "ListAgents",
     "SendMessage",
 ];
 
 /// Full access is Ringo's own tool's: without it an agent would need its own shell unlocked, out of Ringo's hands.
-pub const FULL_NEEDS_STRICT: &str = "full mode gives commands to Ringo's own tool, so that tool has to be the only one: \
-    start Ringo with RINGO_NATIVE_TOOLS=strict, then /mode full";
+pub const FULL_NEEDS_TOOL: &str = "full mode gives commands to Ringo's own tool, so that tool has to be on: \
+    start Ringo with RINGO_NATIVE_TOOLS=1, then /mode full";
 
 /// Where a shell command could start (the line's start, after whitespace or `;&|()`$`).
 fn command_boundary(c: Option<char>) -> bool {
