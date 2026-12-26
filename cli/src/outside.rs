@@ -1042,7 +1042,7 @@ mod tests {
             p.1.tx.send(Event::Note(id, Note::Permission(asked))).unwrap();
             p.1.pump();
             assert_eq!(p.1.waiting(), 1, "{tool}");
-            p.1.decide(id, yes).unwrap();
+            p.1.decide(&crate::AskKey::new(id, "0"), yes).unwrap();
         };
         let dir = tree::spelled(&p.0);
         ask(&mut p, "Edit", "file_path", format!("{dir}/other/b"), Decision::Once);

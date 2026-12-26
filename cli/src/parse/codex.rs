@@ -1,11 +1,12 @@
 //! Codex `app-server` JSON-RPC parser and per-adapter state.
 
 use super::{
-    DefaultEffort, FAILED, NEW_FILE_PREVIEW, NULL, Note, Parser, Permission, ReasoningScope, STEER_ID, Tokens, WORK,
-    bare_command, base_name, diff_rows, edit_step, preview, s, short, u, version_of, work_permission,
+    DefaultEffort, FAILED, NEW_FILE_PREVIEW, NULL, Note, Parser, Permission, PermissionKind, ReasoningScope, STEER_ID,
+    Tokens, WORK, bare_command, base_name, diff_rows, edit_step, preview, s, short, u, version_of, work_permission,
 };
 use crate::limits::{self, Limit, LimitKind};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 
 pub(super) struct CodexState {
@@ -31,6 +32,12 @@ pub(super) struct CodexState {
     pub(super) rate_limits: Value,
     /// Codex: what effort to send when the turn's request names none (given the model the thread answered with).
     pub(super) effort_default: Option<Box<DefaultEffort>>,
+    /// Codex: whether `item/tool/requestUserInput` is allowed for this turn and verified CLI version.
+    pub(super) questions_enabled: bool,
+    /// Codex: whether command and file approval requests are served for this turn (ask mode, non-strict).
+    pub(super) approvals_enabled: bool,
+    /// Codex: `fileChange` items seen in this turn, keyed by `item.id`, so `requestApproval` can show their files.
+    pub(super) file_changes: HashMap<String, Vec<Value>>,
 }
 
 impl Default for CodexState {
@@ -49,6 +56,9 @@ impl Default for CodexState {
             retry_last: String::new(),
             rate_limits: Value::Null,
             effort_default: None,
+            questions_enabled: false,
+            approvals_enabled: false,
+            file_changes: HashMap::new(),
         }
     }
 }
@@ -65,14 +75,95 @@ fn tool_approval(id: &Value, method: &str, params: &Value) -> Option<Permission>
     let tool = format!("mcp__{}__{}", s(params, "serverName"), s(meta, "tool_name"));
     let input = meta.get("tool_params").filter(|v| v.is_object())?;
     if tool == WORK {
-        return Some(work_permission(id.to_string(), input, Path::new(""), None));
+        let mut p = work_permission(id.to_string(), input, Path::new(""), None);
+        p.kind = PermissionKind::CodexElicitation;
+        return Some(p);
     }
     Some(Permission {
         id: id.to_string(),
+        kind: PermissionKind::CodexElicitation,
         what: format!("{} {} {input}", s(params, "serverName"), s(meta, "tool_name")),
         rule: tool.clone(),
         input: input.clone(),
         tool,
+        ..Default::default()
+    })
+}
+
+fn command_approval(id: &Value, params: &Value) -> Result<Permission, String> {
+    let command = s(params, "command").trim();
+    if command.is_empty() {
+        return Err("declined codex command approval with no command text".into());
+    }
+    let cwd = s(params, "cwd").trim();
+    let reason = s(params, "reason").trim();
+    let mut what = format!("Bash {command}");
+    if !cwd.is_empty() {
+        what.push_str(&format!("\ncwd: {cwd}"));
+    }
+    if !reason.is_empty() {
+        what.push_str(&format!("\nreason: {reason}"));
+    }
+    let mut input = serde_json::json!({ "command": command });
+    if !cwd.is_empty() {
+        input["cwd"] = cwd.into();
+    }
+    if !reason.is_empty() {
+        input["reason"] = reason.into();
+    }
+    Ok(Permission {
+        id: id.to_string(),
+        kind: PermissionKind::CodexCommandApproval,
+        tool: "Bash".into(),
+        input,
+        what,
+        // Exact command rule only: Ringo never auto-generalizes a shell approval.
+        rule: format!("Bash({command})"),
+        ..Default::default()
+    })
+}
+
+fn file_approval(id: &Value, params: &Value, changes: &[Value]) -> Result<Permission, String> {
+    if changes.is_empty() {
+        return Err("declined codex file change approval: no files found for item".into());
+    }
+    let mut files = Vec::new();
+    let mut lines = Vec::new();
+    for c in changes {
+        let path = s(c, "path").trim();
+        if path.is_empty() {
+            continue;
+        }
+        let kind = c.pointer("/kind/type").and_then(Value::as_str).unwrap_or("update");
+        files.push(path.to_string());
+        lines.push(format!("{kind} {path}"));
+    }
+    if files.is_empty() {
+        return Err("declined codex file change approval: item had no file paths".into());
+    }
+    let reason = s(params, "reason").trim();
+    let grant_root = s(params, "grantRoot").trim();
+    let mut what = format!("Edit {}", lines.join(", "));
+    if !grant_root.is_empty() {
+        what.push_str(&format!("\nrequested root (ignored persistently): {grant_root}"));
+    }
+    if !reason.is_empty() {
+        what.push_str(&format!("\nreason: {reason}"));
+    }
+    // Single-file edits can be allowed for this session inside Ringo's own list; multi-file bundles ask each time.
+    let rule = if files.len() == 1 {
+        format!("Edit({})", files[0])
+    } else {
+        String::new()
+    };
+    Ok(Permission {
+        id: id.to_string(),
+        kind: PermissionKind::CodexFileApproval,
+        tool: "Edit".into(),
+        input: serde_json::json!({ "file_path": files[0] }),
+        what,
+        rule,
+        files,
         ..Default::default()
     })
 }
@@ -85,9 +176,75 @@ impl Parser {
         let method = s(m, "method");
         if let Some(id) = m.get("id") {
             if !method.is_empty() {
-                if let Some(p) = tool_approval(id, method, m.get("params").unwrap_or(&NULL)) {
+                let params = m.get("params").unwrap_or(&NULL);
+                if let Some(p) = tool_approval(id, method, params) {
                     let waits = p.waits();
                     return waits.into_iter().chain([Note::Permission(p)]).collect();
+                }
+                if method == "item/tool/requestUserInput" {
+                    if !self.codex.questions_enabled {
+                        self.writes.push(
+                            serde_json::json!({"id": id, "error": {"code": -32601,
+                                "message": "Ringo does not serve requestUserInput for this turn or Codex version"}})
+                            .to_string(),
+                        );
+                        return vec![Note::Log("refused codex's requestUserInput request".into())];
+                    }
+                    return match crate::questions::parse_codex_questions(params) {
+                        Ok(qs) => vec![Note::Permission(Permission {
+                            id: id.to_string(),
+                            kind: PermissionKind::Question,
+                            tool: "requestUserInput".into(),
+                            input: params.clone(),
+                            what: crate::questions::summarize(&qs),
+                            rule: String::new(),
+                            questions: Some(qs),
+                            ..Default::default()
+                        })],
+                        Err(why) => {
+                            self.writes.push(
+                                serde_json::json!({"id": id, "error": {"code": -32602, "message": why}}).to_string(),
+                            );
+                            vec![Note::Log(format!("refused codex's requestUserInput: {why}"))]
+                        }
+                    };
+                }
+                if method == "item/commandExecution/requestApproval" {
+                    if !self.codex.approvals_enabled {
+                        self.writes
+                            .push(serde_json::json!({"id": id, "result": {"decision": "decline"}}).to_string());
+                        return vec![Note::Log("declined codex's command approval (not in ask mode)".into())];
+                    }
+                    return match command_approval(id, params) {
+                        Ok(p) => vec![Note::Permission(p)],
+                        Err(why) => {
+                            self.writes
+                                .push(serde_json::json!({"id": id, "result": {"decision": "decline"}}).to_string());
+                            vec![Note::Log(why)]
+                        }
+                    };
+                }
+                if method == "item/fileChange/requestApproval" {
+                    if !self.codex.approvals_enabled {
+                        self.writes
+                            .push(serde_json::json!({"id": id, "result": {"decision": "decline"}}).to_string());
+                        return vec![Note::Log(
+                            "declined codex's file change approval (not in ask mode)".into(),
+                        )];
+                    }
+                    let item_id = s(params, "itemId");
+                    let found = self.codex.file_changes.get(item_id).map(Vec::as_slice);
+                    return match found
+                        .ok_or_else(|| format!("declined codex file change approval: item `{item_id}` was not found"))
+                        .and_then(|changes| file_approval(id, params, changes))
+                    {
+                        Ok(p) => vec![Note::Permission(p)],
+                        Err(why) => {
+                            self.writes
+                                .push(serde_json::json!({"id": id, "result": {"decision": "decline"}}).to_string());
+                            vec![Note::Log(why)]
+                        }
+                    };
                 }
                 self.writes.push(
                     serde_json::json!({"id": id, "error": {"code": -32601,
@@ -179,11 +336,18 @@ impl Parser {
             if std::mem::replace(&mut self.codex.init, true) {
                 return self.fail("codex: initialize was answered twice".into());
             }
-            return match m
+            let version = m
                 .pointer("/result/userAgent")
                 .and_then(Value::as_str)
-                .and_then(version_of)
+                .and_then(version_of);
+            if self.codex.questions_enabled
+                && !version
+                    .as_deref()
+                    .is_some_and(crate::questions::codex_question_schema_supported)
             {
+                self.codex.questions_enabled = false;
+            }
+            return match version {
                 Some(version) => vec![Note::CliVersion(version)],
                 None => Vec::new(),
             };
@@ -304,6 +468,10 @@ impl Parser {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
+                let item_id = s(item, "id");
+                if !item_id.is_empty() && !changes.is_empty() {
+                    self.codex.file_changes.insert(item_id.to_string(), changes.clone());
+                }
                 let names = changes
                     .iter()
                     .map(|c| base_name(s(c, "path")))
@@ -471,6 +639,11 @@ impl Parser {
                     .unwrap_or("");
                 notes.push(Note::Log(format!("warning: {}", short(text, 200))));
             }
+            ("serverRequest/resolved", _) => {
+                if let Some(id) = p.get("requestId").filter(|v| !v.is_null()) {
+                    notes.push(Note::Withdraw(id.to_string()));
+                }
+            }
             (
                 "thread/started"
                 | "turn/started"
@@ -485,7 +658,6 @@ impl Parser {
                 // codex-cli 0.179.0 app-server, on every turn: the thread's state and the remote-control daemon's
                 | "thread/status/changed"
                 | "thread/readState/changed"
-                | "serverRequest/resolved"
                 | "remoteControl/status/changed",
                 _,
             ) => {}

@@ -41,7 +41,7 @@ mod talk;
 mod tasks;
 use bg::{BgBus, BgEvent, Pick, panic_message};
 use commands::menu;
-pub use commands::{Cmd, DevCmd, OwnAgent, TaskCmd, parse};
+pub use commands::{Cmd, DevCmd, OwnAgent, PlanCmd, TaskCmd, parse};
 #[cfg(test)]
 use talk::{TALK_ROUNDS, agreed};
 use talk::{Talk, TalkStep};
@@ -1310,7 +1310,7 @@ struct App {
     theme: Theme,
     started: Instant,
     /// The permission request on screen and when it appeared (answer keys wait ANSWER_GRACE after that).
-    asked: Option<(String, Instant)>,
+    asked: Option<(ringo_cli::AskKey, Instant)>,
     /// Agent updates found when the shell opened (None until that check reports), and `/update` asked for.
     pending: Option<Vec<crate::updates::Update>>,
     update: bool,
@@ -1353,6 +1353,23 @@ struct App {
     reviewer: Option<(usize, Pick)>,
     /// Keypress-gated limit-hit handoff offer: (limited_agent, next_agent, task). Never auto-starts.
     limit_offer: Option<(Agent, Agent, String)>,
+    /// Interactive state for the active structured question card (`AskUserQuestion` / `requestUserInput`).
+    question_card: Option<(ringo_cli::AskKey, ringo_cli::questions::QuestionCard)>,
+    /// SHA-256 digest of the plan text last displayed in this shell (required for `/plan build`).
+    plan_shown_digest: Option<String>,
+    /// Active read-only `/plan` turn: `(job_id, base_digest_before_turn, agent)`.
+    active_plan_job: Option<(usize, Option<String>, Agent)>,
+    /// Confirmation waiting after `/plan build` detected changed project files.
+    plan_confirm: Option<PlanConfirm>,
+    plan_confirm_at: Option<Instant>,
+    /// Plan file path to open in the owner's editor on the next loop tick.
+    edit_plan: Option<PathBuf>,
+}
+
+struct PlanConfirm {
+    agent: Agent,
+    digest: String,
+    changed: Vec<String>,
 }
 
 /// What the bottom of the screen holds in one frame: the queued lines, the permission request, the input's rows
@@ -1692,6 +1709,12 @@ impl App {
             task_turns: Default::default(),
             reviewer: None,
             limit_offer: None,
+            question_card: None,
+            plan_shown_digest: None,
+            active_plan_job: None,
+            plan_confirm: None,
+            plan_confirm_at: None,
+            edit_plan: None,
         }
     }
 
@@ -2095,8 +2118,17 @@ impl App {
             .fold(false, |changed, (id, age)| self.show_stream(id, age) | changed)
     }
 
+    /// Synchronizes `Session::kept_talk` with the live `Talk` before saving `resume.json`.
+    fn sync_talk(&mut self) {
+        self.s.kept_talk = self.talking.as_ref().map(|talk| {
+            let running = talk.was_running || (talk.job > 0 && self.s.job(talk.job).is_ok_and(|j| j.running()));
+            talk.to_kept(running)
+        });
+    }
+
     /// Keeps this conversation for `ringo --resume` (see `Session::keep`), its text with it.
     fn keep(&mut self) -> Option<PathBuf> {
+        self.sync_talk();
         let text = self.save();
         match self.s.keep(text.as_deref()) {
             Ok(path) => Some(path),
@@ -2271,7 +2303,55 @@ impl App {
     /// for), so nothing is sent twice. Its turns look and do not touch, whatever the mode. It costs a turn of each
     /// agent's a round, and ends when a round adds nothing or after TALK_ROUNDS rounds.
     fn discuss(&mut self, named: Vec<Agent>, topic: String) -> Result<Option<String>, String> {
-        if self.talking.is_some() {
+        if let Some(talk) = self.talking.as_ref() {
+            if talk.paused {
+                if named.is_empty() && topic.eq_ignore_ascii_case("stop") {
+                    self.talking = None;
+                    self.s.kept_talk = None;
+                    self.keep();
+                    return Ok(Some("  the paused talk was stopped".into()));
+                }
+                if named.is_empty() && topic.is_empty() {
+                    let mut talk = self.talking.take().expect("checked is_some");
+                    let was_interrupted = talk.was_running;
+                    let (next, prompt, owner_words, owner_spoke) = match talk.prepare_resume() {
+                        Ok(step) => step,
+                        Err(e) => {
+                            self.talking = Some(talk);
+                            return Err(e);
+                        }
+                    };
+                    if self.must_wait(next) {
+                        talk.paused = true;
+                        talk.was_running = was_interrupted;
+                        self.talking = Some(talk);
+                        return Err(format!(
+                            "{} is at work here: the talk can go on when its turn ends (Esc stops it)",
+                            next.name()
+                        ));
+                    }
+                    let id = match self.talk_turn(next, &prompt, owner_words) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            talk.paused = true;
+                            talk.was_running = was_interrupted;
+                            self.talking = Some(talk);
+                            return Err(e);
+                        }
+                    };
+                    if was_interrupted {
+                        talk.record_resumed_interrupted(id, owner_spoke);
+                    } else {
+                        talk.record_launched(id, owner_spoke);
+                    }
+                    self.talking = Some(talk);
+                    self.keep();
+                    return Ok(Some(format!("  talk resumed · {} takes the next turn", next.name())));
+                }
+                return Err(
+                    "a talk is open and paused: /discuss goes on with it, or /discuss stop puts it away".into(),
+                );
+            }
             return Err("the agents are talking already: Esc stops them, and a line of yours joins in".into());
         }
         let plan = Talk::plan(named, &self.agents, self.main, topic, self.s.separate, |a| {
@@ -2286,6 +2366,7 @@ impl App {
         }
         let job = self.talk_turn(first, &plan.prompt, plan.owner_words)?;
         self.talking = Some(Talk::start(plan.order, job));
+        self.keep();
         Ok(Some(plan.banner))
     }
 
@@ -2340,14 +2421,16 @@ impl App {
         };
         let Some(why) = over else {
             self.talking = Some(talk);
+            self.keep();
             return;
         };
         let t = self.theme;
         let tokens: u64 = talk.jobs.iter().map(|id| self.s.jobs[id - 1].tokens_so_far()).sum();
-        let turns = match talk.jobs.len() {
+        let turns = match talk.count {
             1 => "1 turn".to_string(),
             n => format!("{n} turns"),
         };
+        self.s.kept_talk = None;
         self.gap();
         self.out.push(Out::Line(
             Line::from(vec![
@@ -2356,7 +2439,7 @@ impl App {
                 Span::styled(
                     format!(
                         " · {turns} · {} · {} tokens · /discuss goes on with it",
-                        fmt_age(talk.started.elapsed()),
+                        fmt_age(Duration::from_secs(talk.elapsed_secs())),
                         fmt_tokens(tokens)
                     ),
                     t.dim,
@@ -2365,6 +2448,7 @@ impl App {
             2,
         ));
         self.last = 0;
+        self.keep();
     }
 
     /// A plain line of the owner's while the agents talk: the next one to speak hears it, and each may answer once
@@ -2373,7 +2457,9 @@ impl App {
         let Some(talk) = &mut self.talking else {
             return String::new();
         };
-        talk.join(line)
+        let said = talk.join(line);
+        self.keep();
+        said
     }
 
     /// A line for `agent` in this folder, continuing their conversation: now, or next while a turn runs here (as it
@@ -2491,6 +2577,29 @@ impl App {
         }
         if self.talking.as_ref().is_some_and(|talk| talk.job == id) {
             return self.talk_on(id);
+        }
+        if let Some((_, base_digest, agent)) = self.active_plan_job.take_if(|(job_id, _, _)| *job_id == id) {
+            let (status, reply) = {
+                let job = &self.s.jobs[id - 1];
+                (job.status.clone(), job.reply())
+            };
+            if status == Status::Done && !reply.trim().is_empty() {
+                match self.s.plan_paths().and_then(|paths| {
+                    ringo_cli::plan::save_plan(&paths, &self.s.repo, &reply, agent.name(), base_digest.as_deref())
+                }) {
+                    Ok(saved) => {
+                        self.plan_shown_digest = Some(saved.meta.digest.clone());
+                        self.say(format!(
+                            "  {} · /plan build starts it · /plan edit edits it · /plan drop puts it away",
+                            ringo_cli::plan::format_state(&saved)
+                        ));
+                    }
+                    Err(e) => self.say(format!("  plan was not saved: {e}")),
+                }
+            } else {
+                self.say("  plan turn did not finish with a plan; previous plan (if any) is unchanged");
+            }
+            return;
         }
         if self.task_turns.remove(&id) {
             // Do not carry an assignment's provider model through /restart into ordinary chat.
@@ -3871,6 +3980,8 @@ impl App {
                 return self.talk(decision.agent, text, line.to_string());
             }
             Cmd::Discuss(agents, topic) => return self.discuss(agents, topic),
+            Cmd::Plan(cmd) => return self.run_plan(cmd),
+            Cmd::Fork { turn, edit } => return self.run_fork(turn, edit),
             Cmd::Attach(source) => {
                 let marker = if source.is_empty() || source == "clipboard" {
                     ringo_cli::images::clipboard(&self.s.dir)?
@@ -3967,6 +4078,11 @@ impl App {
                 self.streams.clear();
                 self.scroll = 0;
                 self.sel = None;
+                self.s.kept_talk = None;
+                self.plan_shown_digest = None;
+                self.active_plan_job = None;
+                self.plan_confirm = None;
+                self.plan_confirm_at = None;
                 // what the agents said to each other went with it: the turn now running is the talk's last
                 let talk = if self.talking.take().is_some() {
                     "; the agents' talk ends with the turn now running"
@@ -4013,9 +4129,12 @@ impl App {
                 false => "  the agents already share one conversation; /separate gives each a task of its own".into(),
             }),
             Cmd::Separate(true) if self.talking.is_some() => {
-                return Err(
-                    "the agents are talking, which takes the conversation they share: Esc stops them first".into(),
-                );
+                let msg = if self.talking.as_ref().is_some_and(|t| t.paused) {
+                    "a paused talk is open, which takes the conversation they share: /discuss stop puts it away first"
+                } else {
+                    "the agents are talking, which takes the conversation they share: Esc stops them first"
+                };
+                return Err(msg.into());
             }
             Cmd::Separate(on) => {
                 self.s.separate = on;
@@ -4682,8 +4801,41 @@ impl App {
         choices
     }
 
-    /// Keys while an agent waits for an answer and the input is empty. True when the key was the dialog's.
+    /// Keys while an agent waits for an answer (or a plan-drift confirmation is open) and the input is empty.
+    /// True when the key was the dialog's.
     fn answer_key(&mut self, k: &KeyEvent) -> bool {
+        if self.s.pending().is_none() {
+            if self.plan_confirm.is_none() || !self.input.is_empty() {
+                return false;
+            }
+            let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+            if ctrl && matches!(k.code, KeyCode::Char('c' | 'd')) {
+                return false;
+            }
+            match k.code {
+                KeyCode::Char('y' | 'Y') | KeyCode::Enter if !ctrl => {
+                    if self.plan_confirm_at.is_some_and(|at| at.elapsed() < ANSWER_GRACE) {
+                        return true;
+                    }
+                    if let Some(confirm) = self.plan_confirm.take() {
+                        self.plan_confirm_at = None;
+                        self.finish_plan_build(confirm.agent, true, Some(&confirm.digest));
+                    }
+                }
+                KeyCode::Char('n' | 'N') if !ctrl => {
+                    self.plan_confirm = None;
+                    self.plan_confirm_at = None;
+                    self.say("  plan build cancelled");
+                }
+                KeyCode::Esc => {
+                    self.plan_confirm = None;
+                    self.plan_confirm_at = None;
+                    self.say("  plan build cancelled");
+                }
+                _ => {}
+            }
+            return true;
+        }
         let Some((id, p)) = self.s.pending().filter(|_| self.input.is_empty()) else {
             return false;
         };
@@ -4691,8 +4843,79 @@ impl App {
         if ctrl && matches!(k.code, KeyCode::Char('c' | 'd')) {
             return false; // Ctrl-C still quits
         }
-        if self.asked.as_ref().is_some_and(|(_, at)| at.elapsed() < ANSWER_GRACE) {
+        let key = ringo_cli::AskKey::new(id, p.id.clone());
+        if self
+            .asked
+            .as_ref()
+            .is_none_or(|(shown, at)| shown != &key || at.elapsed() < ANSWER_GRACE)
+        {
             return true; // keys of a word being typed as the request appeared never answer it
+        }
+        if p.is_question() {
+            use ringo_cli::questions::CardOutcome;
+            let Some((_, card)) = self.question_card.as_mut().filter(|(k, _)| k == &key) else {
+                return true;
+            };
+            let outcome = if card.typing_other {
+                match k.code {
+                    KeyCode::Esc => card.cancel_or_decline(),
+                    KeyCode::Enter => card.confirm(),
+                    KeyCode::Backspace => {
+                        card.pop_other_char();
+                        CardOutcome::Pending
+                    }
+                    KeyCode::Char(c) if !ctrl => {
+                        card.push_other_char(c);
+                        CardOutcome::Pending
+                    }
+                    _ => CardOutcome::Pending,
+                }
+            } else {
+                match k.code {
+                    KeyCode::Up => {
+                        card.move_cursor(-1);
+                        CardOutcome::Pending
+                    }
+                    KeyCode::Down => {
+                        card.move_cursor(1);
+                        CardOutcome::Pending
+                    }
+                    KeyCode::Tab | KeyCode::Right => {
+                        card.next_question();
+                        CardOutcome::Pending
+                    }
+                    KeyCode::BackTab | KeyCode::Left => {
+                        card.prev_question();
+                        CardOutcome::Pending
+                    }
+                    KeyCode::Char(' ') if !ctrl && card.question().multi => {
+                        card.toggle_current();
+                        CardOutcome::Pending
+                    }
+                    KeyCode::Char(c @ '1'..='9') if !ctrl => card.select_row(c as usize - '1' as usize),
+                    KeyCode::Enter => card.confirm(),
+                    KeyCode::Esc => card.cancel_or_decline(),
+                    _ => CardOutcome::Pending,
+                }
+            };
+            match outcome {
+                CardOutcome::Pending => {}
+                CardOutcome::Submit(answers) => {
+                    if let Err(e) = self.s.answer_question(&key, Some(answers)) {
+                        self.say(format!("  #{id}: {e}"));
+                    }
+                    self.question_card = None;
+                    self.choice = 0;
+                }
+                CardOutcome::Decline => {
+                    if let Err(e) = self.s.answer_question(&key, None) {
+                        self.say(format!("  #{id}: {e}"));
+                    }
+                    self.question_card = None;
+                    self.choice = 0;
+                }
+            }
+            return true;
         }
         let choices = self.choices(p);
         let pick = |d: Decision| choices.iter().position(|(c, _)| *c == d);
@@ -4715,12 +4938,207 @@ impl App {
         };
         if let Some(i) = chosen {
             // the job's own lines say what was answered
-            if let Err(e) = self.s.decide(id, choices[i].0) {
+            if let Err(e) = self.s.decide(&key, choices[i].0) {
                 self.say(format!("  #{id}: {e}"));
             }
             self.choice = 0;
         }
         true
+    }
+
+    fn run_plan(&mut self, cmd: PlanCmd) -> Result<Option<String>, String> {
+        use ringo_cli::plan;
+        let paths = self.s.plan_paths()?;
+        match cmd {
+            PlanCmd::Show => {
+                let Some(loaded) = plan::load_plan(&paths)? else {
+                    return Ok(Some("  no open plan; /plan TEXT creates one".into()));
+                };
+                self.plan_shown_digest = Some(loaded.meta.digest.clone());
+                self.say(format!("  {}", plan::format_state(&loaded)));
+                let at = self.out.len();
+                self.reply(&loaded.text);
+                self.read_from(at);
+                Ok(Some(
+                    "  /plan build [@agent] approves and builds · /plan edit edits · /plan drop puts it away".into(),
+                ))
+            }
+            PlanCmd::Edit => {
+                if self.active_plan_job.is_some() {
+                    return Err("a /plan turn is still running; wait for it to finish before editing".into());
+                }
+                if !paths.md.exists() {
+                    return Err("no open plan to edit; /plan TEXT creates one".into());
+                }
+                self.plan_shown_digest = None;
+                self.plan_confirm = None;
+                self.plan_confirm_at = None;
+                self.edit_plan = Some(paths.md);
+                Ok(None)
+            }
+            PlanCmd::Drop => {
+                if self.active_plan_job.is_some() {
+                    return Err("a /plan turn is still running; wait for it to finish or /kill it first".into());
+                }
+                let removed = plan::drop_plan(&paths)?;
+                self.plan_shown_digest = None;
+                self.plan_confirm = None;
+                self.plan_confirm_at = None;
+                Ok(Some(if removed {
+                    "  plan dropped".into()
+                } else {
+                    "  no open plan".into()
+                }))
+            }
+            PlanCmd::Write(text) => {
+                if self.active_plan_job.is_some() {
+                    return Err("a /plan turn is already running".into());
+                }
+                if !self.main.spec().read {
+                    return Err(format!("{} cannot run a read-only /plan turn here", self.main.name()));
+                }
+                if self.must_wait(self.main) {
+                    return Err(format!(
+                        "{} is busy right now; wait for its turn to end",
+                        self.main.name()
+                    ));
+                }
+                let existing = plan::load_plan(&paths)?;
+                let base_digest = existing.as_ref().map(|p| p.meta.digest.clone());
+                let prompt = plan::planning_prompt(&text, existing.as_ref().map(|p| p.text.as_str()));
+                let id = self.s.launch_plan_turn(self.main, &prompt, Some(text))?;
+                self.active_plan_job = Some((id, base_digest, self.main));
+                Ok(Some(format!(
+                    "  #{id}: {} writes a read-only plan (may ask questions with choices)",
+                    self.main.name()
+                )))
+            }
+            PlanCmd::Build(target) => {
+                if self.active_plan_job.is_some() {
+                    return Err("a /plan turn is still running; wait for it to finish before building".into());
+                }
+                let agent = target.unwrap_or(self.main);
+                if !self.agents.contains(&agent) {
+                    return Err(format!("{} is not set up here; /setup adds it", agent.name()));
+                }
+                if self.s.mode == Mode::Read {
+                    return Err("read mode: cannot build a plan without leaving read mode".into());
+                }
+                self.finish_plan_build(agent, false, None);
+                Ok(None)
+            }
+        }
+    }
+
+    fn finish_plan_build(&mut self, agent: Agent, allow_drift: bool, expected_digest: Option<&str>) {
+        use ringo_cli::plan::{self, BuildCheck};
+        let paths = match self.s.plan_paths() {
+            Ok(p) => p,
+            Err(e) => return self.say(format!("  {e}")),
+        };
+        let shown = expected_digest.or(self.plan_shown_digest.as_deref());
+        match plan::check_and_approve(
+            &paths,
+            &self.s.repo,
+            self.s.mode,
+            shown,
+            &self.s.dir.to_string_lossy(),
+            allow_drift,
+        ) {
+            Ok(BuildCheck::Missing) => self.say("  no open plan; /plan TEXT creates one"),
+            Ok(BuildCheck::ReadMode) => self.say("  read mode: cannot build a plan without leaving read mode"),
+            Ok(BuildCheck::NeedsReview { text, digest }) => {
+                self.plan_shown_digest = Some(digest);
+                let at = self.out.len();
+                self.reply(&text);
+                self.read_from(at);
+                self.say("  the plan changed since it was shown (or was not shown yet); review it above and run /plan build again");
+            }
+            Ok(BuildCheck::AlreadyApproved { by }) => {
+                self.say(format!(
+                    "  this plan is already approved ({by}); run /plan to inspect it"
+                ));
+            }
+            Ok(BuildCheck::ProjectChanged { changed, digest, .. }) => {
+                self.say(format!(
+                    "  project files in the plan changed since it was written: {}",
+                    changed.join(", ")
+                ));
+                self.plan_confirm = Some(PlanConfirm { agent, digest, changed });
+                self.plan_confirm_at = Some(Instant::now());
+            }
+            Ok(BuildCheck::Approved { text, digest }) => match self.s.launch_plan_build(agent, &text) {
+                Ok(id) => {
+                    self.say(format!(
+                        "  #{id}: {} builds the approved plan in {} mode (`ringo check` decides done)",
+                        agent.name(),
+                        self.s.mode.name()
+                    ));
+                }
+                Err(e) => {
+                    plan::unapprove(&paths, &digest, &self.s.dir.to_string_lossy());
+                    self.say(format!("  could not start plan build: {e}"));
+                }
+            },
+            Err(e) => self.say(format!("  {e}")),
+        }
+    }
+
+    fn run_fork(&mut self, turn: usize, edit: bool) -> Result<Option<String>, String> {
+        let result = self.s.fork_at(turn, edit)?;
+        self.s = result.session;
+        self.talking = None;
+        self.queue.clear();
+        self.plan_shown_digest = None;
+        self.active_plan_job = None;
+        self.plan_confirm = None;
+        self.plan_confirm_at = None;
+        self.limit_offer = None;
+        self.question_card = None;
+        self.asked = None;
+        self.choice = 0;
+        self.ended = vec![true; self.s.jobs.len()];
+        self.streams.clear();
+        self.out.clear();
+        self.scroll = 0;
+        self.sel = None;
+        let kept: Vec<_> = self
+            .s
+            .jobs
+            .iter()
+            .map(|j| {
+                let (who, style) = self.who(j);
+                (j.id, who, style, j.title_full.clone(), j.reply())
+            })
+            .collect();
+        for (id, who, style, prompt, reply) in kept {
+            self.gap();
+            self.out.push(Out::Line(
+                Line::from(vec![
+                    Span::styled("  you ", self.theme.dim),
+                    Span::styled(format!("#{id}"), self.theme.dim),
+                    Span::raw(format!(": {}", clean(&prompt).replace('\n', " "))),
+                ]),
+                4,
+            ));
+            if !reply.trim().is_empty() {
+                self.out.push(Out::Line(
+                    Line::from(vec![
+                        Span::styled(format!("  {who} "), style),
+                        Span::styled(format!("#{id}"), self.theme.dim),
+                    ]),
+                    2,
+                ));
+                self.reply(&reply);
+            }
+        }
+        self.last = 0;
+        self.keep();
+        if let Some(text) = result.edit_text {
+            self.input = text.chars().collect();
+            self.cursor = self.input.len();
+        }
+        Ok(Some(format!("  {}", result.summary)))
     }
 
     fn has_active_work(&self) -> bool {
@@ -5826,6 +6244,9 @@ impl App {
                     "Esc clears the line · Esc again stops".into()
                 }
                 _ if live.top > 0 => format!("↑ {} draft rows above · Ctrl-J newline", live.top),
+                _ if self.talking.as_ref().is_some_and(|t| t.paused) => {
+                    "talk paused · /discuss goes on · /discuss stop ends it".into()
+                }
                 _ if self.talking.is_some() => {
                     "the agents are talking · a line of yours joins in · Esc stops them".into()
                 }
@@ -5946,10 +6367,113 @@ impl App {
     /// A waiting permission request as the screen shows it: its title, then every line of the action, wrapped, a
     /// blank row, and the answers (or how to reach them while a line is being typed).
     fn prompt_lines(&self, width: usize) -> Option<(String, Vec<Line<'static>>)> {
+        if self.s.pending().is_none()
+            && let Some(confirm) = &self.plan_confirm
+        {
+            let mut lines: Vec<Line<'static>> =
+                vec![Line::raw("These files from the plan changed since it was written:")];
+            for f in &confirm.changed {
+                for wrapped in wrap(&clean(&format!("  - {f}")), width) {
+                    lines.push(Line::raw(wrapped));
+                }
+            }
+            lines.push(Line::default());
+            if !self.input.is_empty() {
+                lines.push(Line::styled(
+                    "your line is still in the input: send it, or clear it with Esc, to answer",
+                    self.theme.dim,
+                ));
+            } else {
+                lines.push(Line::styled("› y / Enter: build anyway", self.theme.focus));
+                lines.push(Line::styled("  n / Esc: cancel", self.theme.dim));
+            }
+            return Some((" project changed since plan ".into(), lines));
+        }
         let (id, p) = self.s.pending()?;
         let job = self.s.job(id).ok()?;
         let (who, _) = self.who(job);
         let more = self.s.waiting() - 1;
+        if p.is_question()
+            && let Some((_, card)) = &self.question_card
+        {
+            let q = card.question();
+            let header = if q.header.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", q.header)
+            };
+            let title = format!(
+                " {who} #{id} asks ({}/{}){header}{} ",
+                card.current + 1,
+                card.questions.len(),
+                if more > 0 {
+                    format!(" · {more} more waiting")
+                } else {
+                    String::new()
+                }
+            );
+            let mut lines: Vec<Line<'static>> = q
+                .prompt
+                .lines()
+                .flat_map(|l| wrap(&clean(l), width))
+                .map(Line::raw)
+                .collect();
+            lines.push(Line::default());
+            if !self.input.is_empty() {
+                lines.push(Line::styled(
+                    "your line is still in the input: send it, or clear it with Esc, to answer",
+                    self.theme.dim,
+                ));
+            } else {
+                for (i, opt) in q.options.iter().enumerate() {
+                    let focused = !card.typing_other && card.cursor == i;
+                    let mark = if focused { "›" } else { " " };
+                    let check = if q.multi {
+                        if card.selected[card.current].contains(&i) {
+                            "[x] "
+                        } else {
+                            "[ ] "
+                        }
+                    } else {
+                        ""
+                    };
+                    let desc = if opt.description.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {}", opt.description)
+                    };
+                    let style = if focused { self.theme.focus } else { self.theme.dim };
+                    lines.push(Line::styled(
+                        format!("{mark} {}. {check}{}{desc}", i + 1, clean(&opt.label)),
+                        style,
+                    ));
+                }
+                if q.allow_other {
+                    let row = q.options.len();
+                    let focused = card.typing_other || card.cursor == row;
+                    let mark = if focused { "›" } else { " " };
+                    let typed = &card.other_text[card.current];
+                    let label = if card.typing_other {
+                        format!("{mark} {}. Something else: {typed}_", row + 1)
+                    } else if !typed.is_empty() {
+                        format!("{mark} {}. Something else: {typed}", row + 1)
+                    } else {
+                        format!("{mark} {}. Something else…", row + 1)
+                    };
+                    let style = if focused { self.theme.focus } else { self.theme.dim };
+                    lines.push(Line::styled(label, style));
+                }
+                let hint = if card.typing_other {
+                    "  type your answer · Enter: confirm · Esc: back/decline"
+                } else if q.multi {
+                    "  Space: toggle · Enter: next/submit · Tab: next question · Esc: decline"
+                } else {
+                    "  1-9/Enter: choose · Tab: next question · Esc: decline"
+                };
+                lines.push(Line::styled(hint, self.theme.dim));
+            }
+            return Some((title, lines));
+        }
         let wants = match p.tool.as_str() {
             "Bash" => "run a command".to_string(),
             "WebFetch" => "open a web page".into(),
@@ -6381,6 +6905,18 @@ pub fn run(start: Start) -> ExitCode {
                 true => app.say("  the conversation goes on from where it was kept"),
                 false => app.say(format!("  Ringo restarted ({commit}); the conversations go on")),
             }
+            if let Some(kept) = app.s.kept_talk.clone() {
+                match Talk::from_kept(&kept) {
+                    Ok(talk) => {
+                        app.say(talk.paused_banner());
+                        app.talking = Some(talk);
+                    }
+                    Err(why) => {
+                        app.s.kept_talk = None;
+                        app.say(format!("  saved talk was not resumed: {why}"));
+                    }
+                }
+            }
         }
         None => {
             app.welcome();
@@ -6493,12 +7029,30 @@ pub fn run(start: Start) -> ExitCode {
                 // ENDED: told to end from outside, the shell takes no more keys
                 if app.quit
                     || app.setup
+                    || app.edit_plan.is_some()
                     || app.update
                     || ENDED.load(Ordering::SeqCst)
                     || !event::poll(Duration::ZERO).unwrap_or(false)
                 {
                     break;
                 }
+            }
+        }
+        if let Some(path) = app.edit_plan.take() {
+            close(&mut terminal);
+            end_signals(false);
+            let cmd = ringo_cli::plan::editor_command();
+            let outcome = std::process::Command::new(&cmd[0]).args(&cmd[1..]).arg(&path).status();
+            end_signals(true);
+            match open() {
+                Ok(t) => terminal = t,
+                Err(_) => break,
+            }
+            dirty = true;
+            match outcome {
+                Ok(s) if s.success() => app.say("  plan edited; run /plan to review it before /plan build"),
+                Ok(s) => app.say(format!("  editor exited with {s}; run /plan to review the plan")),
+                Err(e) => app.say(format!("  could not open editor {}: {e}", cmd[0])),
             }
         }
         if app.setup {
@@ -6551,9 +7105,16 @@ pub fn run(start: Start) -> ExitCode {
         }
         dirty |= app.dispatch();
         dirty |= app.drain_bg_events();
-        let asking = app.s.pending().map(|(_, p)| p.id.clone());
-        if asking != app.asked.as_ref().map(|(id, _)| id.clone()) {
-            app.asked = asking.map(|id| (id, Instant::now()));
+        let asking = app.s.pending().map(|(id, p)| ringo_cli::AskKey::new(id, p.id.clone()));
+        if asking != app.asked.as_ref().map(|(key, _)| key.clone()) {
+            app.question_card = app.s.pending().and_then(|(id, p)| {
+                let qs = p.questions.as_ref()?;
+                Some((
+                    ringo_cli::AskKey::new(id, p.id.clone()),
+                    ringo_cli::questions::QuestionCard::new(qs.clone()),
+                ))
+            });
+            app.asked = asking.map(|key| (key, Instant::now()));
             app.choice = 0;
             dirty = true;
         }

@@ -306,9 +306,23 @@ impl Session {
                 // skills, a computer-use tool that acts outside the sandbox) load only for a task that names a
                 // connector, as Claude's do. A trivial read turn: 17,133 tokens a call before, 14,350 after
                 // (codex-cli 0.165.0).
+                let can_ask_user = {
+                    let job = &self.jobs[id - 1];
+                    job.planning && !job.talk && job.helper.is_none() && job.asked_by.is_none()
+                };
+                let enable_codex_questions = can_ask_user && questions::codex_supports_questions(&self.program(agent));
+                if can_ask_user && !enable_codex_questions {
+                    self.jobs[id - 1]
+                        .push_log("question tool kept off: Codex CLI version schema is not verified".into());
+                }
+                self.jobs[id - 1].questions_enabled = enable_codex_questions;
                 cmd.args([
                     "-c",
-                    "features.default_mode_request_user_input=false",
+                    if enable_codex_questions {
+                        "features.default_mode_request_user_input=true"
+                    } else {
+                        "features.default_mode_request_user_input=false"
+                    },
                     "-c",
                     "include_collaboration_mode_instructions=false",
                     "-c",
@@ -331,7 +345,14 @@ impl Session {
                 if !spec.skills {
                     cmd.args(["-c", "skills.include_instructions=false"]);
                 }
-                cmd.args(["-c", "tools.experimental_request_user_input.enabled=false"]);
+                cmd.args([
+                    "-c",
+                    if enable_codex_questions {
+                        "tools.experimental_request_user_input.enabled=true"
+                    } else {
+                        "tools.experimental_request_user_input.enabled=false"
+                    },
+                ]);
                 if let Some(effort) = self.tier.effort() {
                     cmd.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
                 }
@@ -347,9 +368,11 @@ impl Session {
                 }
                 // strict: nothing Codex does by itself may write, and no reviewer may let it
                 let auto = auto && !strict;
+                let ask_codex = edits && !strict && self.mode == Mode::Ask && !self.jobs[id - 1].planning;
+                self.jobs[id - 1].codex_asks = ask_codex && !judged;
                 let sandbox = if strict { "read-only" } else { sandbox };
                 let mut thread = serde_json::json!({"cwd": cwd, "sandbox": sandbox,
-                                                    "approvalPolicy": if auto { "on-request" } else { "never" }});
+                                                    "approvalPolicy": if auto || ask_codex { "on-request" } else { "never" }});
                 if auto {
                     thread["approvalsReviewer"] = "auto_review".into();
                 }
@@ -498,7 +521,15 @@ impl Session {
                 // Ask: Claude's default permission checks, every prompt sent to Ringo (`--permission-prompt-tool
                 // stdio`, the Agent SDK's own channel; `--permission-prompts host` alone denies). Auto: Claude's
                 // auto mode, whose review sends what it blocks repeatedly to Ringo too. Read: nothing may prompt.
+                let can_ask_user = {
+                    let job = &self.jobs[id - 1];
+                    job.planning && !job.talk && job.helper.is_none() && job.asked_by.is_none()
+                };
+                self.jobs[id - 1].questions_enabled = can_ask_user;
                 match self.mode {
+                    Mode::Read if can_ask_user => {
+                        cmd.args(["--permission-prompt-tool", "stdio", "--permission-mode", "default"])
+                    }
                     Mode::Read => cmd.args(["--permission-prompts", "none", "--permission-mode", "default"]),
                     Mode::Ask => cmd.args(["--permission-prompt-tool", "stdio", "--permission-mode", "acceptEdits"]),
                     // full: the same, and Ringo answers for its own tool (`Session::may`)
@@ -531,7 +562,9 @@ impl Session {
                     );
                 }
                 deny.extend(OUT_OF_TURN_TOOLS);
-                if self.mode != Mode::Read {
+                if can_ask_user {
+                    deny.extend(["EnterPlanMode", "ExitPlanMode"]);
+                } else if self.mode != Mode::Read {
                     deny.extend(["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]);
                 }
                 cmd.arg("--disallowed-tools").args(deny);
@@ -704,6 +737,9 @@ impl Session {
                 }
                 if let Some(session) = resume {
                     cmd.args(["--resume", session]);
+                    if !write && self.pending_fork.contains_key(&agent) {
+                        cmd.arg("--fork-session");
+                    }
                     // Claude Code keeps the system prompt it recorded on a conversation's first turn, so a resumed one
                     // would not see an edit to the instructions appended below (Claude Code 2.1.332: the old text was
                     // sent; with this flag the new, and with nothing edited the whole prompt was read from cache). An

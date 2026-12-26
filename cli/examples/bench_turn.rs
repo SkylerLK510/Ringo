@@ -22,8 +22,9 @@ fn main() -> Result<(), String> {
     let mut timeout = false;
     while s.job(id)?.running() {
         s.pump();
-        while let Some((pending, _)) = s.pending() {
-            s.decide(pending, Decision::Deny)?;
+        while let Some((pending, req)) = s.pending() {
+            let key = ringo_cli::AskKey::new(pending, req.id.clone());
+            s.decide(&key, Decision::Deny)?;
             denied += 1;
         }
         if s.job(id)?.running() && s.job(id)?.age() >= limit {

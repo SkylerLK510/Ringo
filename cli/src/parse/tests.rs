@@ -221,12 +221,15 @@ fn codex_turn() {
         [Note::Step("✗ $ make test · exit 2".into()), Note::Ran],
         "a command may have written files it does not name"
     );
-    // a request of the server's own is refused at once, so the turn never waits on it
+    // a command approval when ask-mode approvals are off is declined at once using the typed Codex response
     let mut p = Parser::new(Style::Codex);
     p.line(r#"{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"01a1"}}"#);
+    assert_eq!(p.take_writes(), [r#"{"id":7,"result":{"decision":"decline"}}"#]);
+    // an unsupported request of the server's own is still refused with -32601
+    p.line(r#"{"id":8,"method":"item/tool/call","params":{"threadId":"01a1"}}"#);
     assert_eq!(
         p.take_writes(),
-        [r#"{"id":7,"error":{"code":-32601,"message":"Ringo does not serve this request"}}"#]
+        [r#"{"id":8,"error":{"code":-32601,"message":"Ringo does not serve this request"}}"#]
     );
 }
 

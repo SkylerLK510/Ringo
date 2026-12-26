@@ -5,6 +5,22 @@ use crate::{resolved, workbench};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Names the exact waiting request so a late answer cannot settle a newer one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskKey {
+    pub job: usize,
+    pub request: String,
+}
+
+impl AskKey {
+    pub fn new(job: usize, request: impl Into<String>) -> Self {
+        Self {
+            job,
+            request: request.into(),
+        }
+    }
+}
+
 /// The owner's answer to a permission prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -195,6 +211,16 @@ pub fn rule_covers(rule: &str, p: &Permission) -> bool {
 /// `Session::always_asks` decides it: a command named by its path (`/usr/bin/sudo`) counts as its name, and any push
 /// that can overwrite or delete what is on the remote asks however it is spelled.
 pub fn always_asks(rules: &[String], p: &Permission) -> bool {
+    if p.is_question() {
+        return false;
+    }
+    if p.kind == parse::PermissionKind::CodexFileApproval && !p.files.is_empty() {
+        return p.files.iter().any(|path| {
+            ["Edit", "Write"]
+                .iter()
+                .any(|tool| always_asks(rules, &workbench::gate::file(tool, path)))
+        });
+    }
     if p.tool == parse::WORK {
         // Ringo's own tool: the commands in the script, and the files outside its folder. Those inside it checks.
         use workbench::gate::{as_bash, file};

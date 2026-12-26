@@ -190,7 +190,8 @@ impl Session {
             .iter()
             .filter(|j| match j.kind {
                 Kind::Agent { agent: a, write: false } => {
-                    !j.running()
+                    !j.restored
+                        && !j.running()
                         && j.title_full.trim() != "/compact"
                         && (a == agent || (!self.separate && j.lane.is_none()))
                 }
@@ -855,6 +856,9 @@ impl Session {
         };
         if let Some(untold) = untold {
             self.told.insert(agent, untold);
+        }
+        if std::mem::take(&mut self.jobs[id - 1].had_fork_notice) {
+            self.fork_notice.insert(agent);
         }
         if let Some(FreshRollback {
             thread: old,

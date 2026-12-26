@@ -118,8 +118,22 @@ pub(super) const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "discuss",
         usage: "/discuss TOPIC",
-        description: "the agents talk it over among themselves, in turn, while you read (alone: the last turn)",
+        description: "the agents talk it over among themselves, in turn, while you read (alone: the last turn or resume; stop: end)",
         aliases: &["talk"],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "plan",
+        usage: "/plan [TEXT|edit|build [@AGENT]|drop]",
+        description: "write, view, edit, approve and build, or drop a saved plan",
+        aliases: &[],
+        takes_args: true,
+    },
+    CommandHelp {
+        name: "fork",
+        usage: "/fork N [edit]",
+        description: "fork the conversation at turn N (edit: stop before N and put its message in the input)",
+        aliases: &[],
         takes_args: true,
     },
     CommandHelp {
@@ -516,6 +530,15 @@ pub enum DevCmd {
 }
 
 #[derive(Debug, PartialEq)]
+pub enum PlanCmd {
+    Show,
+    Write(String),
+    Edit,
+    Build(Option<Agent>),
+    Drop,
+}
+
+#[derive(Debug, PartialEq)]
 pub enum Cmd {
     /// A plain line: for the agent the owner is talking to.
     Talk(String),
@@ -595,6 +618,13 @@ pub enum Cmd {
     /// `/discuss [@AGENT ...] [TOPIC]`: those agents (none named: every one that works in this folder) talk the
     /// topic over (none: the last turn).
     Discuss(Vec<Agent>, String),
+    /// `/plan [TEXT|edit|build [@AGENT]|drop]`.
+    Plan(PlanCmd),
+    /// `/fork N [edit]`: fork the conversation at turn `turn`.
+    Fork {
+        turn: usize,
+        edit: bool,
+    },
     Usage,
     /// `/stats`: verified pass rate and priced cost per agent from past `ringo check` receipts.
     Stats,
@@ -893,6 +923,36 @@ pub fn parse(line: &str, all: &[Agent]) -> Result<Cmd, String> {
                 }
                 Ok(Cmd::Discuss(agents, topic.to_string()))
             }
+            "plan" => match tail {
+                "" => Ok(Cmd::Plan(PlanCmd::Show)),
+                "edit" => Ok(Cmd::Plan(PlanCmd::Edit)),
+                "drop" => Ok(Cmd::Plan(PlanCmd::Drop)),
+                "build" => Ok(Cmd::Plan(PlanCmd::Build(None))),
+                _ => {
+                    if let Some(rest) = tail.strip_prefix("build").filter(|r| r.starts_with(char::is_whitespace)) {
+                        let rest = rest.trim();
+                        if rest.contains(char::is_whitespace) {
+                            return Err("/plan build [@AGENT]".into());
+                        }
+                        let name = rest.trim_start_matches('@');
+                        let agent = Agent::from_name(name).ok_or_else(|| format!("no agent {name}"))?;
+                        Ok(Cmd::Plan(PlanCmd::Build(Some(agent))))
+                    } else {
+                        Ok(Cmd::Plan(PlanCmd::Write(tail.to_string())))
+                    }
+                }
+            },
+            "fork" => match (words.next(), words.next(), words.next()) {
+                (Some(n), None, _) => Ok(Cmd::Fork {
+                    turn: job_number(Some(n))?,
+                    edit: false,
+                }),
+                (Some(n), Some("edit"), None) => Ok(Cmd::Fork {
+                    turn: job_number(Some(n))?,
+                    edit: true,
+                }),
+                _ => Err("/fork N [edit]".into()),
+            },
             "use" => {
                 if tail.is_empty() {
                     Ok(Cmd::Workflow(None))
