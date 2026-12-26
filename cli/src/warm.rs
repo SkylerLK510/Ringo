@@ -207,7 +207,10 @@ struct WarmSlot {
     child: Arc<Mutex<Child>>,
     key: WarmKey,
     stdin_tx: Sender<Option<String>>,
-    turn_tx: Sender<WarmTurn>,
+    /// Each turn, with how much stderr the process had written before it was given that turn's input.
+    turn_tx: Sender<(WarmTurn, u64)>,
+    /// The process's stderr file (`Reader::stderr`).
+    stderr: PathBuf,
     alive: Arc<AtomicBool>,
     /// True while a turn is actively running on this warm process; prevents proactive idle reaping.
     busy: Arc<AtomicBool>,
@@ -403,11 +406,13 @@ impl WarmPool {
         let pid = slot.pid;
         let stdin_tx = slot.stdin_tx.clone();
         slot.busy.store(true, Ordering::SeqCst);
-        // The turn goes to the reader before its input goes to the process, so nothing the process says is unread.
-        if let Err(err) = slot.turn_tx.send(turn) {
+        // The turn goes to the reader before its input goes to the process, so nothing the process says is unread. Its
+        // stderr is measured here for the same reason: a process that fails at once may be done before the reader looks.
+        let from = std::fs::metadata(&slot.stderr).map_or(0, |m| m.len());
+        if let Err(err) = slot.turn_tx.send((turn, from)) {
             slot.busy.store(false, Ordering::SeqCst);
             let note = format!("warm {} disconnected — restarted cleanly", agent.name());
-            return Err((self.drop_slot(agent, Some(note)), err.0));
+            return Err((self.drop_slot(agent, Some(note)), err.0.0));
         }
         if stdin_tx.send(Some(payload)).is_err() {
             // Its input is gone, so the process is: the reader sees its output end and fails the turn.
@@ -444,7 +449,7 @@ impl WarmPool {
         let pid = child.id();
         let stdout = child.stdout.take();
         let (stdin_tx, stdin_rx) = channel::<Option<String>>();
-        let (turn_tx, turn_rx) = channel::<WarmTurn>();
+        let (turn_tx, turn_rx) = channel::<(WarmTurn, u64)>();
         let alive = Arc::new(AtomicBool::new(true));
         let busy = Arc::new(AtomicBool::new(true));
         let session = Arc::new(Mutex::new(None));
@@ -463,7 +468,7 @@ impl WarmPool {
         }
 
         let child = Arc::new(Mutex::new(child));
-        let _ = turn_tx.send(first_turn);
+        let _ = turn_tx.send((first_turn, 0)); // the file is new: all of it is the first turn's
         let reader = Reader {
             child: child.clone(),
             pid,
@@ -473,7 +478,7 @@ impl WarmPool {
             session: session.clone(),
             last_wall: last_wall.clone(),
             last_mono: last_mono.clone(),
-            stderr: stderr_path,
+            stderr: stderr_path.clone(),
         };
         thread::spawn(move || reader.run(stdout, turn_rx));
 
@@ -487,6 +492,7 @@ impl WarmPool {
                 key,
                 stdin_tx: stdin_tx.clone(),
                 turn_tx,
+                stderr: stderr_path,
                 alive,
                 busy,
                 session,
@@ -526,7 +532,7 @@ fn turn_stderr(file: &Path, from: u64, dir: &Path) -> String {
 }
 
 impl Reader {
-    fn run(self, stdout: Option<ChildStdout>, turn_rx: Receiver<WarmTurn>) {
+    fn run(self, stdout: Option<ChildStdout>, turn_rx: Receiver<(WarmTurn, u64)>) {
         let Some(stdout) = stdout else {
             self.alive.store(false, Ordering::SeqCst);
             retire(&self.child, self.pid, &self.stdin);
@@ -534,8 +540,8 @@ impl Reader {
         };
         let mut frames = framing::FrameReader::new(BufReader::new(stdout), framing::MAX_FRAME);
         let mut claude_model = String::new();
-        while let Ok(turn) = turn_rx.recv() {
-            if !self.turn(&mut frames, turn, &mut claude_model) {
+        while let Ok((turn, from)) = turn_rx.recv() {
+            if !self.turn(&mut frames, turn, from, &mut claude_model) {
                 return;
             }
         }
@@ -544,17 +550,17 @@ impl Reader {
         retire(&self.child, self.pid, &self.stdin);
     }
 
-    /// Reads one turn to its end. True when the process stays warm for the next one.
+    /// Reads one turn to its end; its stderr starts at `from`. True when the process stays warm for the next one.
     fn turn<R: std::io::BufRead>(
         &self,
         frames: &mut framing::FrameReader<R>,
         mut turn: WarmTurn,
+        from: u64,
         claude_model: &mut String,
     ) -> bool {
         let (pid, stdin_tx) = (self.pid, &self.stdin);
         let style = turn.parser.style();
         turn.parser.swap_claude_model(claude_model);
-        let from = std::fs::metadata(&self.stderr).map_or(0, |m| m.len());
         let mut events = EventLog::new(
             std::fs::OpenOptions::new()
                 .create(true)
@@ -871,6 +877,80 @@ done"#;
             .try_reuse(&changed, Some("s1"), "{}\n".into(), turn(5))
             .expect_err("settings changed");
         assert!(err.0.unwrap().contains("settings changed"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_that_fails_before_its_reader_looks_still_says_why() {
+        let dir = std::env::temp_dir().join(format!("ringo-warm-crash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tx, rx) = channel();
+        let turn = |id: usize| {
+            let dir = dir.join(id.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            WarmTurn {
+                id,
+                dir,
+                parser: Parser::new(Style::Claude),
+                gate: Arc::default(),
+                watch: Arc::default(),
+                cancel: Arc::default(),
+                tx: tx.clone(),
+            }
+        };
+        let ended = |id: usize| loop {
+            match rx.recv_timeout(Duration::from_secs(10)).expect("the turn ends") {
+                Event::Ended(n, status) if n == id => break status,
+                _ => {}
+            }
+        };
+        let refused = Status::Failed("exit 1: Error: connect ECONNREFUSED 127.0.0.1:443".into());
+
+        // the first turn: the process is over, its stderr written, before its reader starts
+        let first = turn(1);
+        let stderr = first.dir.join("stderr.txt");
+        let mut child = Command::new("sh")
+            .args(["-c", "echo 'Error: connect ECONNREFUSED 127.0.0.1:443' >&2; exit 1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap();
+        let (pid, stdout) = (child.id(), child.stdout.take());
+        child.wait().unwrap();
+        let (turn_tx, turn_rx) = channel();
+        turn_tx.send((first, 0)).unwrap();
+        Reader {
+            child: Arc::new(Mutex::new(child)),
+            pid,
+            stdin: channel().0,
+            alive: Arc::new(AtomicBool::new(true)),
+            busy: Arc::new(AtomicBool::new(true)),
+            session: Arc::default(),
+            last_wall: Arc::new(Mutex::new(SystemTime::now())),
+            last_mono: Arc::new(Mutex::new(Instant::now())),
+            stderr,
+        }
+        .run(stdout, turn_rx);
+        assert_eq!(ended(1), refused);
+
+        // a later turn: it gets the reason it failed, and not what the process said in the turn before
+        let script = r#"read -r _; echo 'a warning of the first turn' >&2
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"s1"}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1"}'
+read -r _; echo 'Error: connect ECONNREFUSED 127.0.0.1:443' >&2; exit 1"#;
+        let agent = Agent::from_name("claude").unwrap();
+        let key = WarmKey { agent, launch: 1 };
+        let mut pool = WarmPool::new();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        pool.spawn(key.clone(), cmd, "first\n".into(), turn(2)).unwrap();
+        assert_eq!(ended(2), Status::Done);
+        assert!(pool.try_reuse(&key, Some("s1"), "{}\n".into(), turn(3)).is_ok());
+        assert_eq!(ended(3), refused);
+        let said = |id: &str| std::fs::read_to_string(dir.join(id).join("stderr.txt")).unwrap();
+        assert_eq!(said("3"), "Error: connect ECONNREFUSED 127.0.0.1:443\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
