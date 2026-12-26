@@ -1,0 +1,279 @@
+# Ringo GUI Modes Architecture: Normal vs. Experimental
+
+**Status:** design proposal, 26 December 2026. No GUI code is implemented by this document. Code references are to `origin/main` at `d3b4cef`.
+
+This document defines the SOLID architecture for splitting Ringo (wired into the shared Rust engine first and surfaced in the native GPUI desktop app) into two user-facing execution modes:
+
+- **Normal Mode:** A calm, fast, low-overhead control plane over unmodified vendor CLIs (`claude`, `codex`, ACP agents), combining the ergonomics of [T3 Code](https://github.com/pingdotgg/t3code) with Ringo's native Rust/GPUI speed, `QuotaState` routing, prompt-cache visibility (`#251`), and **low-risk, verified cost-saving wins** that do not disturb native tool behavior or prompt caching.
+- **Experimental Mode:** An opt-in proving ground on the exact same control plane for Ringo's custom tooling (`ringo do`), deterministic compaction, dead-end pinning, bash optimizations, boundary-aware provider handoffs, and sandboxed local models (Ringo Coder).
+
+This proposal complements [Desktop app](DESKTOP-APP.md), [Coding app parity plan](CODING-APP-PARITY-PLAN.md), and [Idle efficiency](IDLE-EFFICIENCY.md). It preserves every core invariant: native GPUI on Metal, in-process `ringo_cli`, zero Electron/Chromium, zero stored provider logins, explicit opt-in API-key billing (`#248`), zero busy-polling, and honest token accounting.
+
+---
+
+## 1. Core SOLID Principle: One Control Plane, Swappable Execution Profiles
+
+The primary scalability risk of a two-mode product is accidentally maintaining two apps. `Normal` vs. `Experimental` must be modeled as a **per-thread strategy (`ExecutionProfile`)** injected into the shared `Conversation<E>` core—never as UI conditionals or duplicated session pipelines.
+
+### Shared vs. Mode-Scoped Responsibilities
+
+| Layer | Shared Across Both Modes (100% Identical) | Swapped by `ExecutionProfile` |
+| --- | --- | --- |
+| **Core & Persistence** | `Conversation<E>`, `Port`, `Frame`/`Effect` snapshots, crash-safe `Journal`, `TaskStore`, `EvidenceStore`, `usage.jsonl` schema, unified MCP registry & ACP agents (`#248`), `request_secret` & scheduler (`#247`) | Thread metadata records immutable `(turn_id, profile_epoch, ExecutionProfile)` on each turn for apples-to-apples telemetry |
+| **Provider & Auth** | `ProviderList`, unmodified CLI sign-in, `ProviderCapabilities` trait, `WarmPool` lifecycle, `KeepAwake`, `limits.rs` (`QuotaState`), warm cache countdown (`#251`) | None — both modes share identical provider discovery, auth, and quota pools |
+| **Git & Workspace** | Branch-backed worktrees (`#241`), hidden-ref checkpoints, hunk-level diff review, inline diff comment batcher, PR/CI actions, PTY escape hatch | None — worktree, diff, and review UX are identical |
+| **Tooling & Prompts** | Permission enforcement (`read`, `plan`, `ask`, `auto`, `full`), `AskKey` approval cards, stable prefix across mode switches (`#242`) | **Normal:** native CLI tools only (plus opt-in zero-MCP `cli` profile & pre-launch bloat hygiene). **Experimental:** `ringo do` MCP/workbench, bash optimizer, adaptive tool hints |
+| **Context & Compaction** | Honest token accounting (`T` + `W`), empirical cache TTL learning (`#246`), single-pass `DISABLE_PROMPT_CACHING=1` (`#245`), wall-clock idle tracking (`#244`), cache-loss recording (`#251`) | **Normal:** vendor-native compaction + mid-turn backstop (`#244`). **Experimental:** deterministic compaction, dead-end pinning, archive line-range index (`#246`), boundary-aware handoff distillation |
+| **Local Inference** | Explicit opt-in only (never auto-selected); local-model quotes (`#249`) | **Experimental:** sandboxed local model routing (Ringo Coder) |
+
+### SOLID Contract Boundaries
+
+```rust
+/// Bound per thread in `OpenSpec` (default: `Normal`).
+/// Immutable for the lifetime of an in-flight turn via `(TurnId, ProfileEpoch)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExecutionProfile {
+    Normal(NormalOptions),
+    Experimental(ExperimentalFlags),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NormalOptions {
+    /// Opt-in zero-MCP CLI slimming (`RINGO_NATIVE_TOOLS=cli`) once confirmed beyond pilot.
+    pub zero_mcp_cli_hints: bool,
+    /// Conservative PreToolUse lockfile/minified guard + lossless tee-to-disk.
+    pub conservative_output_guard: bool,
+}
+
+/// Experimental is a preset unlocking independent toggles, never an all-or-nothing monolith.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExperimentalFlags {
+    pub ringo_do_tools: bool,
+    pub deterministic_compaction: bool,
+    pub dead_end_pinning: bool,
+    pub boundary_handoff_distillation: bool,
+    pub per_worktree_port_isolation: bool,
+    pub local_coder_sandbox: bool,
+}
+
+/// Capability-driven provider contract: orchestration and UI branch strictly on capabilities,
+/// never on provider names (mirrors T3 Code's `packages/provider-*` discipline).
+pub struct ProviderCapabilities {
+    pub supports_native_resume: bool,
+    pub supports_turn_cancel_without_kill: bool,
+    pub supports_auto_permission: bool,
+    pub supports_conversation_rollback: bool,
+    pub supports_http_mcp: bool,
+    pub supports_cache_ttl_env: bool,
+}
+```
+
+How each SOLID principle is enforced:
+
+- **Single Responsibility (SRP):** `Conversation<E>` owns queueing, turn lifecycle, and crash recovery; `ExecutionProfile` owns prompt/tool/compaction policy; `ProviderAdapter` owns subprocess framing; `ringo_ui_platform` owns fork-specific GPUI platform hooks; GPUI views own rendering `Arc<Frame>` and emitting `Command`.
+- **Open/Closed (OCP):** Adding a new experimental optimization adds one flag and policy implementation with zero edits to GPUI transcript views, diff review, worktree management, or `Journal` replay.
+- **Liskov Substitution (LSP):** Every `ExecutionProfile` emits identical `Entry`, `Meter`, `Notice`, and `usage.jsonl` schemas, and every `ProviderAdapter` passes the offline contract suite (`lsp_all_adapters_satisfy_protocol_invariants`, `lsp_all_stream_dialects_satisfy_contract`).
+- **Interface Segregation (ISP):** The GUI holds only `Port` (`send`, `frame`, `effect`, `read`) and `Providers` (`send`, `view`, `watch`). Domain crates (`ringo_cli`, `Conversation<E>`, `Journal`, `QuotaState`) have zero dependency on `gpui` or `gpui_platform`.
+- **Dependency Inversion (DIP):** Core state machines depend on `Engine`, `Clock`, `Rng`, `JournalFs`, `SubprocessRunner`, `ExecutionProfile`, and `ProviderCapabilities` traits—enabling deterministic simulation testing (DST) without spawning live CLIs.
+
+### Per-Thread Mode, Epoch Safety & Fork-from-Checkpoint
+
+- **Per-thread binding:** Workspace default is `Normal`. Users can **fork any Normal thread into Experimental** at any turn boundary (e.g., right when context nears compaction) to dogfood deterministic compaction on real sessions without mutating the original thread.
+- **Epoch isolation:** Toggling `Normal` ↔ `Experimental` or permission policies while a turn is in flight increments `profile_epoch`. Stale approvals from an older epoch are rejected; the new profile takes effect only at the next turn boundary (or on a clean fork).
+- **Prefix stability:** Toggling permission modes (`ask` ↔ `auto` ↔ `full`) within a thread must never mutate the tool-schema prefix. Switching `ExecutionProfile` warns the user when a cold cache write will occur.
+
+---
+
+## 2. Verified Ringo Cost-Savings Audit (Repo + Refinements for Normal Mode)
+
+Every cost/token optimization in `origin/main` (`d3b4cef`) and Ringo's December 2026 benchmarks is classified below by measured impact, native-CLI compatibility, and risk.
+
+| Optimization / Feature | Code / Benchmark Source | Verified Savings / Impact | Risk & Failure Modes | Target Mode | Graduation Criteria (to Normal) |
+| --- | --- | --- | --- | --- | --- |
+| **Single-pass uncached Claude plans (`DISABLE_PROMPT_CACHING=1`)** | PR `#245` (`3dde02c`); `cli/src/rt/backends.rs`, `cli/src/rt/harness.rs`, `src/harness.py`, [TOKEN-USAGE.md](../reference/TOKEN-USAGE.md) | Eliminates `2×` cache-write penalty on 1-pass `review`/`design`/`work`/`evaluate` turns (`1×` input vs `2×` write); parity-tested across Rust & Python | Near zero; respects caller env overrides (`0` keeps cache on); multi-pass plans stay cached | **Normal (Day 1)** | Already safe |
+| **Accurate Claude cache TTL (`5m` vs `1h`) + wall-clock idle + mid-turn compaction backstop** | PR `#244` (`31aedf2`); `cli/src/context_policy.rs`, `cli/src/lib.rs`, `cli/src/adapter.rs` | Stops misclassifying 1h subscription caches as cold; prices `5m` writes at `1.25×` (vs `2.0×`); allows mid-turn compaction before hard model limits | Very low; improves accounting accuracy and prevents context-limit crashes | **Normal (Day 1)** | Already safe |
+| **Empirical cache TTL learning & cache-loss visibility** | PR `#246` (`b65c438`), PR `#251` (`5b9b63a`); `cli/src/context_policy.rs`, `cli/src/lib.rs` | Learns warm/cold cache lifetime from observed provider counters and records/displays exact cache-loss events without mutating prompts | Very low; read-only telemetry feeding UI countdowns and handoff prompts | **Normal (Day 1)** | Already safe |
+| **Cache-aware warm subprocess pool + `KeepAwake` 60s grace** | PR `#184` (`69d5cc5`), PR `#250` (`5966aab`); `cli/src/warm.rs`, `cli/src/awake.rs`, [IDLE-EFFICIENCY.md](IDLE-EFFICIENCY.md) | Cuts turn 2+ TTFT, preserves warm Claude caches past 2-min pauses (avoiding T3 Code `#62992`'s cliff), and reaps idle children to 0 | Low; requires hard warm-process cap + RSS/idle-CPU watchdog (see Section 6) | **Normal (Day 1)** | Already safe |
+| **Normalized cost-weighted accounting (`W`) & `QuotaState` routing** | PR `#190` (`1e540a9`), PR `#209` (`5162896`); `cli/src/usage_ledger.rs`, `cli/src/limits.rs`, `cli/src/receipt_routing.rs` | Prevents regressions that lower raw tokens (`T`) while raising weighted plan cost (`W`); enables clean limit pauses and handoff offers | Near zero; unknown counts remain `null` (never fabricated as `0`) | **Normal (Day 1)** | Already safe |
+| **Permission-mode prefix stability** | PR `#242` (`ee10811`); `cli/src/agent_command.rs`, [NATIVE-TOOLS.md](../reference/NATIVE-TOOLS.md) | Keeps tool/system prefix byte-identical across `ask`, `auto`, and `full` so Shift-Tab never forces a full cold cache rewrite | Zero; strictly improves cache retention | **Normal (Day 1)** | Already safe |
+| **Warm-then-fan-out gate for `work` candidates & builders (Refinement `D1`)** | [PROMPT-CACHING-PARALLEL.md](../research/PROMPT-CACHING-PARALLEL.md) §4 `D1`; `src/workflow.py`, `cli/src/rt/workflow.rs` | Review waves already warm pass 1 before fanning out (`src/harness.py`); extending the same gate to parallel `work` candidates/builders prevents parallel Anthropic cache misses with zero prompt change | Low; adds first-call latency; gate per-backend only where cross-call cache reuse is verified | **Normal (Day 1 for Claude; gated on Codex)** | Verify cross-call hit rate on Codex before enabling there |
+| **Prefix-stability audit across base prompt & parallel `@all` siblings (Refinement `D2`/`D6`)** | [PROMPT-CACHING-PARALLEL.md](../research/PROMPT-CACHING-PARALLEL.md) §4 `D2`/`D6`; `cli/src/base_prompt.rs` | Protects cache reads (96% of shell ledger tokens) by keeping shared rules/task text first and identical across same-vendor siblings | Zero; offline prefix-diff check in CI | **Normal (Day 1)** | Already safe |
+| **Fixed-base CLI upgrade watch (`ledger.py base --max-rise`) + `DISABLE_AUTOUPDATER=1`** | [TOKEN-USAGE-RESEARCH.md](../research/TOKEN-USAGE-RESEARCH.md) §6; `src/ledger.py` | Catches vendor CLI upgrades that silently grow startup context (e.g. Claude `v2.1.111` jumping 16K → 45K tokens) and prevents mid-session auto-update cache busts | Zero; read-only base monitor + session env var | **Normal (Day 1)** | Already safe |
+| **Deterministic review material windowing (`auto` / `windowed`)** | [TOKEN-USAGE-RESEARCH.md](../research/TOKEN-USAGE-RESEARCH.md) §6; `src/context.py`, `cli/src/rt/context.rs` | Offline 80-commit test cut review material **67%** (33.2 MB → 10.9 MB; ~70% of changed-file lines sit >15 lines from edits) | Low-medium; recall risk if a defect sits outside the window | **Normal (Refine after recall check)** | Pass offline labeled-defect recall check before tightening default window |
+| **Zero-MCP CLI mode (`RINGO_NATIVE_TOOLS=cli`)** | PR `#242` (`ee10811`); `cli-pilot-v2-2026-12-24/result.json` (12 tasks × 2 arms, Claude Sonnet 5.6) | **13.8% lower cost** (`ratio 0.8618`, 95% CI `0.78–0.95`, `$3.03` vs `$3.42`), **12/12 pass**, fewer calls (`76` vs `84`), faster (`881.8s` vs `973.6s`), opening cache write cut `31.6%` (`1,701` vs `2,489` tokens) | Medium-low; `/mode full` not yet wired; Codex untested due to quota | **Normal (Opt-in Flag)** | Confirm ≥5% weighted-cost (`W`) win across ≥24 paired runs on Claude and Codex with 0% pass-rate drop and `/mode full` parity |
+| **`ringo do` MCP workbench (`1`/`choice`) & `strict` mode** | `confirm-native-2026-12-24/README.md` (48 runs); `choice-2026-12-23/Token-cost.md` | **+9% higher cost** than plain Claude (`$7.45` vs `$6.86`, `23/24` vs `24/24` pass) from line-number bloat (`+118k` chars / `+$0.23`), 37 extra rounds (`+$0.25`), and larger first request (`+970` tok / `+$0.09`); `strict` passed `2/4` | High for Normal; redundant when native bash already batches reads/edits/tests | **Experimental** | Beat plain native CLI on `W` by ≥5% (95% CI upper bound `< 1.0`) with equal/better pass rate across ≥24 paired runs |
+| **Adaptive on-demand tool reference (`RINGO_ADAPTIVE_DO=1`)** | Draft PR `#234`; `claude-adaptive-2026-12-23/README.md` | **+11.77% weighted cost per pass** (`10/12` vs `11/12` pass); cut cheap cached input (`0.05×`) rather than uncached overhead | High; lowers reliability without reducing weighted cost | **Experimental** | Statistically significant drop in uncached + cache-write `W` with zero pass-rate loss |
+| **Deterministic compaction, dead-end pinning, archive line-range index & `ringo_ctx` Tier-0 folding** | PR `#246` (`b65c438`); `cli/src/session_evidence.rs`, [CONTEXT-COMPACTION.md](CONTEXT-COMPACTION.md) | High upside on long sessions and handoffs; avoids lossy LLM summaries | Medium-high; prefix invalidation risk if mid-conversation folding rewrites earlier context; silent "context rot" if uninspected | **Experimental** | Ship Compaction Diff UI strip + beat native compaction on pass rate and `W` in controlled long-session A/B benchmarks (Harbor / SWE-bench Lite / Terminal-Bench 2.1) |
+| **Local model routing (Ringo Coder)** | [LOCAL-WORKER.md](../reference/LOCAL-WORKER.md), PR `#249` (`d3b4cef`) | Zero marginal cloud token cost for bounded local tasks | High; requires OS virtualization/sandboxing and frontier-parity gate | **Experimental** | Verified sandbox isolation + frontier-parity gate green |
+
+> **Governance note (Raw `T` vs. Weighted `W`):** [EXPERIMENTS.md](../research/EXPERIMENTS.md) still gates adoption on raw tokens (`T`), which rejected cache-only wins such as Codex shared-primer forking (`D5`, estimated 27–34% fewer credits). Aligning the published adoption rule with the 2026-12-20 net-cost (`W`) decision unlocks cache-preserving Normal-Mode wins without letting raw-token bloat slip through.
+
+---
+
+## 3. Hidden Vendor-CLI Token & Money Waste (Safe Control-Plane Mitigations)
+
+Vendor CLIs cause substantial, recurring quota burn by default that a thin external control plane can eliminate **strictly within vendor ToS**—launching unmodified official binaries (`claude`, `codex`, ACP) via first-party config files, hooks, env vars, and passive JSONL log tailing. Never extract/replay Anthropic OAuth tokens or patch `cli.js` (post-April 4, 2026 Anthropic third-party OAuth cutoff).
+
+| Waste Vector | Measured Upstream Impact | Safe Normal-Mode Mitigation | ToS / Regression Risk |
+| --- | --- | --- | --- |
+| **Idle MCP servers & built-in tool/skill bloat** | 16 mainstream MCP servers burn **33,874 o200k tokens** before Turn 1 ([AgentsCamp, Dec 2026](https://agentscamp.com/guides/mcp/mcp-server-token-overhead-benchmark)); live Claude Code sessions measured **69 tools / 65,538 input tokens** ([AI Hero, Dec 2026](https://www.aihero.dev/how-to-kill-the-bloat-in-claude-codes-system-prompt)); a 340-line `CLAUDE.md` burned **~8,200 tok/session** (−87% when split into path-scoped files; [Towards AI](https://pub.towardsai.net/my-claude-md-was-eating-8-000-tokens-heres-how-i-fixed-it-923fff6534ed)) | Inject per-thread pre-launch `.mcp.json` / `.codex/config.toml` (`enabled_tools`/`disabled_tools`) so idle MCPs never start; set `disableBundledSkills`, `disableWorkflows`, and bare-name `permissions.deny` (`"NotebookEdit"`, `"CronCreate"`); run a pre-flight `CLAUDE.md`/`AGENTS.md` >200-line linter | **Low / ToS-clean** (never mutate tool lists mid-session) |
+| **Silent 1h → 5m cache TTL downgrades & subagent TTL mismatch** | Claude Extra Usage / API-key fallback silently drops TTL from `1h` to `5m` (**2.8× cost/turn** on 220K Opus; **9.1% net fleet cost** in [claude-code#84253](https://github.com/anthropics/claude-code/issues/84253)), while short subagents (`S/W < 39.5%`) are cheaper on `5m` (`1.25×`) than `1h` (`2×`) | Set `CLAUDE_CODE_PROMPT_CACHE_TTL=1h` for interactive main threads, keep `5m` for short subagents, use `DISABLE_PROMPT_CACHING=1` / `5m` for single-pass turns, and passively tail local JSONL logs to alert on 5m downgrades | **Low / ToS-clean** (documented env vars + read-only log tail) |
+| **Cold-resuming 150K threads after a 5h quota reset** | Saying `"continue"` after a 5h limit pays full cold input/write on 150K tokens; `/compact` right before stopping burns ~11% quota ([r/ClaudeAI](https://www.reddit.com/r/ClaudeAI/comments/1xakl7o/how_do_you_guys_manage_the_5hour_limit_on_pro/)) | At ~85–90% 5h quota (while cache is still warm), offer a one-click structured `HANDOFF.md` + fresh session after reset | **Low / ToS-clean** |
+| **Retry & auto-compact death spirals** | Deterministic failures retried 9×+, or overnight auto-compaction loops hitting 15–211 compactions ([claude-code#51088](https://github.com/anthropics/claude-code/issues/51088), [#105086](https://github.com/anthropics/claude-code/issues/105086)) | External circuit-breaker watchdog halting/alerting on ≥3 consecutive identical failing tool calls or ≥2 compactions within 15 min / <10 tool calls | **Low / ToS-clean** |
+| **Lockfile/minified dumps (without lossy stdout compression)** | 40K-token lockfiles/bundles compound across every turn—**but** paired benchmarks ([Stet, Jul 2026](https://www.stet.sh/blog/gpt-56-token-saving-modes)) found aggressive stdout compressors like RTK *increased* total tokens on 12/20 tasks (up to **+18%**, 6.29M vs 3.06M tokens) by triggering re-reads | Conservative `PreToolUse` guard on lockfiles/minified bundles/binaries + lossless tee-to-disk only when >40% duplicate lines (with inline log path + `NO_FILTER=1` bypass). Never strip stack frames or error context | **Low / ToS-clean** |
+| **Mechanical git/commit/lint inside bloated threads** | Committing/pushing inside a 150K thread burns up to **8% of session tokens** ([r/ClaudeAI](https://www.reddit.com/r/ClaudeAI/comments/1vn440g/i_spent_120_in_api_tokens_giving_claude_code_full/)) | Run formatters/linters in local hooks and generate commit/PR messages via a separate zero-history cheap model slot | **Low / ToS-clean** |
+| **Routine-turn effort overspending** | High effort on routine turns cost 2.38 vs 1.49 credits at equal quality ([EXPERIMENTS.md](../research/EXPERIMENTS.md) §3)—**but** starving thinking depth on hard tasks spiked stop-hook violations 0 → 10/day ([claude-code#42796](https://github.com/anthropics/claude-code/issues/42796)) | Recommend `medium` effort at thread start for routine tasks and `high` for architecture/debugging; never silently switch effort mid-thread | **Low / ToS-clean** |
+
+---
+
+## 4. T3 Code Architecture Review & Engineering Guardrails
+
+A technical review of [pingdotgg/t3code](https://github.com/pingdotgg/t3code) identifies proven control-plane patterns to adopt and real production failure modes to prevent by construction (including both active Dec 2026 issues and previously patched upstream bugs that remain timeless architectural lessons).
+
+### Patterns to Adopt Directly in Normal Mode
+
+1. **Strict backend ownership boundary:** Subprocesses, Git, checkpoints, and durable state live solely inside `Conversation<E>` ([01_architecture.md](https://github.com/pingdotgg/t3code/blob/main/docs/internals/01_architecture.md)).
+2. **Capability-driven provider trait:** Branch strictly on `ProviderCapabilities`, never provider names ([03_providers.md](https://github.com/pingdotgg/t3code/blob/main/docs/internals/03_providers.md)).
+3. **Separated effect lanes with per-thread FIFO ordering:** A wedged provider RPC must never block `Stop`, cancellation, or cleanup ([01_architecture.md](https://github.com/pingdotgg/t3code/blob/main/docs/internals/01_architecture.md)).
+4. **Hidden Git ref checkpoints + coordinated rollback:** Pre-turn baselines stored as hidden refs yield clean `Turn changes` diffs; refuse working-tree revert if the provider cannot roll back conversation state ([diffs.md](https://github.com/pingdotgg/t3code/blob/main/docs/user/diffs.md)).
+5. **Lightweight app-owned text-gen slot:** Route titles, commit messages, PR descriptions, and handoff summaries to a separate fast/cheap model.
+6. **Host-prepared worktree delegation:** Prepare `isolation: "worktree"` from a known commit SHA before starting parallel child tasks.
+
+### Engineering Guardrails (Upstream Failure Modes Prevented Structurally)
+
+| Guardrail | Upstream Failure Mode | Ringo Structural Prevention |
+| --- | --- | --- |
+| **No 2-min idle reap cache cliff** | Closing idle Claude sessions at 120s dropped median first-request cache hit from **1.00** (0.6M uncached / 297 turns) to **0.61** (16.6M uncached / 242 turns) ([t3code#62992](https://github.com/pingdotgg/t3code/issues/62992), Dec 2026) | Keep `WARM_IDLE_LIMIT = 30 min` governed by RSS/cap watchdog (Section 6) and prefer protocol-level turn cancel over process teardown |
+| **Never block the event loop on fsync** | Synchronous `PRAGMA synchronous=FULL` writes on the Node event loop caused 1,125 ms p95 stalls and 10–16s freezes ([t3code#15707](https://github.com/pingdotgg/t3code/issues/15707), patched) | Per-thread background owner + dedicated intake/journal writer; zero disk/git I/O on GPUI render thread; batch streaming deltas |
+| **Bounded RPC deadlines & resilient framing** | Unbounded `thread/start`/`turn/start` RPCs wedged shared `codex app-server` for hours ([t3code#24300](https://github.com/pingdotgg/t3code/issues/24300), patched), and one malformed stdout line tore down all active threads ([t3code#52464](https://github.com/pingdotgg/t3code/issues/52464), fix PR linked) | Per-RPC deadlines in Rust supervisor tasks; isolate processes per thread by default; skip isolated non-JSON lines with consecutive-error circuit breaker |
+| **Never poison `~/.claude.json`** | Custom `CLAUDE_CODE_ENTRYPOINT=t3-code` disabled MCP Tasks and persisted `false` into shared `~/.claude.json` ([t3code#38969](https://github.com/pingdotgg/t3code/issues/38969)) | Preserve default vendor entrypoints or isolate config dirs |
+| **Gate background triggers on `QuotaState`** | PR-watch launched turns against an exhausted account quota ([t3code#65779](https://github.com/pingdotgg/t3code/issues), Dec 2026) | All PR watchers, scheduled tasks (`#247`), and retries check `QuotaState` pool locks first |
+| **Unified MCP OAuth bridging** | Delegating OAuth per CLI silently dropped OAuth MCPs on non-Claude/Codex providers ([t3code#47413](https://github.com/pingdotgg/t3code/issues/47413), Dec 2026) | Extend unified MCP registry (`#248`) with centralized auth bridging across Claude, Codex, and ACP |
+| **Handoff & thinking-signature resilience** | Empty-prompt resume failed after handoff ([t3code#40764](https://github.com/pingdotgg/t3code/issues/40764)); dropped `thinking_signature` bricked ACP `session/resume` ([t3code#28870](https://github.com/pingdotgg/t3code/issues/28870)) | Decouple "has Ringo handoff" from `supports_native_resume`; proactively rotate to fresh session with handoff when thinking blocks cannot replay |
+| **Human-only secret events & loud worktree caps** | `request_secret` swallowed by parent roll-ups ([t3code#33584](https://github.com/pingdotgg/t3code/issues/33584)); nested repos >8 silently dropped ([t3code#58745](https://github.com/pingdotgg/t3code/issues/58745)); multi-line setup hanging `zsh` ([t3code#37817](https://github.com/pingdotgg/t3code/issues/37817)) | Dedicated human-only `SecretRequest` event variant (`#247`); fail loudly on repo caps; wrap multi-line shell setup in bracketed paste (`\x1b[200~...\x1b[201~`) |
+| **Adapter lifecycle hygiene** | Postmortems in [03_providers.md](https://github.com/pingdotgg/t3code/blob/main/docs/internals/03_providers.md) | Wait for lazy config advertisement; treat `"Default"` as clear sentinel; gate `Stop` on turn-started; route subagent updates by subagent ID; canonicalize macOS `/tmp` symlinks; settle all open tool calls on every exit path |
+
+---
+
+## 5. High-Impact, Low-Risk GUI User Wins (From Developer Feedback)
+
+Synthesizing recurring complaints across Hacker News, Reddit (`r/ClaudeAI`, `r/codex`, `r/LocalLLaMA`, `r/opencodeCLI`, `r/conductorbuild`), and GitHub trackers isolates the exact gaps that drive developers back to raw terminals:
+
+| Priority | User Win | Structural Pain Addressed | Ringo Fit | Mode |
+| --- | --- | --- | --- | --- |
+| **P0** | **"Needs You" Attention Queue** (strict 5-state pill: `BLOCKED`, `FAILED`, `RUNNING`, `DONE`, `IDLE`; blocked-first sort; keyboard jump) | "Quiet waste" past 4–5 parallel agents when approvals go unnoticed ([Paradev](https://paradev.com/parallel-coding-agents), [Hako](https://hako.md/cmux-vs-tmux/)) | Derived directly from `Conversation<E>` `Frame` state; zero polling | **Normal** |
+| **P0** | **Actionable `QuotaState` + Cache-Cliff Guardrails** (5h/weekly burn bar, warm/cold cache TTL countdown, warning before cache-breaking switches) | Surprise 4×–12.5× cold-input burns and blind 5h limit hits ([r/ClaudeAI](https://www.reddit.com/r/ClaudeAI/comments/1y3jfet/i_ran_the_token_math_on_why_5hour_claude_code/), [MindStudio](https://www.mindstudio.ai/blog/why-not-switch-models-mid-conversation-ai-coding-agents)) | Direct UI over `limits.rs`, `usage_ledger.rs`, and `#246`/`#251` | **Normal** |
+| **P0** | **Inline Diff Comment-to-Agent Batcher** (select hunks/lines, stage notes, submit once with strict GPUI focus/IME isolation) | Eliminates manual `path:line` pasting and avoids focus-stealing regressions like [openai/codex#48836](https://github.com/openai/codex/issues/48836) (fixed) | Native GPUI focus/IME tree + `#241` structured diff notes | **Normal** |
+| **P0** | **Near-Zero Idle Footprint as a Product Feature** (`< 1%` focused CPU, `< 0.2%` occluded, `0%` idle GPU delta, `< 250 ms` launch) | Electron CPU spikes (`130–150%` CPU, `1–3.5 GB` RSS OOM in [openai/codex#20547](https://github.com/openai/codex/issues/20547)), progressive Electron lag ([claude-code#48299](https://github.com/anthropics/claude-code/issues/48299)), and Chromium `SIGTRAP` crashes ([t3code#64396](https://github.com/pingdotgg/t3code/issues/64396)) | Native GPUI on Metal + `scripts/bench_idle.py` CI gate ([IDLE-EFFICIENCY.md](IDLE-EFFICIENCY.md)) | **Normal** |
+| **P1** | **Local-First Worktree Lifecycle + Safe Cleanup** (branch from local checkout without GitHub re-clone; dirty/ahead/behind badges; local merge OR PR; stale-worktree prune + disk-size readout) | Fixes Conductor's GitHub clone/reinstall tax and multi-GB stale worktree sprawl ([Useful AI](https://usefulai.com/tools/conductor/reviews)) | Builds on `cli/src/worktree.rs` and `#241` | **Normal** |
+| **P1** | **Zero-Friction Worktree PTY & Editor Escape Hatch** (instant toggleable native shell bound to the active worktree + "Open in Editor" shortcut) | Stops users bouncing back to Ghostty/tmux for REPLs, SSH, TUIs, or go-to-definition ([AgentsRoom](https://agentsroom.dev/blog/best-terminal-for-agentic-coding)) | Fast native GPUI pane alongside structured chat | **Normal** |
+| **P1** | **Cross-Worktree File Overlap & Port-Collision Warnings** (real-time badge when parallel agents edit the same file/lockfile; optional per-worktree `PORT` env) | Prevents parallel merge collisions and `EADDRINUSE` dev-server crashes ([Real Python](https://realpython.com/git-worktree-ai-agents/)) | Lightweight diff aggregation across open worktrees | **Normal** (badge) / **Experimental** (port injection) |
+| **P2** | **Verification-Evidence Header on Diffs** (status pills for `ringo check`, lint, typecheck, test pass/fail + one-click re-run) | Catches AI-weakened tests and behavioral bugs missed by text-only diff skimming | Direct UI over `verify_gate.rs` and `EvidenceStore` | **Normal** |
+| **P2** | **Compaction Diff & Checkpoint Snapshot Strip** + **Boundary-Aware Provider Handoff** | Fixes silent "context rot" ([r/ClaudeAI](https://www.reddit.com/r/ClaudeAI/comments/1rup10l/what_context_compaction_silently_destroys_and_why/)) and cold-cache provider switches | Emitted from `Conversation<E>` compaction boundaries + `#190` limit offers | **Experimental** |
+
+**Visual calmness rule:** Keep Normal Mode visually calm (avoiding the "too much going on" fatigue noted in [r/conductorbuild](https://www.reddit.com/r/conductorbuild/comments/1xrqtvx/conductor_users_what_are_you_switching_to/)). Heavier controls (compaction diff inspector, experimental flags, port injection, local model controls) appear only in Experimental Mode or an opt-in drawer.
+
+---
+
+## 6. Red-Team Architectural Holes Closed Before Building
+
+Adversarial review of the in-process Rust + GPUI design surfaced 10 structural holes that must be locked down in code before the first GUI vertical slice:
+
+### Concurrency, Crash Survival & Process Lifecycle
+
+1. **[CRITICAL] Orphan subprocesses & self-SIGKILL on crash/cancel:** Linking `ringo_cli` in-process means a GUI panic or Force Quit can orphan `WarmPool` CLIs and spawned dev servers, while naive `kill -PGID` can SIGKILL the GUI itself ([claude-code#27273](https://github.com/anthropics/claude-code/issues/27273), [#16135](https://github.com/anthropics/claude-code/issues/16135)).
+   - **Fix:** Spawn every CLI with `Command::process_group(0)` / `setsid()`, journal `(pgid, start_time, thread_id, nonce)` *before* turn 1, terminate via `killpg(SIGTERM)` → grace → `SIGKILL`, and reconcile/reap persisted PGIDs on startup (verifying start-time against PID reuse).
+2. **[CRITICAL] Multi-client split-brain (Terminal + GUI on same repo/thread):** Concurrent in-process `Conversation<E>` and `QuotaState` instances corrupt `agents.json`/`Journal`, trigger `SQLITE_BUSY` startup failures ([codex#30105](https://github.com/openai/codex/issues/30105)), or burn past shared rate limits.
+   - **Fix:** Enforce a per-thread advisory lease (`flock(LOCK_EX | LOCK_NB)` storing `{pid, host, boot_id, started_at}` — never bare marker files); second client tails read-only or connects over IPC. Move `QuotaState` to a shared WAL-mode ledger (`UPDATE ... RETURNING`). Store all user metadata (`pinned`, custom title, `ExecutionProfile`, fork parent) as immutable `Journal` events (`[len: u32][crc32: u32][payload]`, write-ahead `EffectQueued`/`EffectCompleted` pairs) so SQLite is strictly a rebuildable projection ([codex#41614](https://github.com/openai/codex/issues/41614)).
+3. **[CRITICAL] `WarmPool` memory explosion from vendor CLI leaks:** Long-running Claude Code processes have leaked **13–37 GB RSS** and **25–72% idle CPU** ([claude-code#22968](https://github.com/anthropics/claude-code/issues/22968), [#24658](https://github.com/anthropics/claude-code/issues/24658), [#33735](https://github.com/anthropics/claude-code/issues/33735)). A 30-minute TTL alone will swap the machine under 8–16 open threads.
+   - **Fix:** Combine TTL with a hard max warm-process cap (**4–6 processes, LRU eviction**) and a per-process RSS (`> 1.5 GB`) / idle-CPU (`> 5%` for 60s) watchdog that recycles between turns with transparent `--resume`.
+4. **[CRITICAL] Vendor CLI protocol drift & stdio pipe deadlocks:** Auto-updated CLIs change JSON schemas/flags silently ([claude-code#8207](https://github.com/anthropics/claude-code/issues/8207)), and synchronous stdout/stdin reads deadlock on 64 KB pipe buffers.
+   - **Fix:** Startup capability probe (`--version` + Codex `generate-json-schema` in CI), `#[serde(other)]` unknown-event preservation (render unrecognized events as diagnostic cards), and strictly non-blocking stdio pipes with independent async `stdout`/`stderr`/`stdin` tasks (never attach a PTY to JSON-RPC/JSONL protocols).
+
+### Git Worktree Edge Cases at Scale
+
+5. **[CRITICAL] Mandatory `.git/worktrees/<name>/index.lock` collisions & silent worktree fallback:** `GIT_OPTIONAL_LOCKS=0` does **not** protect `git stash create` ([claude-code#57102](https://github.com/anthropics/claude-code/issues/57102)), and silent worktree creation failure lets parallel agents clobber `main` ([claude-code#48811](https://github.com/anthropics/claude-code/issues/48811)).
+   - **Fix:** Use `GIT_OPTIONAL_LOCKS=0` on passive reads; for hidden-ref checkpoints, copy the index to a temp `GIT_INDEX_FILE` before `write-tree` / `commit-tree` / `update-ref` under `refs/ringo/checkpoints/<thread>/<seq>`. Make worktree creation synchronous and fail-closed (`git worktree list --porcelain` verification + `cwd` containment assertion before every mutating op).
+6. **[HIGH] Worktree scale, LFS, `.env` leaks & CWD-scoped resume:** Per-worktree `git worktree list` storms timed out 16,000+ times at 240 worktrees ([codex#67594](https://github.com/openai/codex/issues/67594)); Git LFS broke snapshot verifiers ([codex#70591](https://github.com/openai/codex/issues/70591)); APFS `clonefile` copies `.env` so parallel agents share live DBs; and `claude --resume` fails silently if `cwd != vendor_cwd` ([claude-code#48835](https://github.com/anthropics/claude-code/issues/48835)).
+   - **Fix:** Single-flight cached `git worktree list --porcelain -z`; pass `--lock --reason "ringo:<thread>"`; opt-in APFS `clonefile` with `.ringoignore` default-excluding `.env*`/`*.sqlite*` and stripping nested `.git` files; `GIT_LFS_SKIP_SMUDGE=1` for LFS snapshot checks; record `{worktree_path, vendor_session_id, vendor_cwd}` and always resume in `vendor_cwd`.
+
+### GPUI Rendering, macOS Platform & 10K-Session Scale
+
+7. **[CRITICAL] `Arc<Frame>` + massive diff main-thread stalls:** Zed/GPUI stalled the main thread for **~4 minutes** on a 57 MB diff ([zed#55392](https://github.com/zed-industries/zed/issues/55392)).
+   - **Fix:** Keep `Arc<Frame>` as an O(1)-clonable handle over chunked ropes/paged arenas, coalesce streaming snapshots to ≤30–60 Hz, and enforce a hard diff circuit breaker (`> 256 KB` or `> 10k` lines → lazy placeholder with explicit "Load diff" button).
+8. **[HIGH] GPUI macOS IME/chord interception & occlusion timers:** GPUI has live macOS CJK IME chord/control-key interception bugs ([zed#23105](https://github.com/zed-industries/zed/issues/23105), [#36610](https://github.com/zed-industries/zed/issues/36610), [#67238](https://github.com/zed-industries/zed/issues/67238)), and background redraw timers/Metal triple-buffering defeat `< 0.2%` occluded idle targets ([zed#23479](https://github.com/zed-industries/zed/issues/23479)).
+   - **Fix:** Patch Ringo's GPUI fork (isolated in `ringo_ui_platform`) to suppress chords while `markedText` is active, route control keys to `[inputContext handleEvent:]` first, and wire `NSWindow.occlusionState` to suspend all timers and frame emission when hidden.
+9. **[HIGH] 500 MB transcripts & 10,000-session cold start:** Loading full transcripts into RAM or scanning 10K+ files on launch triggers OOMs and startup crash-loops ([codex#41614](https://github.com/openai/codex/issues/41614)).
+   - **Fix:** Store transcripts in offset-indexed append-only segment files, hydrate only a sliding viewport window in RAM, use copy-on-write parent pointers `(parent_thread_id, parent_seq)` on thread fork, and paginate the sidebar from SQLite (`LIMIT 100`, async FSEvents reconciliation).
+10. **[HIGH] macOS Dock `PATH` races:** Capture login-shell `PATH` once at startup (3s timeout, deduplicated) before spawning any CLI/MCP, and launch embedded PTYs as non-login shells inheriting that resolved env ([zed#60800](https://github.com/zed-industries/zed/issues/60800)).
+
+---
+
+## 7. Security, macOS Distribution & Trust Boundaries
+
+### Hardened Runtime, Signing, TCC & Auto-Updates
+
+- **Minimal-entitlement host:** Ship signed with Developer ID + `--options runtime` + notarization (`notarytool`) and **zero** `cs.*` exception entitlements by default—spawning unmodified external CLIs does not require `disable-library-validation`. Only declare personal-information entitlements (`AppleEvents`, etc.) + `Info.plist` usage descriptions if explicitly needed for child MCPs ([claude-code#52712](https://github.com/anthropics/claude-code/issues/52712)).
+- **TCC persistence across updates:** Because `tccd` keys grants to the code-signing designated requirement (`DR`) + bundle ID, add a CI release gate diffing `codesign -dr -` and entitlements between old/new builds. Terminate detached helpers cleanly before swapping bundles (avoiding post-update `EPERM` like [orca#13921](https://github.com/stablyai/orca/issues/13921)), and avoid scanning `~` across iCloud/Google Drive File Provider symlinks ([claude-code#85586](https://github.com/anthropics/claude-code/issues/85586)).
+- **Auto-updater:** Default to **Sparkle 2** (EdDSA signatures, inside-out signing, phased rollouts, delta updates, Homebrew `auto_updates true`). If a zero-ObjC Rust updater (`minisign`) is chosen instead, enforce Ed25519 verification, monotonic version checks, symlink preservation, `renamex_np(RENAME_SWAP)`, and clean helper shutdown.
+- **`sandbox-exec`:** Remains the right `< 5 ms` native macOS process sandbox (`apple/containerization` is Linux-VM-only at ~800 ms; [apple/containerization#737](https://github.com/apple/containerization/issues/737)); strip/ignore its stderr deprecation warning in Ringo's stream parsers.
+
+### Untrusted-Repo, Prompt-Injection & Secret Defenses
+
+- **Fail-closed workspace trust:** Never load `.ringo/hooks.json`, `.claude/settings.json`, `.mcp.json`, or repo env overrides before explicit user workspace trust ([CVE-2025-59536](https://research.checkpoint.com/2026/rce-and-api-token-exfiltration-through-claude-code-project-files-cve-2025-59536/)). Mount or pre-create hook/config paths read-only inside agent sandboxes so sandboxed code cannot forge persistent `SessionStart` hooks ([CVE-2026-25725](https://nvd.nist.gov/vuln/detail/CVE-2026-25725)).
+- **Centralized hardened `GitCommand` builder:** Always prepend `-c safe.bareRepository=explicit -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat -c alias.clone=` and refuse `diff.external`, `textconv`, and `filter.*` on untrusted repos ([CVE-2026-26268](https://novee.security/blog/cursor-ide-cve-2026-26268-git-hook-arbitrary-code-execution/)).
+- **Symlink & ANSI/OSC escape hygiene:** Reject `.git` as a worktree name and enforce `canonicalize(path).starts_with(canonicalize(worktree_root))` (`O_NOFOLLOW_ANY`) on all file/worktree ops ([CVE-2026-55607](https://www.sentinelone.com/vulnerability-database/cve-2026-55607/)). Strip C0/C1 control bytes from diff views, approval dialogs, and window titles, and disable **OSC 52** clipboard writes by default ([CWE-150](https://github.com/JanDeDobbeleer/oh-my-posh/security/advisories/GHSA-fwjx-9p69-h25h)).
+- **Redact-before-persist sink:** Scrub ambient env secrets before spawning MCP/CLI children and pass every command, journal entry, "always allow" permission rule, and crash report through a single redaction sink before hitting disk or clipboard ([Adversa.ai, Dec 2026](https://adversa.ai/blog/top-ai-coding-agent-security-resources-december-2026/)).
+
+### Phase 6 Local IPC & Remote Access Security Prep
+
+- **Local Unix domain socket:** Place inside a `0700` directory with `0600` socket perms; verify peer `euid == geteuid()` via `getpeereid` / `LOCAL_PEERCRED` (or `LOCAL_PEERTOKEN` audit token for binary identity).
+- **HTTP/WebSocket hardening (when remote/Tailscale clients attach):** Strictly allowlist `Host` (`localhost`, `127.0.0.1`, `[::1]`, explicit Tailscale host) to block DNS rebinding, enforce exact `Origin` allowlisting (denying `Origin: null`), normalize request paths before auth middleware, and require a constant-time-verified per-session bearer/pairing token with rate limiting even on loopback (defending against "ClawJacked"-style CSWSH; [CVE-2026-25253](https://labs.cloudsecurityalliance.org/research/csa-research-note-clawjacked-websocket-local-agent-hijack-20/)).
+
+---
+
+## 8. GPUI Fork Hygiene, Testing Pyramid, Observability & Accessibility
+
+### Maintaining Ringo's GPUI Fork Without Upstream Drift Pain
+
+- Standalone [`zed-industries/gpui`](https://github.com/zed-industries/gpui) publishes paired `(gpui, gpui_platform)` crates (pre-1.0, no MSRV guarantee, breaking changes allowed).
+- Pin exact `(gpui, gpui_platform)` commits with committed `Cargo.lock` and a machine-readable `fork.toml` validated by `xtask fork validate` (following [`BumpyClock/gpui/UPSTREAM.md`](https://github.com/BumpyClock/gpui/blob/main/UPSTREAM.md)). Classify every upstream commit in `BASE..TARGET` before importing, and run preservation contract tests *first* so fork invariants (IME, occlusion, AccessKit focus) are never silently overwritten.
+- Isolate all fork-only platform hooks behind a thin internal `ringo_ui_platform` crate; keep `ringo_cli` and core domain crates 100% free of `gpui` dependencies.
+
+### 3-Tier Testing Pyramid
+
+1. **Tier 1 — Engine Deterministic Simulation Testing (DST):** Inject `Clock`, `Rng`, `JournalFs`, and `SubprocessRunner` traits into `Conversation<E>`, `Journal`, `ExecutionProfile`, and `QuotaState` (zero `Instant::now()`, zero `HashMap` iteration—use `BTreeMap`/`IndexMap`). Run `turmoil`-style crash-consistent simulations verifying `genesis + replay(journal)` equals live state across power loss, torn frames, and epoch transitions.
+2. **Tier 2 — Headless GPUI UI Tests:** Use `#[gpui::test]` with `TestAppContext` / `VisualTestContext` (`features = ["test-support"]`). Route all timers through `cx.background_executor()` (never `tokio::time::sleep`), test timer boundaries with `TestAppContext::run_until_parked()` + `advance_clock()`, and run CI with `GPUI_LEAK_DETECTION=1` (`App::assert_no_new_leaks`).
+3. **Tier 3 — Real macOS Performance & AX Smoke Gates:** Gate releases on `scripts/bench_idle.py --pid <gui-pid> --gpu --duration 30` (target `< 250 ms` cold start, `< 1%` focused idle CPU, `< 0.2%` occluded, `0%` idle GPU delta, steady-state `phys_footprint` tracked against baseline) plus a real-OS `[NSApp accessibilityFocusedUIElement]` smoke check.
+
+### Local-First Observability & Zero-PII Crash Diagnostics
+
+- **Ring-buffered flight recorder:** Use a bounded in-memory `tracing_subscriber::Layer` (with its own `ringo=debug,warn` per-layer filter so a global `info` filter doesn't drop debug events) and `OnceTrigger` snapshot dump on error/panic—zero continuous disk log rotation bloat.
+- **Privacy by construction:** Run allowlisted structured logging + a redacting `Layer` *before* events enter the ring buffer so prompts, source code, and tokens never exist in memory dumps or `ringo report` bundles. Avoid calling Apple's private `_os_log_impl` directly from Rust.
+- **Deadlock-safe panic hook:** Guard with `Once`/atomic re-entrancy flag, perform best-effort `try_lock` `Journal` flush, snapshot the flight recorder, and `killpg` tracked child PGIDs before exit.
+
+### Keyboard-First UX & macOS Accessibility
+
+- **Focus & keyboard navigation:** Register explicit `Tab`/`Shift-Tab` actions calling `window.focus_next(cx)` / `window.focus_prev(cx)` (GPUI does not bind them automatically), wrap every interactive control with `.tab_stop(true)` and `.focus_visible(...)`, and keep PTY/diff/composer key contexts strictly isolated.
+- **VoiceOver & macOS dictation (`gpui#201`):** Upstream `gpui_macos` AccessKit currently subclasses the window content view instead of first-responder `GPUIView`, causing `AXFocusedUIElement` to return `AXWindow` (breaking VoiceOver focus and dictation paste). Track/patch `gpui#201` inside `ringo_ui_platform` and lock it with a fork preservation test.
+- **Theme tokens (OCP):** Centralize `ui_font_size`, `buffer_font_size`, `high_contrast`, `density`, and `focus_ring` in a single `ThemeTokens` struct consumed by all views.
+
+---
+
+## 9. Implementation Sequencing & Verification Gates
+
+Wire the mode abstraction and safety foundations into the shared Rust engine first so both TUI and GPUI consume the exact same contract:
+
+1. **Step 1 — Engine `ExecutionProfile`, Epoch Safety & Process/Lock Hardening:**
+   - Introduce `ExecutionProfile` (`Normal` / `Experimental(ExperimentalFlags)`), `ProviderCapabilities`, `(turn_id, profile_epoch)`, `flock` per-thread leases, PGID journaling/reaping, temp `GIT_INDEX_FILE` checkpoints, hardened `GitCommand`, and `WarmPool` RSS/cap watchdogs in `cli/src/`.
+   - **Gate:** DST crash-recovery suite passes across 1,000+ seeded fault runs; all `gate_*` and LSP adapter contract tests pass; `Normal` and `Experimental` emit byte-identical `Journal`/`usage.jsonl` schemas.
+2. **Step 2 — Normal-Mode Low-Risk Savings Refinements:**
+   - Ship `D1` warm-then-fan-out for `work` candidates/builders, `D2`/`D6` prefix-stability CI check, `ledger.py base --max-rise` monitor, pre-launch MCP/built-in trimming, smart 1h/5m TTL env policy, and retry/compaction circuit breaker.
+   - Repeat `cli-pilot-v2` across ≥24 tasks on Claude and Codex with `/mode full` parity before promoting `zero_mcp_cli_hints` in Normal Mode.
+   - **Gate:** Paired weighted-cost (`W`) 95% CI upper bound `< 1.0` with 0% pass-rate drop.
+3. **Step 3 — GPUI Normal-First Vertical Slice (aligns with [DESKTOP-APP.md](DESKTOP-APP.md) Phases 1–4):**
+   - Stand up `ringo_ui_platform` (`fork.toml` + IME/occlusion/AccessKit patches) and ship P0 Normal Mode: Attention Queue, `QuotaState` + warm-cache countdown pill, inline diff comment batcher, 256 KB/10k-line diff circuit breaker, worktree PTY escape hatch, and local-first worktree cleanup.
+   - **Gate:** `scripts/bench_idle.py` meets `< 1.0%` focused / `< 0.2%` occluded CPU, `< 2%` GPU delta, `< 250 ms` launch; `GPUI_LEAK_DETECTION=1` passes; `codesign -dr -` CI check passes.
+4. **Step 4 — Experimental Drawer, Thread Forking & Graduation Loop:**
+   - Expose per-thread `Fork to Experimental`, granular `ExperimentalFlags`, Compaction Diff strip, and Boundary-Aware Provider Handoff.
+   - **Gate:** Copy-on-write fork leaves original thread journal/worktree untouched; every promoted feature clears its Section 2 quantitative graduation bar before moving into `Normal`.
