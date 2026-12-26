@@ -8,6 +8,7 @@ the remaining scripts are run from a repository checkout or CI workflow.
 
 | Path | Purpose |
 | --- | --- |
+| `bench_compaction.py` | Scores three handoff strategies like Ringo's (Python models, not the Rust code) over three compactions of one synthetic session. No model calls |
 | `bench_idle.py` | Measures idle CPU, RAM, wakeups, child-process footprint and optional macOS GPU utilization ([notes](../docs/architecture/IDLE-EFFICIENCY.md)) |
 | `bench_latency.py` | Paired local CLI latency experiments using simulated backends ([notes](../docs/architecture/LATENCY.md)) |
 | `bench_native_tools.py` | Replays real commits through Ringo's `do`, Claude Code's tools (emulated) and the older worker tools, and counts what each costs. No model calls ([notes](../docs/reference/NATIVE-TOOLS.md#measuring-it)) |

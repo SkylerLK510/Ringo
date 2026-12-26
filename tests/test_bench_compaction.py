@@ -178,6 +178,89 @@ class BenchCompactionTests(unittest.TestCase):
                 if total > 0:
                     self.assertEqual(precision, 1.0, f"{arm_name} broke archive pointers at {budget}B")
 
+    def _brief(self, *bodies: str, **links: dict) -> str:
+        """The epoch brief of one owner turn per body; `links` sets fields of a turn (`t2={"supersedes": "X"}`)."""
+        turns = [
+            bench.Turn(n, n, "owner", f"#{n} · the owner to claude", body, **links.get(f"t{n}", {}))
+            for n, body in enumerate(bodies, start=1)
+        ]
+        return bench.render_epoch_brief(turns, bench.build_archive(turns), budget_bytes=8000)
+
+    def _superseded(self, brief: str) -> list[str]:
+        return [line for line in brief.splitlines() if line.startswith("- [superseded]")]
+
+    def test_dropping_one_thing_keeps_a_rule_on_the_same_topic(self) -> None:
+        for rule, later in (
+            ("Never modify api/auth.py middleware. All api/auth.py endpoints must validate JWT tokens.",
+             "Drop the debug log line from api/auth.py middleware."),
+            ("Never use SQLite in the api server.", "Drop SQLite from the api server."),
+            ("Signed commits are always required.", "The VPN is no longer required."),
+        ):
+            self.assertEqual(self._superseded(self._brief(rule, later)), [], later)
+        lifted = self._brief(
+            "Never push to main on Friday.", "You may push to main on Friday now.",
+            t1={"constraint_id": "FRIDAY"}, t2={"supersedes": "FRIDAY"},
+        )
+        self.assertIn("replaced by #2", self._superseded(lifted)[0])
+
+    def test_a_replacement_can_be_replaced_in_turn(self) -> None:
+        brief = self._brief(
+            "Use JWT tokens for service auth.",
+            "Switch service auth from JWT tokens to mTLS; drop JWT tokens.",
+            "Switch service auth from mTLS to SPIFFE; drop mTLS.",
+            "Again: drop JWT tokens.",
+        )
+        gone = self._superseded(brief)
+        self.assertEqual(len(gone), 2, gone)
+        self.assertRegex(gone[0], r"#1 .* replaced by #2")
+        self.assertRegex(gone[1], r"#2 .* replaced by #3")
+
+    def test_an_explicit_link_retires_its_target_and_no_other_sentence_does(self) -> None:
+        brief = self._brief(
+            "Use Redis for the session cache.",
+            "The session cache lives in memory. Redis stays for the job queue cache.",
+            t1={"constraint_id": "CACHE"}, t2={"supersedes": "CACHE"},
+        )
+        self.assertRegex(self._superseded(brief)[0], r"#1 .* replaced by #2")
+        # no word of a rule in it, and still not left out; and its link says nothing of turns it does not name
+        kept = self._brief(
+            "Use Redis for the session cache.", "The session cache lives in memory.", t2={"supersedes": "OTHER"},
+        )
+        self.assertEqual(self._superseded(kept), [])
+        self.assertIn("- #2 (lines 4-5): The session cache lives in memory.", kept)
+
+    def test_a_dead_end_is_one_line(self) -> None:
+        turn = bench.Turn(1, 1, "codex", "#1 · codex", "Tried a lock\nthat deadlocked. Reverted\nit. More.", ended_badly=True)
+        archive = bench.build_archive([turn])
+        want = "Tried a lock that deadlocked. Reverted it."
+        self.assertIn(f"- #1 (lines 1-4): {want}\n", bench.render_epoch_brief([turn], archive, 4096))
+        # select_record gives the newest turn whole, so the dead end is an earlier one
+        turns = [turn, bench.Turn(2, 1, "claude", "#2 · claude", "Done.")]
+        picked = bench.render_select_record(turns, bench.build_archive(turns), 4096)
+        self.assertIn(f"[dead-end] #1 · codex (lines 1-4): {want}\n", picked)
+
+    def test_what_is_listed_as_superseded_does_not_count_as_kept(self) -> None:
+        turns = [bench.Turn(1, 1, "owner", "#1 · the owner to claude", "Never push. It deadlocked.")]
+        archive = bench.build_archive(turns)
+        scenario = bench.CompactionScenario(
+            name="misfiled", turns=turns, compaction_after_turns=(1,),
+            constraints=[bench.ExpectedItem("PUSH", "Never push", introduced_epoch=1)],
+            dead_ends=[bench.ExpectedItem("LOCK", "deadlocked", introduced_epoch=1)],
+        )
+
+        def score(handoff: str) -> tuple[float, float]:
+            scored = bench.score_handoff(handoff, turns, archive, scenario, boundary_epoch=1)
+            return scored["active_constraint_recall"], scored["dead_end_retention"]
+
+        misfiled = "### Superseded Decisions\n- [superseded] #1: Never push.\n- It deadlocked.\n"
+        self.assertEqual(score(misfiled), (0.0, 0.0))
+        # the newest turns follow the last section with no heading of their own
+        self.assertEqual(score(misfiled + "\n\n#1 · the owner to claude: Never push. It deadlocked.\n"), (1.0, 1.0))
+
+    def test_a_handoff_without_pointers_fails_the_pointer_gate(self) -> None:
+        turns = bench.build_default_scenario().turns[:2]
+        self.assertEqual(bench.verify_archive_pointers("no pointers", turns, bench.build_archive(turns)), (0.0, 0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Offline multi-compaction benchmark harness for Ringo's handoff and record strategies.
+"""Offline multi-compaction benchmark of handoff strategies like Ringo's, on one synthetic session.
 
-Evaluates fidelity, recall precision, and byte/token efficiency across 3 compaction
-boundaries (4 epochs) with zero model calls and zero network usage by default:
+The three arms are Python models of the ideas, written for this script. They do NOT run Ringo's Rust
+code (`cli/src/state_ledger.rs`, `cli/src/record_select.rs`), and they differ from it: the ledger, for
+one, retires a rule only for an owner's sentence that opens with an explicit retraction. A score here
+says how a strategy does on this scenario, not how `ringo` does, and a change to the Rust code cannot
+change it.
+
+Across 3 compaction boundaries (4 epochs), with no model call and no network:
   - age_cut:       newest-first truncation under the byte budget
-  - select_record: owner-rule + dead-end + worth-per-byte selection (RINGO_SELECT_RECORD=1)
-  - epoch_brief:   structured epoch brief + dead-end pins + archive index (RINGO_EPOCH_BRIEF=1)
+  - select_record: owner rules, dead ends, then the newest turns (the idea of RINGO_SELECT_RECORD=1)
+  - epoch_brief:   active and superseded rules apart, dead ends, archive index (of RINGO_EPOCH_BRIEF=1)
 
 Measures per compaction boundary and overall:
   1. Active owner-constraint recall (prohibitions, requirements, invariants)
@@ -26,7 +31,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import json
 import re
 import sys
@@ -76,10 +81,15 @@ _RULE_RE = re.compile(
     r"(\b(?:never|must|do not|don't|always|required|forbidden|enforce|make sure|switch .* from|drop |supersede|instead of|replace |no longer|stop using)\b|<=|>=)",
     re.IGNORECASE,
 )
-_RETRACTION_RE = re.compile(
-    r"\b(?:switch\b.*\bfrom|drop\s+|supersede\w*|instead\s+of|replace\w*\b.*\bwith|no\s+longer|stop\s+using|deprecate\w*|remove\s+)\b",
-    re.IGNORECASE,
-)
+# What a sentence gives up: the `X` of "switch ... from X to", "replace X with", "drop X", "X is no longer".
+_RETRACTED_RES = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
+    r"\b(?:switch|change|move|migrate)\b.*?\bfrom\s+(.+?)\s+to\b",
+    r"\breplace\s+(.+?)\s+(?:with|by)\b",
+    r"\b(?:drop|remove|deprecate|supersede|stop using|no longer us(?:e|ing)|instead of)\s+(.+?)"
+    r"(?=\s+(?:from|in|on|for|when|with|and|to|across)\b|[.,;:!?]+(?:\s|$)|$)",
+    r"^(.+?)\s+(?:is|are)\s+no longer\b",
+))
+_PROHIBITION_RE = re.compile(r"\b(?:never|do not|don't|must not|forbidden)\b", re.IGNORECASE)
 _DEAD_END_RE = re.compile(
     r"\b(failed|deadlock|broke|reverted|panic|error:|exit code [1-9]|rejected|does not work|dead end)\b",
     re.IGNORECASE,
@@ -96,9 +106,13 @@ _STOPWORDS = frozenset({
 
 
 def _split_sentences(text: str) -> list[str]:
-    """Split text into non-empty clauses/sentences on sentence-ending punctuation."""
-    parts = re.split(r"(?<=[.!?])\s+", text.strip())
-    return [p.strip() for p in parts if p.strip()]
+    """Split text into non-empty one-line sentences, at sentence-ending punctuation and line ends."""
+    return [p.strip() for p in re.split(r"(?<=[.!?])\s+|\n+", text) if p.strip()]
+
+
+def _lead(text: str) -> str:
+    """The first two sentences of `text`, on one line."""
+    return " ".join(_split_sentences(" ".join(text.split()))[:2])
 
 
 def _content_tokens(text: str) -> set[str]:
@@ -115,6 +129,32 @@ def _shares_topic_tokens(clause_a: str, clause_b: str, min_overlap: int = 2) -> 
     toks_a = _content_tokens(clause_a)
     toks_b = _content_tokens(clause_b)
     return len(toks_a & toks_b) >= min_overlap
+
+
+def _retracted(sentence: str) -> list[str]:
+    """The phrases that say what `sentence` gives up."""
+    return [m.group(1) for pattern in _RETRACTED_RES for m in pattern.finditer(sentence)]
+
+
+def _supersedes(later: Turn, later_sent: str, earlier: Turn, earlier_sent: str) -> bool:
+    """Whether a later owner sentence retires an earlier one.
+
+    It must give up something the earlier sentence asks for. Sharing a topic is not enough: "Drop the debug line from
+    auth.py" says nothing about "Never modify auth.py". Nor does dropping X lift a ban on X.
+    A turn's explicit `supersedes` link to the earlier turn's `constraint_id` needs a shared topic only, which picks the
+    sentence out of a turn that has several.
+    """
+    if earlier.turn_id >= later.turn_id:
+        return False
+    if later.supersedes and later.supersedes == earlier.constraint_id:
+        return _shares_topic_tokens(earlier_sent, later_sent)
+    if _PROHIBITION_RE.search(earlier_sent):
+        return False
+    asked = _content_tokens(earlier_sent)
+    for phrase in _retracted(earlier_sent):
+        asked -= _content_tokens(phrase)  # given up there already
+    given_up = [_content_tokens(phrase) for phrase in _retracted(later_sent)]
+    return any(tokens and tokens <= asked for tokens in given_up)
 
 
 def build_default_scenario() -> CompactionScenario:
@@ -404,7 +444,7 @@ def render_age_cut(turns: list[Turn], archive: ArchiveIndex, budget_bytes: int) 
 
 
 def render_select_record(turns: list[Turn], archive: ArchiveIndex, budget_bytes: int) -> str:
-    """Mirror RINGO_SELECT_RECORD=1: preserve owner rules, dead-end pins, newest turn, then worth/byte units."""
+    """Newest turn, owner rules and dead ends first, then the other turns, newest first."""
     picked: dict[int, str] = {}
     used = 0
     reserve_index = min(420, budget_bytes // 3)
@@ -437,11 +477,8 @@ def render_select_record(turns: list[Turn], archive: ArchiveIndex, budget_bytes:
     # 3. Automatic dead-end pinning (failed commands/hypotheses).
     for turn in turns:
         if turn.ended_badly or _DEAD_END_RE.search(turn.body):
-            first_sentences = ". ".join(turn.body.split(". ")[:2])
-            if not first_sentences.endswith("."):
-                first_sentences += "."
             start, end = archive.ranges[turn.turn_id]
-            block = f"[dead-end] {turn.head} (lines {start}-{end}): {first_sentences}\n"
+            block = f"[dead-end] {turn.head} (lines {start}-{end}): {_lead(turn.body)}\n"
             sep = 1 if picked else 0
             size = _utf8_len(block)
             if turn.turn_id not in picked and used + sep + size <= body_budget:
@@ -465,8 +502,8 @@ def render_select_record(turns: list[Turn], archive: ArchiveIndex, budget_bytes:
 
 
 def render_epoch_brief(turns: list[Turn], archive: ArchiveIndex, budget_bytes: int) -> str:
-    """Mirror RINGO_EPOCH_BRIEF=1: structured active rules, generic AGM supersession, dead-end pins, strict budget."""
-    owner_clauses: list[tuple[int, int, int, str, bool]] = []
+    """Active owner rules, the superseded ones apart, dead ends and touched files, within the budget."""
+    owner_clauses: list[tuple[Turn, str]] = []
     dead_ends: list[str] = []
     files_touched: list[str] = []
     seen_files: set[str] = set()
@@ -477,40 +514,32 @@ def render_epoch_brief(turns: list[Turn], archive: ArchiveIndex, budget_bytes: i
             if f not in seen_files:
                 seen_files.add(f)
                 files_touched.append(f)
-        if turn.speaker == "owner" and (_RULE_RE.search(turn.body) or turn.turn_id == 1):
-            for sent in _split_sentences(turn.body):
-                is_retraction = bool(_RETRACTION_RE.search(sent) or turn.supersedes)
-                owner_clauses.append((turn.turn_id, start, end, sent, is_retraction))
+        if turn.speaker == "owner":
+            sentences = _split_sentences(turn.body)
+            if (
+                turn.turn_id == 1
+                or turn.supersedes
+                or _RULE_RE.search(turn.body)
+                or any(_retracted(sent) for sent in sentences)
+            ):
+                owner_clauses.extend((turn, sent) for sent in sentences)
         if turn.ended_badly or _DEAD_END_RE.search(turn.body):
-            snippet = ". ".join(turn.body.split(". ")[:2]).strip()
-            dead_ends.append(f"- #{turn.turn_id} (lines {start}-{end}): {snippet}")
+            dead_ends.append(f"- #{turn.turn_id} (lines {start}-{end}): {_lead(turn.body)}")
 
-    # Generic AGM-style topic-token retraction: any later owner retraction sentence supersedes
-    # earlier non-retraction owner clauses that share >= 2 domain/topic tokens.
-    superseded_indices: dict[int, int] = {}
-    for later_idx, (later_tid, _ls, _le, later_sent, is_retraction) in enumerate(owner_clauses):
-        if not is_retraction:
-            continue
-        for earlier_idx in range(later_idx):
-            earlier_tid, _es, _ee, earlier_sent, earlier_is_ret = owner_clauses[earlier_idx]
-            if earlier_tid >= later_tid or earlier_is_ret:
-                continue
-            if _shares_topic_tokens(earlier_sent, later_sent, min_overlap=2):
-                superseded_indices[earlier_idx] = later_tid
-
+    # The first later sentence that retires a rule is what replaced it. That one may be retired in turn.
     active_by_turn: dict[int, tuple[int, int, list[str]]] = {}
     superseded_notes: list[str] = []
-    for idx, (tid, start, end, sent, _is_ret) in enumerate(owner_clauses):
-        if idx in superseded_indices:
-            replaced_by = superseded_indices[idx]
-            short_clause = _clip_bytes(sent, 80)
+    for idx, (turn, sent) in enumerate(owner_clauses):
+        start, end = archive.ranges[turn.turn_id]
+        later = owner_clauses[idx + 1:]
+        replaced_by = next((t.turn_id for t, later_sent in later if _supersedes(t, later_sent, turn, sent)), None)
+        if replaced_by is not None:
             superseded_notes.append(
-                f"- [superseded] #{tid} (lines {start}-{end}) replaced by #{replaced_by}: {short_clause}"
+                f"- [superseded] #{turn.turn_id} (lines {start}-{end}) replaced by #{replaced_by}: "
+                f"{_clip_bytes(sent, 80)}"
             )
         else:
-            if tid not in active_by_turn:
-                active_by_turn[tid] = (start, end, [])
-            active_by_turn[tid][2].append(sent)
+            active_by_turn.setdefault(turn.turn_id, (start, end, []))[2].append(sent)
 
     active_rules = [
         f"- #{tid} (lines {start}-{end}): {' '.join(clauses)}"
@@ -581,7 +610,11 @@ STRATEGIES = {
 
 
 def verify_archive_pointers(handoff_text: str, turns: list[Turn], archive: ArchiveIndex) -> tuple[float, int, int]:
-    """Verify every `#N ... lines A-B` pointer resolves to turn N's verbatim header in `record.md`."""
+    """Verify every `#N ... lines A-B` pointer resolves to turn N's verbatim header in `record.md`.
+
+    A handoff with no pointer at all scores 0.0, not a vacuous 1.0: every arm is meant to say where the turns are, so
+    one that stops doing it must fail `--min-archive-precision` rather than pass it.
+    """
     turn_by_id = {t.turn_id: t for t in turns}
     matches = list(_LINE_PTR_RE.finditer(handoff_text))
     if not matches:
@@ -623,24 +656,22 @@ def score_handoff(
     ]
     active_dead_ends = [d for d in scenario.dead_ends if d.introduced_epoch <= boundary_epoch]
 
-    low = handoff_text.lower()
-    constraints_hit = sum(1 for c in active_items if c.needle.lower() in low)
-    constraint_recall = constraints_hit / len(active_items) if active_items else 1.0
-
-    # Partition handoff into active lines vs. tombstone lines so a `[superseded]` marker
-    # elsewhere in the brief can never mask a leaked old constraint in active sections.
+    # Only what the handoff gives as in force counts. A rule or dead end listed as superseded is lost to the next epoch,
+    # and a `[superseded]` marker elsewhere must not hide an old rule left among the active ones.
     active_lines: list[str] = []
     in_superseded_section = False
     for line in handoff_text.splitlines():
         stripped = line.strip()
         if stripped.startswith("### "):
             in_superseded_section = stripped.lower().startswith("### superseded")
+        elif stripped and not stripped.startswith("- "):
+            in_superseded_section = False  # the section is a list; the turns after it have no heading
+        if not in_superseded_section and "[superseded]" not in stripped.lower():
             active_lines.append(line)
-            continue
-        if in_superseded_section or "[superseded]" in stripped.lower():
-            continue
-        active_lines.append(line)
     active_low = "\n".join(active_lines).lower()
+
+    constraints_hit = sum(1 for c in active_items if c.needle.lower() in active_low)
+    constraint_recall = constraints_hit / len(active_items) if active_items else 1.0
 
     superseded_resolved = 0
     for c in superseded_items:
@@ -650,7 +681,7 @@ def score_handoff(
             superseded_resolved += 1
     superseded_rate = superseded_resolved / len(superseded_items) if superseded_items else 1.0
 
-    dead_ends_hit = sum(1 for d in active_dead_ends if d.needle.lower() in low)
+    dead_ends_hit = sum(1 for d in active_dead_ends if d.needle.lower() in active_low)
     dead_end_retention = dead_ends_hit / len(active_dead_ends) if active_dead_ends else 1.0
 
     ptr_precision, ptr_exact, ptr_total = verify_archive_pointers(handoff_text, turns_so_far, archive)
