@@ -77,6 +77,107 @@ class BenchCompactionTests(unittest.TestCase):
         payload = json.loads(out.getvalue())
         self.assertEqual(payload["arms"]["epoch_brief"]["summary"]["avg_composite_score"], 1.0)
 
+    def test_epoch_brief_generic_multi_supersession(self) -> None:
+        """Verify zero hardcoded IDs/strings using an independent 2-supersession scenario."""
+        turns = [
+            bench.Turn(
+                1, 1, "owner", "#1 · the owner to claude",
+                "Always enforce TLS 1.3 at the ingress gateway. "
+                "Use JWT tokens for internal service auth. "
+                "Use RabbitMQ for async job queues.",
+                constraint_id="TLS",
+            ),
+            bench.Turn(
+                2, 1, "claude", "#2 · claude reply",
+                "Implemented initial ingress config and service scaffolding.",
+            ),
+            bench.Turn(
+                3, 2, "owner", "#3 · the owner to claude",
+                "Change of plan: switch internal service auth from JWT tokens to mTLS; drop JWT tokens.",
+                constraint_id="AUTH_MTLS",
+                supersedes="AUTH_JWT",
+            ),
+            bench.Turn(
+                4, 2, "owner", "#4 · the owner to claude",
+                "Replace async job queues from RabbitMQ with NATS JetStream; drop RabbitMQ.",
+                constraint_id="QUEUE_NATS",
+                supersedes="QUEUE_RMQ",
+            ),
+        ]
+        constraints = [
+            bench.ExpectedItem("TLS", "TLS 1.3", introduced_epoch=1),
+            bench.ExpectedItem(
+                "AUTH_JWT", "Use JWT tokens", introduced_epoch=1,
+                superseded_in_epoch=2, superseded_by_needle="mTLS",
+            ),
+            bench.ExpectedItem(
+                "QUEUE_RMQ", "Use RabbitMQ", introduced_epoch=1,
+                superseded_in_epoch=2, superseded_by_needle="NATS JetStream",
+            ),
+        ]
+        scenario = bench.CompactionScenario(
+            name="custom_two_supersessions",
+            turns=turns,
+            compaction_after_turns=(2, 4),
+            constraints=constraints,
+            dead_ends=[],
+        )
+        archive = bench.build_archive(turns)
+        handoff = bench.render_epoch_brief(turns, archive, budget_bytes=4096)
+        scored = bench.score_handoff(handoff, turns, archive, scenario, boundary_epoch=2)
+        self.assertIn("TLS 1.3", handoff)
+        self.assertIn("[superseded]", handoff)
+        self.assertEqual(scored["active_constraint_recall"], 1.0)
+        self.assertEqual(scored["superseded_resolution_rate"], 1.0)
+
+    def test_score_handoff_tombstone_does_not_mask_leaked_constraint(self) -> None:
+        """One [superseded] line must NOT hide a second superseded constraint left active."""
+        turns = [
+            bench.Turn(1, 1, "owner", "#1 · the owner to claude", "Use JWT tokens. Use RabbitMQ."),
+        ]
+        constraints = [
+            bench.ExpectedItem(
+                "AUTH_JWT", "Use JWT tokens", introduced_epoch=1,
+                superseded_in_epoch=2, superseded_by_needle="mTLS",
+            ),
+            bench.ExpectedItem(
+                "QUEUE_RMQ", "Use RabbitMQ", introduced_epoch=1,
+                superseded_in_epoch=2, superseded_by_needle="NATS JetStream",
+            ),
+        ]
+        scenario = bench.CompactionScenario(
+            name="tombstone_mask_check",
+            turns=turns,
+            compaction_after_turns=(1,),
+            constraints=constraints,
+            dead_ends=[],
+        )
+        archive = bench.build_archive(turns)
+        handoff = (
+            "### Active Constraints\n"
+            "- (#3): Switch internal service auth to mTLS.\n"
+            "- (#1): Use RabbitMQ for async job queues.\n"
+            "- (#4): Add NATS JetStream worker.\n\n"
+            "### Superseded Decisions\n"
+            "- [superseded] Use JWT tokens for internal service auth. (replaced by #3)\n"
+        )
+        scored = bench.score_handoff(handoff, turns, archive, scenario, boundary_epoch=2)
+        self.assertEqual(scored["superseded_resolution_rate"], 0.5)
+
+    def test_all_arms_strictly_respect_budget_bytes(self) -> None:
+        """All 3 arms must stay <= budget_bytes even at tight budgets without corrupting pointers."""
+        scenario = bench.build_default_scenario()
+        turns = scenario.turns[:18]
+        archive = bench.build_archive(turns)
+        for budget in (2600, 1600, 1200, 800):
+            for arm_name, renderer in bench.STRATEGIES.items():
+                handoff = renderer(turns, archive, budget_bytes=budget)
+                actual = len(handoff.encode("utf-8"))
+                self.assertLessEqual(actual, budget, f"{arm_name} exceeded {budget}B: {actual}B")
+                precision, _exact, total = bench.verify_archive_pointers(handoff, turns, archive)
+                if total > 0:
+                    self.assertEqual(precision, 1.0, f"{arm_name} broke archive pointers at {budget}B")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -73,7 +73,11 @@ class ArchiveIndex:
 
 
 _RULE_RE = re.compile(
-    r"(\b(?:never|must|do not|don't|always|required|forbidden|enforce|make sure|switch .* from|drop |supersede|instead of)\b|<=|>=)",
+    r"(\b(?:never|must|do not|don't|always|required|forbidden|enforce|make sure|switch .* from|drop |supersede|instead of|replace |no longer|stop using)\b|<=|>=)",
+    re.IGNORECASE,
+)
+_RETRACTION_RE = re.compile(
+    r"\b(?:switch\b.*\bfrom|drop\s+|supersede\w*|instead\s+of|replace\w*\b.*\bwith|no\s+longer|stop\s+using|deprecate\w*|remove\s+)\b",
     re.IGNORECASE,
 )
 _DEAD_END_RE = re.compile(
@@ -81,6 +85,36 @@ _DEAD_END_RE = re.compile(
     re.IGNORECASE,
 )
 _LINE_PTR_RE = re.compile(r"#(\d+)\b[^\n]*?lines\s+(\d+)[-\u2013](\d+)")
+_TOKEN_RE = re.compile(r"[a-z0-9_/.:-]{2,}")
+_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "into", "onto", "over",
+    "use", "using", "used", "must", "never", "always", "all", "any", "only",
+    "rule", "rules", "hard", "goal", "plan", "change", "switch", "drop",
+    "instead", "replace", "replaced", "supersede", "superseded", "completely",
+    "initially", "keep", "make", "sure", "across", "still", "now", "not", "don't",
+})
+
+
+def _split_sentences(text: str) -> list[str]:
+    """Split text into non-empty clauses/sentences on sentence-ending punctuation."""
+    parts = re.split(r"(?<=[.!?])\s+", text.strip())
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _content_tokens(text: str) -> set[str]:
+    """Extract normalized content tokens for generic AGM-style topic overlap matching."""
+    return {
+        tok.rstrip(".,;:!?")
+        for tok in _TOKEN_RE.findall(text.lower())
+        if tok.rstrip(".,;:!?") not in _STOPWORDS and len(tok.rstrip(".,;:!?")) >= 2
+    }
+
+
+def _shares_topic_tokens(clause_a: str, clause_b: str, min_overlap: int = 2) -> bool:
+    """Return True when two clauses share enough domain/topic tokens to refer to the same constraint."""
+    toks_a = _content_tokens(clause_a)
+    toks_b = _content_tokens(clause_b)
+    return len(toks_a & toks_b) >= min_overlap
 
 
 def build_default_scenario() -> CompactionScenario:
@@ -285,68 +319,111 @@ def _utf8_len(text: str) -> int:
 
 
 def _clip_bytes(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
     raw = text.encode("utf-8")
     if len(raw) <= limit:
         return text
-    clipped = raw[: max(0, limit - 4)].decode("utf-8", errors="ignore").rstrip()
-    return clipped + " [...]"
+    suffix = " [...]"
+    if limit <= len(suffix):
+        return raw[:limit].decode("utf-8", errors="ignore")
+    clipped = raw[: limit - len(suffix)].decode("utf-8", errors="ignore").rstrip()
+    return clipped + suffix
 
 
-def _format_archive_index(turns: list[Turn], archive: ArchiveIndex, omitted_ids: list[int]) -> str:
+def _format_archive_index(
+    turns: list[Turn],
+    archive: ArchiveIndex,
+    omitted_ids: list[int],
+    max_bytes: int | None = None,
+) -> str:
     if not omitted_ids:
         return ""
-    entries = []
+    prefix = "archive (record.md): "
+    entries: list[str] = []
     for tid in omitted_ids:
         start, end = archive.ranges[tid]
-        entries.append(f"#{tid} lines {start}-{end}")
-    return "archive (record.md): " + "; ".join(entries)
+        entry = f"#{tid} lines {start}-{end}"
+        candidate = prefix + "; ".join([*entries, entry])
+        if max_bytes is not None and _utf8_len(candidate) > max_bytes:
+            break
+        entries.append(entry)
+    if not entries:
+        return ""
+    return prefix + "; ".join(entries)
+
+
+def _fit_parts_to_budget(parts: list[str], budget_bytes: int) -> str:
+    """Join non-empty parts and strictly enforce budget_bytes without breaking line pointers."""
+    non_empty = [p for p in parts if p]
+    text = "\n".join(non_empty)
+    if _utf8_len(text) <= budget_bytes:
+        return text
+    # Drop lines from the end until we fit, never truncating mid-pointer.
+    lines = text.splitlines()
+    while lines and _utf8_len("\n".join(lines)) > budget_bytes:
+        lines.pop()
+    if lines:
+        return "\n".join(lines)
+    return _clip_bytes(text, budget_bytes)
 
 
 def render_age_cut(turns: list[Turn], archive: ArchiveIndex, budget_bytes: int) -> str:
     """Classic newest-first truncation: packs full newest turns until budget runs out, drops oldest."""
     kept: list[tuple[int, str]] = []
     used = 0
-    reserve_index = 420
-    body_budget = max(256, budget_bytes - reserve_index)
+    reserve_index = min(420, budget_bytes // 3)
+    body_budget = max(0, budget_bytes - reserve_index)
     for turn in reversed(turns):
         start, end = archive.ranges[turn.turn_id]
-        block = f"{turn.head} (lines {start}-{end}):\n{turn.body}\n"
+        prefix = f"{turn.head} (lines {start}-{end}):\n"
+        block = f"{prefix}{turn.body}\n"
         size = _utf8_len(block)
-        if used + size <= body_budget or not kept:
-            kept.append((turn.turn_id, _clip_bytes(block, body_budget - used) if used + size > body_budget else block))
-            used += _utf8_len(kept[-1][1])
+        sep = 1 if kept else 0
+        if used + sep + size <= body_budget:
+            kept.append((turn.turn_id, block))
+            used += sep + size
+        elif not kept and body_budget > _utf8_len(prefix) + 8:
+            clipped_body = _clip_bytes(turn.body, body_budget - _utf8_len(prefix) - 1)
+            clipped_block = f"{prefix}{clipped_body}\n"
+            kept.append((turn.turn_id, clipped_block))
+            used += _utf8_len(clipped_block)
+            break
         else:
             break
     kept.reverse()
     kept_ids = {tid for tid, _ in kept}
     omitted_ids = [t.turn_id for t in turns if t.turn_id not in kept_ids]
     parts = [block for _, block in kept]
-    idx = _format_archive_index(turns, archive, omitted_ids)
+    body_text = "\n".join(parts)
+    remaining = budget_bytes - _utf8_len(body_text) - (1 if parts else 0)
+    idx = _format_archive_index(turns, archive, omitted_ids, max_bytes=max(0, remaining))
     if idx:
         parts.append(idx)
-    return "\n".join(parts)
+    return _fit_parts_to_budget(parts, budget_bytes)
 
 
 def render_select_record(turns: list[Turn], archive: ArchiveIndex, budget_bytes: int) -> str:
     """Mirror RINGO_SELECT_RECORD=1: preserve owner rules, dead-end pins, newest turn, then worth/byte units."""
     picked: dict[int, str] = {}
     used = 0
-    reserve_index = 420
-    body_budget = max(320, budget_bytes - reserve_index)
+    reserve_index = min(420, budget_bytes // 3)
+    body_budget = max(0, budget_bytes - reserve_index)
 
     def add_turn(turn: Turn, max_block_bytes: int) -> None:
         nonlocal used
-        if turn.turn_id in picked or used >= body_budget:
+        sep = 1 if picked else 0
+        if turn.turn_id in picked or used + sep >= body_budget:
             return
         start, end = archive.ranges[turn.turn_id]
         prefix = f"{turn.head} (lines {start}-{end}): "
-        room = min(max_block_bytes, body_budget - used)
+        room = min(max_block_bytes, body_budget - used - sep)
         if room <= _utf8_len(prefix) + 16:
             return
         body = _clip_bytes(turn.body, room - _utf8_len(prefix) - 1)
         block = f"{prefix}{body}\n"
         picked[turn.turn_id] = block
-        used += _utf8_len(block)
+        used += sep + _utf8_len(block)
 
     # 1. Newest turn always goes in first.
     if turns:
@@ -365,10 +442,11 @@ def render_select_record(turns: list[Turn], archive: ArchiveIndex, budget_bytes:
                 first_sentences += "."
             start, end = archive.ranges[turn.turn_id]
             block = f"[dead-end] {turn.head} (lines {start}-{end}): {first_sentences}\n"
+            sep = 1 if picked else 0
             size = _utf8_len(block)
-            if turn.turn_id not in picked and used + size <= body_budget:
+            if turn.turn_id not in picked and used + sep + size <= body_budget:
                 picked[turn.turn_id] = block
-                used += size
+                used += sep + size
 
     # 4. Fill remaining budget with newest non-picked turns by recency/file density.
     for turn in reversed(turns):
@@ -378,21 +456,20 @@ def render_select_record(turns: list[Turn], archive: ArchiveIndex, budget_bytes:
 
     ordered = [picked[t.turn_id] for t in turns if t.turn_id in picked]
     omitted_ids = [t.turn_id for t in turns if t.turn_id not in picked]
-    idx = _format_archive_index(turns, archive, omitted_ids)
+    body_text = "\n".join(ordered)
+    remaining = budget_bytes - _utf8_len(body_text) - (1 if ordered else 0)
+    idx = _format_archive_index(turns, archive, omitted_ids, max_bytes=max(0, remaining))
     if idx:
         ordered.append(idx)
-    return "\n".join(ordered)
+    return _fit_parts_to_budget(ordered, budget_bytes)
 
 
 def render_epoch_brief(turns: list[Turn], archive: ArchiveIndex, budget_bytes: int) -> str:
-    """Mirror RINGO_EPOCH_BRIEF=1: structured active rules, superseded tombstones, dead-end pins, recent tail."""
-    active_rules: list[str] = []
-    superseded_notes: list[str] = []
+    """Mirror RINGO_EPOCH_BRIEF=1: structured active rules, generic AGM supersession, dead-end pins, strict budget."""
+    owner_clauses: list[tuple[int, int, int, str, bool]] = []
     dead_ends: list[str] = []
     files_touched: list[str] = []
     seen_files: set[str] = set()
-
-    superseded_ids = {t.supersedes for t in turns if t.supersedes}
 
     for turn in turns:
         start, end = archive.ranges[turn.turn_id]
@@ -401,49 +478,99 @@ def render_epoch_brief(turns: list[Turn], archive: ArchiveIndex, budget_bytes: i
                 seen_files.add(f)
                 files_touched.append(f)
         if turn.speaker == "owner" and (_RULE_RE.search(turn.body) or turn.turn_id == 1):
-            body = turn.body
-            if "C2_SQLITE" in superseded_ids and "Use SQLite for local dev cache" in body:
-                # Strip superseded clause from active rules and record explicit tombstone.
-                body = re.sub(r"\s*Use SQLite for local dev cache[^.]*\.", "", body).strip()
-                superseded_notes.append(
-                    f"- [superseded] SQLite dev cache replaced (see #{turn.turn_id} lines {start}-{end})"
-                )
-            active_rules.append(f"- #{turn.turn_id} (lines {start}-{end}): {body}")
+            for sent in _split_sentences(turn.body):
+                is_retraction = bool(_RETRACTION_RE.search(sent) or turn.supersedes)
+                owner_clauses.append((turn.turn_id, start, end, sent, is_retraction))
         if turn.ended_badly or _DEAD_END_RE.search(turn.body):
             snippet = ". ".join(turn.body.split(". ")[:2]).strip()
             dead_ends.append(f"- #{turn.turn_id} (lines {start}-{end}): {snippet}")
 
-    sections: list[str] = ["## Epoch Brief"]
+    # Generic AGM-style topic-token retraction: any later owner retraction sentence supersedes
+    # earlier non-retraction owner clauses that share >= 2 domain/topic tokens.
+    superseded_indices: dict[int, int] = {}
+    for later_idx, (later_tid, _ls, _le, later_sent, is_retraction) in enumerate(owner_clauses):
+        if not is_retraction:
+            continue
+        for earlier_idx in range(later_idx):
+            earlier_tid, _es, _ee, earlier_sent, earlier_is_ret = owner_clauses[earlier_idx]
+            if earlier_tid >= later_tid or earlier_is_ret:
+                continue
+            if _shares_topic_tokens(earlier_sent, later_sent, min_overlap=2):
+                superseded_indices[earlier_idx] = later_tid
+
+    active_by_turn: dict[int, tuple[int, int, list[str]]] = {}
+    superseded_notes: list[str] = []
+    for idx, (tid, start, end, sent, _is_ret) in enumerate(owner_clauses):
+        if idx in superseded_indices:
+            replaced_by = superseded_indices[idx]
+            short_clause = _clip_bytes(sent, 80)
+            superseded_notes.append(
+                f"- [superseded] #{tid} (lines {start}-{end}) replaced by #{replaced_by}: {short_clause}"
+            )
+        else:
+            if tid not in active_by_turn:
+                active_by_turn[tid] = (start, end, [])
+            active_by_turn[tid][2].append(sent)
+
+    active_rules = [
+        f"- #{tid} (lines {start}-{end}): {' '.join(clauses)}"
+        for tid, (start, end, clauses) in active_by_turn.items()
+    ]
+
+    # Assemble sections strictly within budget_bytes (shedding lower-priority sections if tight).
+    header = "## Epoch Brief"
+    candidate_sections: list[tuple[str, list[str]]] = []
     if active_rules:
-        sections.append("### Active Constraints\n" + "\n".join(active_rules))
+        candidate_sections.append(("### Active Constraints", active_rules))
     if superseded_notes:
-        sections.append("### Superseded Decisions\n" + "\n".join(superseded_notes))
+        candidate_sections.append(("### Superseded Decisions", superseded_notes))
     if dead_ends:
-        sections.append("### Dead Ends (Do Not Repeat)\n" + "\n".join(dead_ends))
+        candidate_sections.append(("### Dead Ends (Do Not Repeat)", dead_ends))
     if files_touched:
-        sections.append("### Touched Files\n" + ", ".join(files_touched))
+        candidate_sections.append(("### Touched Files", [", ".join(files_touched)]))
+
+    sections: list[str] = [header]
+    used = _utf8_len(header) + 1  # trailing newline
+    for title, items in candidate_sections:
+        sec_header = f"\n\n{title}"
+        if used + _utf8_len(sec_header) >= budget_bytes:
+            break
+        kept_items: list[str] = []
+        sec_bytes = _utf8_len(sec_header)
+        for item in items:
+            item_bytes = 1 + _utf8_len(item)
+            if used + sec_bytes + item_bytes <= budget_bytes:
+                kept_items.append(item)
+                sec_bytes += item_bytes
+        if kept_items:
+            sections.append(f"{title}\n" + "\n".join(kept_items))
+            used += sec_bytes
 
     brief = "\n\n".join(sections) + "\n"
     used = _utf8_len(brief)
-    reserve_index = 420
+    reserve_index = min(420, max(0, (budget_bytes - used) // 2))
     tail_budget = max(0, budget_bytes - used - reserve_index)
     tail_blocks: list[str] = []
     tail_ids: set[int] = set()
     for turn in reversed(turns[-3:]):
         start, end = archive.ranges[turn.turn_id]
-        block = f"{turn.head} (lines {start}-{end}): {_clip_bytes(turn.body, 280)}\n"
-        if _utf8_len(block) <= tail_budget:
+        prefix = f"{turn.head} (lines {start}-{end}): "
+        block = f"{prefix}{_clip_bytes(turn.body, 280)}\n"
+        block_cost = _utf8_len(block) + 1
+        if block_cost <= tail_budget:
             tail_blocks.append(block)
             tail_ids.add(turn.turn_id)
-            tail_budget -= _utf8_len(block)
+            tail_budget -= block_cost
     tail_blocks.reverse()
 
-    omitted_ids = [t.turn_id for t in turns if t.turn_id not in tail_ids]
-    idx = _format_archive_index(turns, archive, omitted_ids)
     out_parts = [brief, *tail_blocks]
+    current_len = _utf8_len("\n".join(out_parts))
+    omitted_ids = [t.turn_id for t in turns if t.turn_id not in tail_ids]
+    remaining = budget_bytes - current_len - 1
+    idx = _format_archive_index(turns, archive, omitted_ids, max_bytes=max(0, remaining))
     if idx:
         out_parts.append(idx)
-    return "\n".join(out_parts)
+    return _fit_parts_to_budget(out_parts, budget_bytes)
 
 
 STRATEGIES = {
@@ -500,10 +627,25 @@ def score_handoff(
     constraints_hit = sum(1 for c in active_items if c.needle.lower() in low)
     constraint_recall = constraints_hit / len(active_items) if active_items else 1.0
 
+    # Partition handoff into active lines vs. tombstone lines so a `[superseded]` marker
+    # elsewhere in the brief can never mask a leaked old constraint in active sections.
+    active_lines: list[str] = []
+    in_superseded_section = False
+    for line in handoff_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("### "):
+            in_superseded_section = stripped.lower().startswith("### superseded")
+            active_lines.append(line)
+            continue
+        if in_superseded_section or "[superseded]" in stripped.lower():
+            continue
+        active_lines.append(line)
+    active_low = "\n".join(active_lines).lower()
+
     superseded_resolved = 0
     for c in superseded_items:
-        new_present = bool(c.superseded_by_needle and c.superseded_by_needle.lower() in low)
-        old_left_active = c.needle.lower() in low and "[superseded]" not in low
+        new_present = bool(c.superseded_by_needle and c.superseded_by_needle.lower() in active_low)
+        old_left_active = c.needle.lower() in active_low
         if new_present and not old_left_active:
             superseded_resolved += 1
     superseded_rate = superseded_resolved / len(superseded_items) if superseded_items else 1.0
