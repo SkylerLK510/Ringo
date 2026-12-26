@@ -11,6 +11,7 @@ Guarantees:
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import re
@@ -116,6 +117,12 @@ _WIN_ABS_PATH_RE = re.compile(r'\b[A-Za-z]:\\{1,2}[^\s"\'<>|;,\)]+')
 _CTRL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
 
 
+@functools.lru_cache(maxsize=32)
+def _compile_terms_re(terms: tuple[str, ...]) -> re.Pattern[str]:
+    alternation = '|'.join(re.escape(t) for t in terms)
+    return re.compile(rf'(?i)\b(?:{alternation})\b')
+
+
 def redact_text(text: str, *, repo: str | None = None, extra_terms: list[str] | None = None) -> tuple[str, int]:
     """Apply multi-pass redaction to remove secrets, emails, local paths, and usernames.
 
@@ -173,16 +180,15 @@ def redact_text(text: str, *, repo: str | None = None, extra_terms: list[str] | 
         count += n
 
     # Pass 5: explicit username / extra terms (case-insensitive word boundary).
-    terms = list(extra_terms or [])
+    terms = [t for t in (extra_terms or ()) if t]
     for env_key in ('USER', 'LOGNAME', 'USERNAME'):
         val = (os.environ.get(env_key) or '').strip()
         if len(val) >= 3 and val not in terms:
             terms.append(val)
-    for term in terms:
-        if term:
-            pat = re.compile(rf'(?i)\b{re.escape(term)}\b')
-            out, n = pat.subn('<user>', out)
-            count += n
+    if terms:
+        unique_terms = tuple(sorted(set(terms), key=len, reverse=True))
+        out, n = _compile_terms_re(unique_terms).subn('<user>', out)
+        count += n
 
     return out, count
 

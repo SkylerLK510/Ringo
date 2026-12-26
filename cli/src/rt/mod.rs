@@ -290,13 +290,30 @@ pub enum Selection {
 /// bundled binary) is honoured only when this program is that bundle's binary. Without it, any release state
 /// that exists hands the run to Python; with none, this binary runs as checkout code, as ringo.py would run its
 /// own checkout. On platforms other than macOS and Linux the Python runtime always runs.
+fn sha256_file(path: &std::path::Path) -> Result<String> {
+    use sha2::Digest;
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 pub fn select(home: &std::path::Path) -> Result<Selection> {
     if !cfg!(unix) {
         return Ok(Selection::Python);
     }
     let exe = std::env::current_exe().and_then(|p| p.canonicalize())?;
-    let binary_sha256 = sha256_hex(&std::fs::read(&exe)?);
     if let Some(pinned) = std::env::var_os("RINGO_PINNED") {
+        let binary_sha256 = sha256_file(&exe)?;
         let mut meta = pyjson::loads(&pinned.to_string_lossy())?;
         verify_pinned(&meta, &exe, &binary_sha256)?;
         let map = meta
@@ -319,6 +336,7 @@ pub fn select(home: &std::path::Path) -> Result<Selection> {
     if active.exists() || active.is_symlink() {
         return Ok(Selection::Python);
     }
+    let binary_sha256 = sha256_file(&exe)?;
     let mut files = serde_json::Map::new();
     for (dir, ext) in [("prompts", "md"), ("plans", "json")] {
         let mut names: Vec<_> = std::fs::read_dir(home.join(dir))?

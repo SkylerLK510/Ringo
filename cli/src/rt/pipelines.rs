@@ -412,25 +412,47 @@ pub fn waves(plan: &Value) -> Result<Vec<Vec<&Value>>> {
 
 type Span = (usize, usize, usize, usize, bool);
 
+/// Direct ASCII scan matching `(?m)^[ \t]{0,3}<marker>{min_len,}[ \t]*$` from `from` (which must be
+/// at a line start or EOF). Returns `(line_start, line_end)` byte offsets.
+fn find_closing_fence(value: &str, from: usize, marker: u8, min_len: usize) -> Option<(usize, usize)> {
+    let bytes = value.as_bytes();
+    let mut pos = from;
+    while pos < bytes.len() {
+        let line_end = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |rel| pos + rel);
+        let line = &bytes[pos..line_end];
+        let indent = line.iter().take_while(|&&b| b == b' ' || b == b'\t').count();
+        if indent <= 3 {
+            let count = line[indent..].iter().take_while(|&&b| b == marker).count();
+            if count >= min_len
+                && line[indent + count..]
+                    .iter()
+                    .all(|&b| b == b' ' || b == b'\t')
+            {
+                return Some((pos, line_end));
+            }
+        }
+        if line_end == bytes.len() {
+            break;
+        }
+        pos = line_end + 1;
+    }
+    None
+}
+
 /// Fence spans of value: (open start, open end, close start, close end, closed), in byte offsets.
 fn spans(value: &str) -> Vec<Span> {
-    let mut closers: HashMap<(char, usize), Regex> = HashMap::new();
     let mut out = Vec::new();
     let mut cursor = 0;
     while let Some(m) = OPENING.captures_at(value, cursor) {
         let (whole, marker) = (m.get(0).expect("group 0"), m.get(1).expect("group 1").as_str());
-        let key = (marker.chars().next().unwrap_or('`'), marker.len());
-        let close = closers.entry(key).or_insert_with(|| {
-            re(&format!(
-                r"(?m)^[ \t]{{0,3}}{}{{{},}}[ \t]*$",
-                regex::escape(&key.0.to_string()),
-                key.1
-            ))
-        });
-        match close.find_at(value, (whole.end() + 1).min(value.len())) {
-            Some(end) => {
-                out.push((whole.start(), whole.end(), end.start(), end.end(), true));
-                cursor = end.end();
+        let marker_byte = marker.as_bytes().first().copied().unwrap_or(b'`');
+        match find_closing_fence(value, (whole.end() + 1).min(value.len()), marker_byte, marker.len()) {
+            Some((close_start, close_end)) => {
+                out.push((whole.start(), whole.end(), close_start, close_end, true));
+                cursor = close_end;
             }
             None => {
                 out.push((whole.start(), whole.end(), value.len(), value.len(), false));

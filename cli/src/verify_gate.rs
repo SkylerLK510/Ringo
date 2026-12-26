@@ -485,6 +485,7 @@ pub fn run_bounded(
     let out = child.stdout.take().map(read_bounded);
     let err = child.stderr.take().map(read_bounded);
     let deadline = Instant::now() + timeout;
+    let mut pause = Duration::from_millis(2);
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -492,7 +493,11 @@ pub fn run_bounded(
                 kill_process_tree(&mut child);
                 return Err(format!("timed out after {}s", timeout.as_secs()));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(pause.min(left));
+                pause = (pause * 2).min(Duration::from_millis(25));
+            }
             Err(e) => {
                 kill_process_tree(&mut child);
                 return Err(format!("could not wait for it: {e}"));

@@ -152,6 +152,7 @@ fn bounded(mut cmd: Command, log: &Path, limit: Duration) -> Option<bool> {
         .spawn()
         .ok()?;
     let start = Instant::now();
+    let mut pause = Duration::from_millis(2);
     loop {
         if let Some(status) = child.try_wait().ok()? {
             return Some(status.success());
@@ -161,7 +162,8 @@ fn bounded(mut cmd: Command, log: &Path, limit: Duration) -> Option<bool> {
             let _ = child.wait();
             return None;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(50));
     }
 }
 
@@ -232,7 +234,7 @@ fn save(state: &Path, memo: &serde_json::Value) {
 /// The program's version, from `--version` only when the program changed since the last check: a new path
 /// (Homebrew and Claude keep each version in a folder of its own) or a new modification time (an install over it).
 /// Otherwise the last answer in `memo` stands, and no process starts.
-fn version_of(memo: &mut serde_json::Value, name: &str, path: &Path, state_dir: &Path) -> Option<String> {
+fn probe_version_of(memo: &serde_json::Value, name: &str, path: &Path, state_dir: &Path) -> (Option<String>, Option<String>) {
     let stamp = fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
@@ -243,10 +245,22 @@ fn version_of(memo: &mut serde_json::Value, name: &str, path: &Path, state_dir: 
         .filter(|_| stamp.is_some() && memo["stamp"][name].as_str() == stamp.as_deref());
     let have = known
         .map(str::to_string)
-        .or_else(|| installed_version(path, state_dir))?;
-    memo["stamp"][name] = stamp.into();
-    memo["installed"][name] = have.clone().into();
-    Some(have)
+        .or_else(|| installed_version(path, state_dir));
+    (stamp, have)
+}
+
+fn apply_version_of(memo: &mut serde_json::Value, name: &str, stamp: Option<String>, have: Option<&str>) {
+    if let Some(have) = have {
+        memo["stamp"][name] = stamp.into();
+        memo["installed"][name] = have.into();
+    }
+}
+
+#[cfg(test)]
+fn version_of(memo: &mut serde_json::Value, name: &str, path: &Path, state_dir: &Path) -> Option<String> {
+    let (stamp, have) = probe_version_of(memo, name, path, state_dir);
+    apply_version_of(memo, name, stamp, have.as_deref());
+    have
 }
 
 /// Installed version of `agent` on PATH, or None if not installed or `--version` did not answer.
@@ -297,31 +311,48 @@ pub fn check_fresh(agents: &[Agent], state: &Path, force: bool) -> (Vec<String>,
     let now = now_s();
     let mut memo = load(state);
     let releases = std::env::var_os("RINGO_NO_UPDATE_CHECK").is_none();
+    let state_dir = ringo_cli::state_root();
+    let probed: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = agents
+            .iter()
+            .map(|&agent| {
+                let memo_ref = &memo;
+                let state_dir_ref = &state_dir;
+                s.spawn(move || {
+                    let name = agent.name();
+                    let path = locate(&agent.spec().program)?;
+                    let before = memo_ref["installed"][name].as_str().map(str::to_string);
+                    let (stamp, have) = probe_version_of(memo_ref, name, &path, state_dir_ref);
+                    let have = have?;
+                    let src = source(agent, &path).filter(|_| releases);
+                    let fetched = src.as_ref().and_then(|(feed, _)| {
+                        let stale = force
+                            || memo_ref["latest"][feed]["checked"]
+                                .as_u64()
+                                .is_none_or(|t| now.saturating_sub(t) >= DAY_S);
+                        stale.then(|| fetch_version(feed))
+                    });
+                    Some((name, before, stamp, have, src, fetched))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+    });
     let (mut lines, mut pending) = (Vec::new(), Vec::new());
-    for &agent in agents {
-        let name = agent.name();
-        let Some(path) = locate(&agent.spec().program) else {
-            continue;
-        };
-        let before = memo["installed"][name].as_str().map(str::to_string);
-        let Some(have) = version_of(&mut memo, name, &path, &ringo_cli::state_root()) else {
-            continue;
-        };
+    for item in probed.into_iter().flatten() {
+        let (name, before, stamp, have, src, fetched) = item;
+        apply_version_of(&mut memo, name, stamp, Some(&have));
         if let Some(before) = before.filter(|b| *b != have) {
             lines.push(format!(
                 "  {name} changed {before} -> {have} since the last session; answers and token use \
                                 can change with it"
             ));
         }
-        let Some((feed, update)) = source(agent, &path).filter(|_| releases) else {
+        let Some((feed, update)) = src else {
             continue;
         };
-        if force
-            || memo["latest"][&feed]["checked"]
-                .as_u64()
-                .is_none_or(|t| now.saturating_sub(t) >= DAY_S)
-        {
-            match fetch_version(&feed) {
+        if let Some(fetched_res) = fetched {
+            match fetched_res {
                 Some(out) => memo["latest"][&feed] = serde_json::json!({"version": out, "checked": now}),
                 None => continue, // offline or the feed moved: say nothing, ask this feed again next time
             }
@@ -356,10 +387,39 @@ pub fn agent_statuses(agents: &[Agent], state: &Path, force: bool) -> Vec<AgentU
     let now = now_s();
     let mut memo = load(state);
     let releases = std::env::var_os("RINGO_NO_UPDATE_CHECK").is_none();
+    let state_dir = ringo_cli::state_root();
+    let probed: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = agents
+            .iter()
+            .map(|&agent| {
+                let memo_ref = &memo;
+                let state_dir_ref = &state_dir;
+                s.spawn(move || {
+                    let name = agent.name().to_string();
+                    let Some(path) = locate(&agent.spec().program) else {
+                        return (name, None);
+                    };
+                    let (stamp, current) = probe_version_of(memo_ref, &name, &path, state_dir_ref);
+                    let method = install_method(agent, &path).to_string();
+                    let src = source(agent, &path);
+                    let fetched = src.as_ref().and_then(|(feed, _)| {
+                        let stale = releases
+                            && (force
+                                || memo_ref["latest"][feed]["checked"]
+                                    .as_u64()
+                                    .is_none_or(|t| now.saturating_sub(t) >= DAY_S));
+                        stale.then(|| fetch_version(feed)).flatten()
+                    });
+                    (name, Some((path, stamp, current, method, src, fetched)))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().ok()).collect()
+    });
     let mut out = Vec::new();
-    for &agent in agents {
-        let name = agent.name().to_string();
-        let Some(path) = locate(&agent.spec().program) else {
+    for entry in probed.into_iter().flatten() {
+        let (name, details) = entry;
+        let Some((path, stamp, current, method, src, fetched)) = details else {
             out.push(AgentUpdateStatus {
                 name,
                 installed: false,
@@ -372,18 +432,11 @@ pub fn agent_statuses(agents: &[Agent], state: &Path, force: bool) -> Vec<AgentU
             });
             continue;
         };
-        let current = version_of(&mut memo, &name, &path, &ringo_cli::state_root());
-        let method = install_method(agent, &path).to_string();
+        apply_version_of(&mut memo, &name, stamp, current.as_deref());
         let (mut latest, mut command) = (None, None);
-        if let Some((feed, update)) = source(agent, &path) {
+        if let Some((feed, update)) = src {
             command = Some(update.command);
-            if releases
-                && (force
-                    || memo["latest"][&feed]["checked"]
-                        .as_u64()
-                        .is_none_or(|t| now.saturating_sub(t) >= DAY_S))
-                && let Some(v) = fetch_version(&feed)
-            {
+            if let Some(v) = fetched {
                 memo["latest"][&feed] = serde_json::json!({"version": v, "checked": now});
             }
             latest = memo["latest"][&feed]["version"].as_str().map(str::to_string);
@@ -856,8 +909,80 @@ fn cached_prebuilt(dir: &Path, asset: &ReleaseAsset) -> bool {
         && verify_file_sha256(&dir.join(bin_name()), meta["binary_sha256"].as_str().unwrap_or(""))
 }
 
+/// Extracts the member path from a `tar -tvf` listing line (supporting both GNU and BSD tar formats).
+fn tar_verbose_member_name(line: &str) -> Option<&str> {
+    // Advance past whitespace-delimited fields while tracking exact byte offsets so spaces in filenames stay intact.
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut tokens: [(&str, usize); 8] = [("", 0); 8];
+    let mut count = 0;
+    while count < 8 {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        tokens[count] = (&line[start..i], i);
+        count += 1;
+    }
+    // GNU tar: perms owner/group size YYYY-MM-DD HH:MM name (5 fields before name)
+    if count >= 5
+        && tokens[3].0.len() == 10
+        && tokens[3].0.as_bytes()[4] == b'-'
+        && tokens[3].0.as_bytes()[7] == b'-'
+        && tokens[4].0.contains(':')
+    {
+        return line[tokens[4].1..].strip_prefix(' ');
+    }
+    // BSD/macOS tar: perms links owner group size Mon DD (HH:MM|YYYY) name (8 fields before name)
+    if count == 8 && (tokens[7].0.contains(':') || (tokens[7].0.len() == 4 && tokens[7].0.bytes().all(|b| b.is_ascii_digit()))) {
+        return line[tokens[7].1..].strip_prefix(' ');
+    }
+    None
+}
+
 /// The names in an archive, refused when one would land outside the folder it is unpacked into.
 fn safe_members(archive: &Path) -> Result<(), String> {
+    let types = Command::new("tar")
+        .arg("-tvf")
+        .arg(archive)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| format!("tar could not run: {e}"))?;
+    if !types.status.success() {
+        return Err("it is not an archive tar can read".into());
+    }
+    let listing = String::from_utf8_lossy(&types.stdout);
+    let mut parsed_names: Vec<&str> = Vec::new();
+    let mut all_parsed = true;
+    for line in listing.lines() {
+        if !line.starts_with(['-', 'd']) {
+            return Err("it contains links or special files".into());
+        }
+        if all_parsed {
+            if let Some(name) = tar_verbose_member_name(line) {
+                parsed_names.push(name);
+            } else {
+                all_parsed = false;
+            }
+        }
+    }
+    let bad_name = |n: &str| {
+        n.starts_with('/') || n.contains('\\') || n.contains(':') || n.split('/').any(|part| part == "..")
+    };
+    if all_parsed {
+        return match parsed_names.into_iter().find(|n| bad_name(n)) {
+            Some(bad) => Err(format!("it holds a file outside its folder ({bad})")),
+            None => Ok(()),
+        };
+    }
+    // Fallback for unusual tar output formats.
     let out = Command::new("tar")
         .arg("-tf")
         .arg(archive)
@@ -868,25 +993,8 @@ fn safe_members(archive: &Path) -> Result<(), String> {
     if !out.status.success() {
         return Err("it is not an archive tar can read".into());
     }
-    let types = Command::new("tar")
-        .arg("-tvf")
-        .arg(archive)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|e| format!("tar could not run: {e}"))?;
-    if !types.status.success()
-        || String::from_utf8_lossy(&types.stdout)
-            .lines()
-            .any(|line| !line.starts_with(['-', 'd']))
-    {
-        return Err("it contains links or special files".into());
-    }
     let names = String::from_utf8_lossy(&out.stdout);
-    match names
-        .lines()
-        .find(|n| n.starts_with('/') || n.contains('\\') || n.contains(':') || n.split('/').any(|part| part == ".."))
-    {
+    match names.lines().find(|n| bad_name(n)) {
         Some(bad) => Err(format!("it holds a file outside its folder ({bad})")),
         None => Ok(()),
     }

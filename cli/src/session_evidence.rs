@@ -209,22 +209,104 @@ impl SessionEvidenceStore {
         out
     }
 
+    /// Counts unique indexed evidence entries without deserializing full structs or reading the whole file into memory.
+    pub fn count_entries(&self) -> usize {
+        #[derive(Deserialize)]
+        struct IdOnly {
+            id: String,
+        }
+        let Ok(file) = fs::File::open(&self.index_path) else {
+            return 0;
+        };
+        let mut reader = io::BufReader::new(file);
+        let mut line = String::new();
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if let Ok(entry) = serde_json::from_str::<IdOnly>(&line) {
+                        seen.insert(entry.id);
+                    }
+                }
+            }
+        }
+        seen.len()
+    }
+
+    fn resolve_path(&self, id: &str) -> Result<(PathBuf, bool), String> {
+        if id == "record" || id == "record.md" {
+            Ok((self.session_dir.join("record.md"), true))
+        } else {
+            Ok((self.blob_path(id)?, false))
+        }
+    }
+
     /// Reads the raw text of an evidence handle (or `"record.md"` for the session's conversation record).
     pub fn read_raw(&self, id: &str) -> Result<String, String> {
-        if id == "record" || id == "record.md" {
-            let path = self.session_dir.join("record.md");
-            return fs::read_to_string(&path).map_err(|e| format!("session record.md not available: {e}"));
-        }
-        let path = self.blob_path(id)?;
-        fs::read_to_string(&path).map_err(|_| format!("evidence '{id}' not found in {}", self.root.display()))
+        let (path, is_record) = self.resolve_path(id)?;
+        fs::read_to_string(&path).map_err(|e| {
+            if is_record {
+                format!("session record.md not available: {e}")
+            } else {
+                format!("evidence '{id}' not found in {}", self.root.display())
+            }
+        })
     }
 
     /// Hydrates a 1-indexed inclusive line slice from an evidence handle, enforcing Guardrail G4
     /// (`MAX_HYDRATE_LINES` cap per call).
     pub fn hydrate_lines(&self, id: &str, start_line: usize, end_line: usize) -> Result<HydrationSlice, String> {
-        let raw = self.read_raw(id)?;
-        let lines: Vec<&str> = raw.lines().collect();
-        let total_lines = lines.len();
+        use std::fmt::Write as FmtWrite;
+        let (path, is_record) = self.resolve_path(id)?;
+        let file = fs::File::open(&path).map_err(|e| {
+            if is_record {
+                format!("session record.md not available: {e}")
+            } else {
+                format!("evidence '{id}' not found in {}", self.root.display())
+            }
+        })?;
+        let mut reader = io::BufReader::new(file);
+        let req_start = start_line.max(1);
+        let req_end = if end_line == 0 {
+            req_start.saturating_add(MAX_HYDRATE_LINES - 1)
+        } else {
+            end_line.max(req_start)
+        };
+        let cap_end = req_start.saturating_add(MAX_HYDRATE_LINES - 1);
+        let collect_end = req_end.min(cap_end);
+
+        let mut buf = String::new();
+        let mut content = String::new();
+        let mut last_line = String::new();
+        let mut total_lines = 0usize;
+        loop {
+            buf.clear();
+            let n = reader.read_line(&mut buf).map_err(|e| {
+                if is_record {
+                    format!("session record.md not available: {e}")
+                } else {
+                    format!("evidence '{id}' not found in {}", self.root.display())
+                }
+            })?;
+            if n == 0 {
+                break;
+            }
+            total_lines += 1;
+            let trimmed = buf.strip_suffix('\n').unwrap_or(&buf);
+            let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+            if total_lines >= req_start && total_lines <= collect_end {
+                if !content.is_empty() {
+                    content.push('\n');
+                }
+                let _ = write!(content, "{total_lines:>5} | {trimmed}");
+            }
+            if req_start > total_lines {
+                last_line.clear();
+                last_line.push_str(trimmed);
+            }
+        }
         if total_lines == 0 {
             return Ok(HydrationSlice {
                 id: id.to_string(),
@@ -245,14 +327,9 @@ impl SessionEvidenceStore {
         let max_end = start.saturating_add(MAX_HYDRATE_LINES - 1);
         let truncated = requested_end > max_end && max_end < total_lines;
         let actual_end = requested_end.min(max_end).min(total_lines);
-
-        let mut content = String::new();
-        for (offset, line) in lines[(start - 1)..actual_end].iter().enumerate() {
-            let ln = start + offset;
-            if !content.is_empty() {
-                content.push('\n');
-            }
-            content.push_str(&format!("{ln:>5} | {line}"));
+        if req_start > total_lines {
+            content.clear();
+            let _ = write!(content, "{total_lines:>5} | {last_line}");
         }
         let warning = truncated.then(|| {
             format!(
@@ -608,7 +685,7 @@ fn handle_ledger_read(session_dir: &Path) -> Result<String, String> {
     let ledger = crate::state_ledger::StateLedger::load(session_dir);
     let brief = ledger.render_epoch_brief(
         0,
-        SessionEvidenceStore::open(session_dir).list_entries().len(),
+        SessionEvidenceStore::open(session_dir).count_entries(),
         None,
         true,
     );

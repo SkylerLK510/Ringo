@@ -715,6 +715,7 @@ impl AuditSummary {
 #[derive(Clone, Debug)]
 pub struct TraceChain {
     path: std::path::PathBuf,
+    tail: Option<(u64, usize, String)>,
 }
 
 impl TraceChain {
@@ -723,6 +724,7 @@ impl TraceChain {
     pub fn open(session_dir: &Path) -> Self {
         Self {
             path: session_dir.join(SPANS_FILE),
+            tail: None,
         }
     }
 
@@ -945,21 +947,53 @@ impl TraceChain {
             .append(true)
             .open(&self.path)?;
         f.lock()?;
-        let mut raw = String::new();
-        f.seek(SeekFrom::Start(0))?;
-        f.read_to_string(&mut raw)?;
-        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-        let prev_hash = lines
-            .last()
-            .and_then(|l| serde_json::from_str::<TraceSpan>(l).ok())
-            .map(|s| s.span_hash)
-            .unwrap_or_else(|| Self::GENESIS.to_string());
+        let current_len = f.metadata()?.len();
+        let (line_count, prev_hash) = match &self.tail {
+            Some((cached_len, cached_lines, cached_hash)) if current_len == *cached_len => {
+                (*cached_lines, cached_hash.clone())
+            }
+            Some((cached_len, cached_lines, cached_hash)) if current_len > *cached_len => {
+                let mut delta = String::new();
+                f.seek(SeekFrom::Start(*cached_len))?;
+                f.read_to_string(&mut delta)?;
+                let mut count = *cached_lines;
+                let mut last_line = None;
+                for l in delta.lines().filter(|l| !l.trim().is_empty()) {
+                    count += 1;
+                    last_line = Some(l);
+                }
+                let hash = match last_line {
+                    Some(l) => serde_json::from_str::<TraceSpan>(l)
+                        .ok()
+                        .map(|s| s.span_hash)
+                        .unwrap_or_else(|| Self::GENESIS.to_string()),
+                    None => cached_hash.clone(),
+                };
+                (count, hash)
+            }
+            _ => {
+                let mut raw = String::new();
+                f.seek(SeekFrom::Start(0))?;
+                f.read_to_string(&mut raw)?;
+                let mut count = 0usize;
+                let mut last_line = None;
+                for l in raw.lines().filter(|l| !l.trim().is_empty()) {
+                    count += 1;
+                    last_line = Some(l);
+                }
+                let hash = last_line
+                    .and_then(|l| serde_json::from_str::<TraceSpan>(l).ok())
+                    .map(|s| s.span_hash)
+                    .unwrap_or_else(|| Self::GENESIS.to_string());
+                (count, hash)
+            }
+        };
         let timestamp_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let mut span = TraceSpan {
-            span_id: format!("sp:{:04}", lines.len() + 1),
+            span_id: format!("sp:{:04}", line_count + 1),
             parent_span_id,
             turn_uid: turn_uid.to_string(),
             timestamp_ms,
@@ -984,6 +1018,7 @@ impl TraceChain {
         let mut bytes = serde_json::to_vec(&span)?;
         bytes.push(b'\n');
         f.write_all(&bytes)?;
+        self.tail = Some((current_len + bytes.len() as u64, line_count + 1, span.span_hash.clone()));
         f.unlock()?;
         Ok(span)
     }

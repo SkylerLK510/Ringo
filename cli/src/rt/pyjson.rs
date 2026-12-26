@@ -5,6 +5,7 @@
 
 use crate::rt::{Error, Exc, Result, py};
 use serde_json::{Map, Number, Value};
+use std::borrow::Cow;
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug)]
@@ -412,8 +413,22 @@ pub(crate) fn skip_ws(s: &[char], mut i: usize) -> usize {
     i
 }
 
+fn skip_ws_bytes(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    i
+}
+
 fn fail(msg: &'static str, pos: usize) -> JsonFail {
     JsonFail::Decode { msg, pos }
+}
+
+fn fail_str(text: &str, msg: &'static str, byte_pos: usize) -> JsonFail {
+    JsonFail::Decode {
+        msg,
+        pos: text[..byte_pos].chars().count(),
+    }
 }
 
 fn starts(s: &[char], at: usize, word: &str) -> bool {
@@ -423,11 +438,10 @@ fn starts(s: &[char], at: usize, word: &str) -> bool {
 impl Decoder<'_> {
     /// `json.loads(text, ...)` for a str: a leading BOM is refused, whitespace around the value is allowed.
     pub fn loads(&self, text: &str) -> std::result::Result<Value, JsonFail> {
-        let s: Vec<char> = text.chars().collect();
-        if s.first() == Some(&'\u{feff}') {
+        if text.starts_with('\u{feff}') {
             return Err(fail("Unexpected UTF-8 BOM (decode using utf-8-sig)", 0));
         }
-        self.decode(&s)
+        self.decode_str(text)
     }
 
     /// `json.loads(data, ...)` for bytes: the encoding detected as json does (UTF-8, -16 or -32), decoded with
@@ -435,13 +449,205 @@ impl Decoder<'_> {
     /// JSONDecodeError and UnicodeDecodeError are; the UnicodeDecodeError text is not Python's.
     pub fn loads_bytes(&self, data: &[u8]) -> std::result::Result<Value, JsonFail> {
         let s = decode_bytes(data).map_err(JsonFail::Raised)?;
-        self.decode(&s).map_err(|e| match e {
+        self.decode_str(&s).map_err(|e| match e {
             JsonFail::Decode { msg, pos } => JsonFail::Raised(Error::new(
                 Exc::JsonDecode,
-                decode_error_text(msg, s.iter().copied(), pos),
+                decode_error_text(msg, s.chars(), pos),
             )),
             other => other,
         })
+    }
+
+    fn decode_str(&self, text: &str) -> std::result::Result<Value, JsonFail> {
+        let b = text.as_bytes();
+        let mut lone = None;
+        let (value, end) = self.scan_str(text, skip_ws_bytes(b, 0), &mut lone)?;
+        let end = skip_ws_bytes(b, end);
+        if end != b.len() {
+            dispose(value);
+            return Err(fail_str(text, "Extra data", end));
+        }
+        match lone {
+            Some(found) if self.refuse_surrogates => {
+                dispose(value);
+                Err(JsonFail::Raised(surrogate_error(found)))
+            }
+            _ => Ok(value),
+        }
+    }
+
+    fn scan_str(
+        &self,
+        text: &str,
+        mut idx: usize,
+        lone: &mut Option<Lone>,
+    ) -> std::result::Result<(Value, usize), JsonFail> {
+        let b = text.as_bytes();
+        let n = b.len();
+        let (hook_room, float_room) = if self.hook_headroom { (3, 4) } else { (0, 0) };
+        let mut frames = Frames(Vec::new());
+        let stack = &mut frames.0;
+        'scan: loop {
+            let (mut value, mut end) = 'value: {
+                if idx >= n {
+                    return Err(fail_str(text, "Expecting value", idx));
+                }
+                match b[idx] {
+                    b'"' => {
+                        let (s, end) = scanstring_str(text, idx + 1, lone)?;
+                        (Value::String(s), end)
+                    }
+                    b'{' => {
+                        if stack.len() >= self.max_depth {
+                            return Err(JsonFail::Recursion { what: "object" });
+                        }
+                        let i = skip_ws_bytes(b, idx + 1);
+                        if i < n && b[i] == b'}' {
+                            if stack.len() + 1 + hook_room > self.max_depth {
+                                return Err(JsonFail::Recursion { what: "object" });
+                            }
+                            break 'value ((self.object_pairs_hook)(Vec::new()).map_err(JsonFail::Raised)?, i + 1);
+                        }
+                        let (k, i) = key_str(text, i, lone)?;
+                        stack.push(Frame::Object(Vec::new(), k));
+                        idx = i;
+                        continue 'scan;
+                    }
+                    b'[' => {
+                        if stack.len() >= self.max_depth {
+                            return Err(JsonFail::Recursion { what: "array" });
+                        }
+                        let i = skip_ws_bytes(b, idx + 1);
+                        if i < n && b[i] == b']' {
+                            break 'value (Value::Array(Vec::new()), i + 1);
+                        }
+                        stack.push(Frame::Array(Vec::new()));
+                        idx = i;
+                        continue 'scan;
+                    }
+                    b'n' if b[idx..].starts_with(b"null") => (Value::Null, idx + 4),
+                    b't' if b[idx..].starts_with(b"true") => (Value::Bool(true), idx + 4),
+                    b'f' if b[idx..].starts_with(b"false") => (Value::Bool(false), idx + 5),
+                    b'N' if b[idx..].starts_with(b"NaN") => {
+                        (self.constant(stack.len() + hook_room, "NaN")?, idx + 3)
+                    }
+                    b'I' if b[idx..].starts_with(b"Infinity") => {
+                        (self.constant(stack.len() + hook_room, "Infinity")?, idx + 8)
+                    }
+                    b'-' if b[idx..].starts_with(b"-Infinity") => {
+                        (self.constant(stack.len() + hook_room, "-Infinity")?, idx + 9)
+                    }
+                    _ => self.number_str(text, idx, stack.len() + float_room)?,
+                }
+            };
+            loop {
+                let Some(top) = stack.last_mut() else {
+                    return Ok((value, end));
+                };
+                let close = if matches!(top, Frame::Array(_)) { b']' } else { b'}' };
+                match top {
+                    Frame::Array(items) => items.push(value),
+                    Frame::Object(pairs, k) => pairs.push((std::mem::take(k), value)),
+                }
+                let i = skip_ws_bytes(b, end);
+                if i < n && b[i] == close {
+                    if close == b'}' && stack.len() + hook_room > self.max_depth {
+                        return Err(JsonFail::Recursion { what: "object" });
+                    }
+                    value = match stack.pop() {
+                        Some(Frame::Array(items)) => Value::Array(items),
+                        Some(Frame::Object(pairs, _)) => (self.object_pairs_hook)(pairs).map_err(JsonFail::Raised)?,
+                        None => unreachable!("a container is open"),
+                    };
+                    end = i + 1;
+                    continue;
+                }
+                if i >= n || b[i] != b',' {
+                    return Err(fail_str(text, "Expecting ',' delimiter", i));
+                }
+                let j = skip_ws_bytes(b, i + 1);
+                if j < n && b[j] == close {
+                    return Err(fail_str(
+                        text,
+                        if close == b']' {
+                            "Illegal trailing comma before end of array"
+                        } else {
+                            "Illegal trailing comma before end of object"
+                        },
+                        i,
+                    ));
+                }
+                idx = j;
+                if let Some(Frame::Object(_, pending)) = stack.last_mut() {
+                    let (k, after) = key_str(text, j, lone)?;
+                    *pending = k;
+                    idx = after;
+                }
+                break;
+            }
+        }
+    }
+
+    fn number_str(&self, text: &str, start: usize, depth: usize) -> std::result::Result<(Value, usize), JsonFail> {
+        let b = text.as_bytes();
+        let end_idx = b.len() - 1;
+        let digit = |i: usize| b[i].is_ascii_digit();
+        let mut idx = start;
+        if b[idx] == b'-' {
+            idx += 1;
+            if idx > end_idx {
+                return Err(fail_str(text, "Expecting value", start));
+            }
+        }
+        if (b'1'..=b'9').contains(&b[idx]) {
+            idx += 1;
+            while idx <= end_idx && digit(idx) {
+                idx += 1;
+            }
+        } else if b[idx] == b'0' {
+            idx += 1;
+        } else {
+            return Err(fail_str(text, "Expecting value", start));
+        }
+        let mut is_float = false;
+        if idx < end_idx && b[idx] == b'.' && digit(idx + 1) {
+            is_float = true;
+            idx += 2;
+            while idx <= end_idx && digit(idx) {
+                idx += 1;
+            }
+        }
+        if idx < end_idx && (b[idx] == b'e' || b[idx] == b'E') {
+            let e_start = idx;
+            idx += 1;
+            if idx < end_idx && (b[idx] == b'-' || b[idx] == b'+') {
+                idx += 1;
+            }
+            while idx <= end_idx && digit(idx) {
+                idx += 1;
+            }
+            if digit(idx - 1) {
+                is_float = true;
+            } else {
+                idx = e_start;
+            }
+        }
+        let num_text = &text[start..idx];
+        if is_float {
+            if depth > self.max_depth {
+                return Err(JsonFail::Recursion { what: "object" });
+            }
+            return Ok(((self.parse_float)(num_text).map_err(JsonFail::Raised)?, idx));
+        }
+        let digits = num_text.trim_start_matches('-').len();
+        if digits > INT_MAX_STR_DIGITS {
+            return Err(JsonFail::Raised(Error::value(format!(
+                "Exceeds the limit ({INT_MAX_STR_DIGITS} digits) for integer string conversion: value has {digits} \
+                 digits; use sys.set_int_max_str_digits() to increase the limit"
+            ))));
+        }
+        let n: Number = num_text.parse().expect("an integer token is a JSON number");
+        Ok((Value::Number(n), idx))
     }
 
     /// `JSONDecoder.decode(s)`: one value, whitespace around it, "Extra data" after it.
@@ -748,8 +954,113 @@ fn scanstring(s: &[char], mut end: usize, lone: &mut Option<Lone>) -> std::resul
     }
 }
 
+fn key_str(text: &str, i: usize, lone: &mut Option<Lone>) -> std::result::Result<(String, usize), JsonFail> {
+    let b = text.as_bytes();
+    if i >= b.len() || b[i] != b'"' {
+        return Err(fail_str(text, "Expecting property name enclosed in double quotes", i));
+    }
+    let (k, i) = scanstring_str(text, i + 1, lone)?;
+    let i = skip_ws_bytes(b, i);
+    if i >= b.len() || b[i] != b':' {
+        return Err(fail_str(text, "Expecting ':' delimiter", i));
+    }
+    Ok((k, skip_ws_bytes(b, i + 1)))
+}
+
+fn hex4_bytes(b: &[u8], at: usize) -> Option<u32> {
+    b[at..at + 4].iter().try_fold(0u32, |acc, &x| {
+        let d = match x {
+            b'0'..=b'9' => (x - b'0') as u32,
+            b'a'..=b'f' => (x - b'a' + 10) as u32,
+            b'A'..=b'F' => (x - b'A' + 10) as u32,
+            _ => return None,
+        };
+        Some((acc << 4) | d)
+    })
+}
+
+fn scanstring_str(text: &str, mut end: usize, lone: &mut Option<Lone>) -> std::result::Result<(String, usize), JsonFail> {
+    let b = text.as_bytes();
+    let (n, begin) = (b.len(), end - 1);
+    let mut out = String::new();
+    let (mut count, mut first_run, mut in_run) = (0, lone.is_none(), false);
+    loop {
+        let mut next = end;
+        while next < n && b[next] != b'"' && b[next] != b'\\' {
+            if b[next] <= 0x1f {
+                return Err(fail_str(text, "Invalid control character at", next));
+            }
+            next += 1;
+        }
+        if next >= n {
+            return Err(fail_str(text, "Unterminated string starting at", begin));
+        }
+        if next > end {
+            let chunk = &text[end..next];
+            out.push_str(chunk);
+            count += if chunk.is_ascii() {
+                chunk.len()
+            } else {
+                chunk.chars().count()
+            };
+            in_run = false;
+        }
+        let terminator = b[next];
+        next += 1;
+        if terminator == b'"' {
+            return Ok((out, next));
+        }
+        if next == n {
+            return Err(fail_str(text, "Unterminated string starting at", begin));
+        }
+        let esc = b[next];
+        if esc != b'u' {
+            end = next + 1;
+            out.push(match esc {
+                b'"' => '"',
+                b'\\' => '\\',
+                b'/' => '/',
+                b'b' => '\u{8}',
+                b'f' => '\u{c}',
+                b'n' => '\n',
+                b'r' => '\r',
+                b't' => '\t',
+                _ => return Err(fail_str(text, "Invalid \\escape", end - 2)),
+            });
+            count += 1;
+            in_run = false;
+            continue;
+        }
+        next += 1;
+        end = next + 4;
+        if end > n {
+            return Err(fail_str(text, "Invalid \\uXXXX escape", next - 1));
+        }
+        let mut c = hex4_bytes(b, next).ok_or_else(|| fail_str(text, "Invalid \\uXXXX escape", end - 5))?;
+        if (0xd800..=0xdbff).contains(&c) && end + 6 <= n && b[end] == b'\\' && b[end + 1] == b'u' {
+            let c2 = hex4_bytes(b, end + 2).ok_or_else(|| fail_str(text, "Invalid \\uXXXX escape", end + 1))?;
+            if (0xdc00..=0xdfff).contains(&c2) {
+                c = 0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00);
+                end += 6;
+            }
+        }
+        out.push(char::from_u32(c).unwrap_or('\u{fffd}'));
+        if (0xd800..=0xdfff).contains(&c) && first_run {
+            match lone {
+                Some((_, run, _)) if in_run => *run += 1,
+                Some(_) => first_run = false,
+                None => *lone = Some((count, 1, c)),
+            }
+            in_run = first_run;
+        } else {
+            in_run = false;
+        }
+        count += 1;
+    }
+}
+
 /// `json.detect_encoding(b)` then `b.decode(encoding, 'surrogatepass')`, unpaired surrogates as U+FFFD.
-fn decode_bytes(b: &[u8]) -> Result<Vec<char>> {
+fn decode_bytes(b: &[u8]) -> Result<Cow<'_, str>> {
     let bad = |enc: &str| Error::value(format!("'{enc}' codec can't decode the bytes"));
     let units = |b: &[u8], size: usize, big: bool| -> Vec<u32> {
         b.chunks(size)
@@ -760,14 +1071,16 @@ fn decode_bytes(b: &[u8]) -> Result<Vec<char>> {
             })
             .collect()
     };
-    let utf16 = |b: &[u8], big: bool, enc: &str| -> Result<Vec<char>> {
+    let utf16 = |b: &[u8], big: bool, enc: &str| -> Result<Cow<'_, str>> {
         if !b.len().is_multiple_of(2) {
             return Err(bad(enc));
         }
         let u: Vec<u16> = units(b, 2, big).into_iter().map(|x| x as u16).collect();
-        Ok(char::decode_utf16(u).map(|r| r.unwrap_or('\u{fffd}')).collect())
+        Ok(Cow::Owned(
+            char::decode_utf16(u).map(|r| r.unwrap_or('\u{fffd}')).collect(),
+        ))
     };
-    let utf32 = |b: &[u8], big: bool, enc: &str| -> Result<Vec<char>> {
+    let utf32 = |b: &[u8], big: bool, enc: &str| -> Result<Cow<'_, str>> {
         if !b.len().is_multiple_of(4) {
             return Err(bad(enc));
         }
@@ -777,7 +1090,8 @@ fn decode_bytes(b: &[u8]) -> Result<Vec<char>> {
                 0xd800..=0xdfff => Ok('\u{fffd}'),
                 _ => char::from_u32(x).ok_or_else(|| bad(enc)),
             })
-            .collect()
+            .collect::<Result<String>>()
+            .map(Cow::Owned)
     };
     match b {
         [0, 0, 0xfe, 0xff, rest @ ..] => utf32(rest, true, "utf-32"),
@@ -806,17 +1120,20 @@ fn decode_bytes(b: &[u8]) -> Result<Vec<char>> {
 }
 
 /// Strict UTF-8 that also passes encoded surrogates (ED A0..BF xx), as U+FFFD.
-fn utf8(mut b: &[u8]) -> Option<Vec<char>> {
-    let mut out = Vec::with_capacity(b.len());
+fn utf8(mut b: &[u8]) -> Option<Cow<'_, str>> {
+    if let Ok(t) = std::str::from_utf8(b) {
+        return Some(Cow::Borrowed(t));
+    }
+    let mut out = String::with_capacity(b.len());
     loop {
         match std::str::from_utf8(b) {
             Ok(t) => {
-                out.extend(t.chars());
-                return Some(out);
+                out.push_str(t);
+                return Some(Cow::Owned(out));
             }
             Err(e) => {
                 let (ok, rest) = b.split_at(e.valid_up_to());
-                out.extend(std::str::from_utf8(ok).expect("valid prefix").chars());
+                out.push_str(std::str::from_utf8(ok).expect("valid prefix"));
                 match rest {
                     [0xed, 0xa0..=0xbf, 0x80..=0xbf, ..] => {
                         out.push('\u{fffd}');

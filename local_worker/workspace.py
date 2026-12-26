@@ -25,8 +25,9 @@ class WorkspaceError(Exception):
     """An isolated workspace could not be prepared or a preimage did not match."""
 
 
-def _safe_target(root: Path, relative: str) -> Path:
-    root_resolved = root.resolve()
+def _safe_target(root: Path, relative: str, *, root_resolved: Path | None = None) -> Path:
+    if root_resolved is None:
+        root_resolved = root.resolve()
     target = (root_resolved / relative).resolve()
     if target != root_resolved and root_resolved not in target.parents:
         raise WorkspaceError(f"candidate path escapes the workspace: {relative}")
@@ -57,8 +58,9 @@ class Workspace(ABC):
     def verify_preimages(self) -> None:
         if self.root is None:
             raise WorkspaceError("workspace is not prepared")
+        root_resolved = self.root.resolve()
         for item in self.assignment.file_slices:
-            target = _safe_target(self.root, item.path)
+            target = _safe_target(self.root, item.path, root_resolved=root_resolved)
             try:
                 actual = digest_bytes(target.read_bytes())
             except OSError as exc:
@@ -70,11 +72,12 @@ class Workspace(ABC):
         if self.root is None:
             raise WorkspaceError("workspace is not prepared")
         self.verify_preimages()
+        root_resolved = self.root.resolve()
         written: list[str] = []
         for item in candidate.files:
             if item.path not in self.assignment.allowed_paths:
                 raise WorkspaceError(f"candidate path is not allowed: {item.path}")
-            target = _safe_target(self.root, item.path)
+            target = _safe_target(self.root, item.path, root_resolved=root_resolved)
             data = item.content.encode("utf-8")
             if len(data) > self.config.max_file_bytes:
                 raise WorkspaceError(f"candidate file is too large: {item.path}")
@@ -97,12 +100,15 @@ class SnapshotWorkspace(Workspace):
         self._temp = tempfile.TemporaryDirectory(prefix="lw-snapshot-", dir=str(self._private_root))
         root = Path(self._temp.name)
         self.root = root
-        for item in self.assignment.file_slices:
-            target = _safe_target(root, item.path)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(item.content.encode("utf-8"))
+        root_resolved = root.resolve()
         try:
-            self.verify_preimages()
+            for item in self.assignment.file_slices:
+                target = _safe_target(root, item.path, root_resolved=root_resolved)
+                encoded = item.content.encode("utf-8")
+                if digest_bytes(encoded) != item.digest:
+                    raise WorkspaceError(f"stale preimage for {item.path}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(encoded)
         except BaseException:
             # __exit__ is not called when __enter__ raises.
             self._temp.cleanup()

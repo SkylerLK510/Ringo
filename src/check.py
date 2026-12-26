@@ -110,13 +110,17 @@ def git(repo, *args, env=None, check=True):
     return proc.stdout.strip()
 
 
-def snapshot(repo):
+_UNSET = object()
+
+
+def snapshot(repo, head=None):
     """A commit holding the working tree as it is, tracked and untracked (not ignored) files alike, parented on HEAD.
     It moves no branch and touches neither the index nor the files: a temporary index builds the tree, and the commit
     object is only stored. None when the working tree matches HEAD."""
     if not git(repo, 'status', '--porcelain', '--untracked-files=all'):
         return None
-    head = git(repo, 'rev-parse', 'HEAD')
+    if head is None:
+        head = git(repo, 'rev-parse', 'HEAD')
     with tempfile_index(repo) as env:
         git(repo, 'read-tree', head, env=env)
         git(repo, 'add', '-A', env=env)
@@ -140,23 +144,35 @@ class tempfile_index:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
-def branch_point(repo):
+_DEFAULT_BRANCH_REFS = (
+    ('refs/remotes/origin/HEAD', 'origin/HEAD'),
+    ('refs/remotes/origin/main', 'origin/main'),
+    ('refs/remotes/origin/master', 'origin/master'),
+    ('refs/heads/main', 'main'),
+    ('refs/heads/master', 'master'),
+)
+
+
+def branch_point(repo, head=None):
     """Where HEAD left the default branch, or None when HEAD is on it (or there is none)."""
-    head = git(repo, 'rev-parse', 'HEAD')
-    for ref in ('origin/HEAD', 'origin/main', 'origin/master', 'main', 'master'):
-        if git(repo, 'rev-parse', '--verify', '--quiet', ref + '^{commit}', check=False):
-            base = git(repo, 'merge-base', 'HEAD', ref, check=False)
+    if head is None:
+        head = git(repo, 'rev-parse', 'HEAD')
+    refs_raw = git(repo, 'show-ref', check=False)
+    existing = {parts[1] for line in refs_raw.splitlines() if len(parts := line.split(None, 1)) == 2}
+    for full_ref, short_ref in _DEFAULT_BRANCH_REFS:
+        if full_ref in existing:
+            base = git(repo, 'merge-base', 'HEAD', short_ref, check=False)
             if base and base != head:
                 return base
     return None
 
 
-def default_base(repo):
+def default_base(repo, head=None):
     """The base of a committed change: where HEAD left the default branch, else HEAD's parent."""
-    return branch_point(repo) or git(repo, 'rev-parse', '--verify', '--quiet', 'HEAD~1^{commit}', check=False) or None
+    return branch_point(repo, head=head) or git(repo, 'rev-parse', '--verify', '--quiet', 'HEAD~1^{commit}', check=False) or None
 
 
-def checks_changed(repo, base):
+def checks_changed(repo, base, branch_base=_UNSET):
     """Why the checks file cannot run without --trust-checks, or None. It runs as the owner, with their whole
     environment, and decides the verdict, so the change being checked must not have written it: it has to read
     exactly as at the change's base and, on a branch, where the branch left the default branch."""
@@ -164,7 +180,8 @@ def checks_changed(repo, base):
     if not path.is_file() and not path.is_symlink():
         return None
     now = path.read_bytes() if path.is_file() else None
-    for ref in dict.fromkeys(r for r in (base, branch_point(repo)) if r):
+    bp = branch_point(repo) if branch_base is _UNSET else branch_base
+    for ref in dict.fromkeys(r for r in (base, bp) if r):
         old = subprocess.run(['git', '-C', str(repo), 'show', f'{ref}:{CHECKS_FILE.as_posix()}'], capture_output=True)
         if old.returncode:
             return f'{CHECKS_FILE} is new since {ref[:12]}'
@@ -481,16 +498,23 @@ def main(argv=None):
             return blocked(f'the reviewer {reviewer!r} needs {program!r}, which is not installed',
                            'install and sign in to it (`ringo setup`), or pass another --reviewer', folder)
 
+    branch_base = _UNSET
     try:
         if args.head:
             head = git(repo, 'rev-parse', '--verify', args.head + '^{commit}')
             base = git(repo, 'rev-parse', '--verify', (args.base or args.head + '~1') + '^{commit}')
             tree = 'commit'
         else:
-            work = snapshot(repo)
-            head = work or git(repo, 'rev-parse', 'HEAD')
-            base = git(repo, 'rev-parse', '--verify', args.base + '^{commit}') if args.base else (
-                git(repo, 'rev-parse', 'HEAD') if work else default_base(repo))
+            head_sha = git(repo, 'rev-parse', 'HEAD')
+            work = snapshot(repo, head=head_sha)
+            head = work or head_sha
+            if args.base:
+                base = git(repo, 'rev-parse', '--verify', args.base + '^{commit}')
+            elif work:
+                base = head_sha
+            else:
+                branch_base = branch_point(repo, head=head_sha)
+                base = branch_base or git(repo, 'rev-parse', '--verify', '--quiet', 'HEAD~1^{commit}', check=False) or None
             tree = 'working tree' if work else 'commit'
     except RuntimeError as exc:
         return blocked(f'the change cannot be resolved: {exc}', 'pass --base and --head commits', folder)
@@ -507,7 +531,7 @@ def main(argv=None):
         receipt['change']['note'] = 'base defaulted to head~1'
 
     declared = [c['run'] for c in checks if c.get('declared')]
-    changed = declared and checks_changed(repo, base)
+    changed = declared and checks_changed(repo, base, branch_base=branch_base)
     if changed and not args.trust_checks:
         receipt['checks_to_trust'] = declared
         return blocked(f'{changed}, so its commands were not run: the change being checked could have written them '

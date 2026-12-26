@@ -4,6 +4,7 @@ use crate::blackboard_lock::{self, LockGuard};
 use crate::task::{MergeUndoReceipt, WorktreeRef};
 use crate::verify_gate::GateVerdict;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -107,11 +108,21 @@ impl WorktreeManager {
     pub fn check_tamper(&self, node_id: &str, trust_checks: bool) -> Result<WorktreeVerdict, String> {
         let _lock = self.lock()?;
         let record = self.active(node_id)?;
-        let changed = git_bytes(
-            &record.path,
-            &["diff", "--name-only", &record.base_sha, "--", ".ringo/checks.json"],
-        )?;
-        let added = git_bytes(&record.path, &["ls-files", "--others", "--", ".ringo/checks.json"])?;
+        let (changed, added) = std::thread::scope(|s| {
+            let changed = s.spawn(|| {
+                git_bytes(
+                    &record.path,
+                    &["diff", "--name-only", &record.base_sha, "--", ".ringo/checks.json"],
+                )
+            });
+            let added = s.spawn(|| git_bytes(&record.path, &["ls-files", "--others", "--", ".ringo/checks.json"]));
+            (
+                changed.join().unwrap_or_else(|_| Err("diff worker panicked".into())),
+                added.join().unwrap_or_else(|_| Err("ls-files worker panicked".into())),
+            )
+        });
+        let changed = changed?;
+        let added = added?;
         if !trust_checks && (!changed.is_empty() || !added.is_empty()) {
             return Ok(WorktreeVerdict {
                 verdict: GateVerdict::Blocked,
@@ -140,9 +151,13 @@ impl WorktreeManager {
     pub fn prune_orphans(&self) -> Result<usize, String> {
         let _lock = self.lock()?;
         let mut state = self.registry()?;
+        if state.retired.is_empty() {
+            return Ok(0);
+        }
+        let repo_common = self.repo_common_dir()?;
         let mut removed = 0;
         for record in state.retired.clone() {
-            if self.validate(&record).is_err()
+            if self.validate_with(&record, &repo_common).is_err()
                 || !git_bytes(
                     &record.path,
                     &["status", "--porcelain", "--ignored", "--untracked-files=all"],
@@ -200,9 +215,17 @@ impl WorktreeManager {
         if node_ids.is_empty() {
             return Err("no nodes".into());
         }
+        let registry = self.registry()?;
+        let repo_common = self.repo_common_dir()?;
+        let mut trusted_checks: Option<HashSet<String>> = None;
         let mut tip = pre.clone();
         for id in node_ids {
-            let record = self.active(id)?;
+            let record = registry
+                .active
+                .iter()
+                .find(|r| r.node_id == *id)
+                .ok_or("unknown worker")?;
+            self.validate_with(record, &repo_common)?;
             if record.base_sha != pre || !clean(&record.path)? {
                 return Err("stale or dirty worker".into());
             }
@@ -210,7 +233,11 @@ impl WorktreeManager {
             if expected.is_some_and(|commits| commits.get(*id) != Some(&sha)) {
                 return Err(format!("{id} changed after verification"));
             }
-            if !self.trusted_checks(id)? {
+            let trusted = match &trusted_checks {
+                Some(set) => set,
+                None => trusted_checks.insert(self.trusted_checks_set()?),
+            };
+            if !trusted.contains(*id) {
                 git(&self.repo, &["diff", "--quiet", &pre, &sha, "--", ".ringo/checks.json"])?;
             }
             git(&self.repo, &["merge-base", "--is-ancestor", &pre, &sha])?;
@@ -290,17 +317,39 @@ impl WorktreeManager {
         }
         Ok(self.worktrees_dir().join(id))
     }
+    fn repo_common_dir(&self) -> Result<PathBuf, String> {
+        Ok(git_fs_path(Path::new(&git_stdout(
+            &self.repo,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?)))
+    }
+
     fn validate(&self, record: &WorktreeRef) -> Result<(), String> {
+        if record.path != self.node_path(&record.node_id)?
+            || record.path.is_symlink()
+            || !record.path.join(".git").is_file()
+        {
+            return Err("worker outside registered repository".into());
+        }
+        let repo_common = self.repo_common_dir()?;
+        if git_fs_path(Path::new(&git_stdout(
+            &record.path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?)) != repo_common
+        {
+            return Err("worker outside registered repository".into());
+        }
+        Ok(())
+    }
+
+    fn validate_with(&self, record: &WorktreeRef, repo_common: &Path) -> Result<(), String> {
         if record.path != self.node_path(&record.node_id)?
             || record.path.is_symlink()
             || !record.path.join(".git").is_file()
             || git_fs_path(Path::new(&git_stdout(
                 &record.path,
                 &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            )?)) != git_fs_path(Path::new(&git_stdout(
-                &self.repo,
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            )?))
+            )?)) != repo_common
         {
             return Err("worker outside registered repository".into());
         }
@@ -320,16 +369,21 @@ impl WorktreeManager {
         self.validate(&record)?;
         Ok(record)
     }
-    fn trusted_checks(&self, id: &str) -> Result<bool, String> {
+    fn trusted_checks_set(&self) -> Result<HashSet<String>, String> {
         match fs::read(self.task_dir.join("htn/verified.json")) {
             Ok(bytes) => {
                 let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
                 Ok(value
                     .get("trusted_checks")
                     .and_then(|v| v.as_array())
-                    .is_some_and(|ids| ids.iter().any(|item| item.as_str() == Some(id))))
+                    .map(|ids| {
+                        ids.iter()
+                            .filter_map(|item| item.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default())
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
             Err(e) => Err(e.to_string()),
         }
     }

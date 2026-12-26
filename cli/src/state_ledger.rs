@@ -232,13 +232,27 @@ impl StateLedger {
     }
 
     pub fn event_count_on_disk(&self) -> usize {
-        let Ok(bytes) = fs::read(&self.path) else {
+        use std::io::{BufRead, BufReader};
+        let Ok(file) = fs::File::open(&self.path) else {
             return 0;
         };
-        String::from_utf8_lossy(&bytes)
-            .lines()
-            .filter(|line| serde_json::from_str::<LedgerEvent>(line).is_ok())
-            .count()
+        let mut reader = BufReader::new(file);
+        let mut buf = Vec::new();
+        let mut count = 0usize;
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if serde_json::from_str::<LedgerEvent>(trimmed).is_ok() {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
     }
 
     /// The highest epoch a brief of this session has a receipt for, or 0. Fresh handoffs number theirs by job.
@@ -384,7 +398,18 @@ impl StateLedger {
     }
 
     fn append_under_lock(&mut self, ev: LedgerEvent) -> io::Result<()> {
-        let line = serde_json::to_string(&ev).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        self.append_batch_under_lock(vec![ev])
+    }
+
+    fn append_batch_under_lock(&mut self, events: Vec<LedgerEvent>) -> io::Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut buf = Vec::new();
+        for ev in &events {
+            serde_json::to_writer(&mut buf, ev).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            buf.push(b'\n');
+        }
         let mut options = OpenOptions::new();
         // On Windows an append-only handle cannot shorten a torn record.
         // The writer lock covers repair, positioning and the entire write.
@@ -398,10 +423,12 @@ impl StateLedger {
         let mut f = options.open(&self.path)?;
         repair_truncated_tail(&mut f, &self.path)?;
         f.seek(SeekFrom::End(0))?;
-        f.write_all(format!("{line}\n").as_bytes())?;
+        f.write_all(&buf)?;
         f.flush()?;
         f.sync_all()?;
-        self.apply_event(ev);
+        for ev in events {
+            self.apply_event(ev);
+        }
         Ok(())
     }
 
@@ -422,15 +449,21 @@ impl StateLedger {
     /// Records quotes of one reply, each once.
     pub fn record_agent_statements(&mut self, turn: u32, quotes: &[&str]) -> io::Result<()> {
         let _guard = self.lock_for_write()?;
-        for quote in quotes {
-            if !self.agent_statements.iter().any(|(old, _)| old == quote) {
-                self.append_under_lock(LedgerEvent::AddAgentStatement {
+        let mut seen: std::collections::HashSet<&str> = self
+            .agent_statements
+            .iter()
+            .map(|(old, _)| old.as_str())
+            .collect();
+        let mut batch = Vec::new();
+        for &quote in quotes {
+            if seen.insert(quote) {
+                batch.push(LedgerEvent::AddAgentStatement {
                     quote: quote.to_string(),
                     turn,
-                })?;
+                });
             }
         }
-        Ok(())
+        self.append_batch_under_lock(batch)
     }
 
     /// Reloads under `blackboard.lock`, then appends one event so concurrent writers cannot lose a line.

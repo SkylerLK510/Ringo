@@ -91,7 +91,7 @@ pub fn extract_digest(diff: &str) -> InterfaceDigest {
         a.file
             .cmp(&b.file)
             .then_with(|| symbol_name(a).cmp(&symbol_name(b)))
-            .then_with(|| format!("{:?}", a.change_kind).cmp(&format!("{:?}", b.change_kind)))
+            .then_with(|| change_kind_label(a.change_kind).cmp(change_kind_label(b.change_kind)))
     });
 
     let mut text = String::new();
@@ -121,18 +121,27 @@ struct FileDiff {
     added: Vec<String>,
 }
 
+fn change_kind_label(kind: ChangeKind) -> &'static str {
+    match kind {
+        ChangeKind::Added => "Added",
+        ChangeKind::Removed => "Removed",
+        ChangeKind::Modified => "Modified",
+    }
+}
+
 fn pair_symbols(file: &FileDiff) -> Vec<SymbolChange> {
+    use std::collections::{HashMap, VecDeque};
+    let mut added_by_name: HashMap<String, VecDeque<usize>> = HashMap::with_capacity(file.added.len());
+    for (idx, after) in file.added.iter().enumerate() {
+        added_by_name.entry(signature_name(after)).or_default().push_back(idx);
+    }
     let mut used_added = vec![false; file.added.len()];
     let mut out = Vec::new();
     for before in &file.removed {
         let name = signature_name(before);
-        if let Some((idx, after)) = file
-            .added
-            .iter()
-            .enumerate()
-            .find(|(i, after)| !used_added[*i] && signature_name(after) == name)
-        {
+        if let Some(idx) = added_by_name.get_mut(&name).and_then(VecDeque::pop_front) {
             used_added[idx] = true;
+            let after = &file.added[idx];
             let kind = if before == after {
                 continue;
             } else {

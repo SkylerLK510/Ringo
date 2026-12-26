@@ -322,19 +322,19 @@ pub fn git_input_ok(repo: &Path, args: &[&str], ok: &[i32], input: Option<&[u8]>
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| Error::io(&e, Some("git")))?;
-        let writer = match (input, child.stdin.take()) {
-            (Some(data), Some(mut pipe)) => {
-                let data = data.to_vec();
-                Some(std::thread::spawn(move || {
-                    let _ = pipe.write_all(&data); // git stops reading at an error; its exit status says why
-                }))
+        let p = std::thread::scope(|s| {
+            let writer = match (input, child.stdin.take()) {
+                (Some(data), Some(mut pipe)) => Some(s.spawn(move || {
+                    let _ = pipe.write_all(data); // git stops reading at an error; its exit status says why
+                })),
+                _ => None,
+            };
+            let p = child.wait_with_output().map_err(|e| Error::io(&e, Some("git")));
+            if let Some(w) = writer {
+                let _ = w.join();
             }
-            _ => None,
-        };
-        let p = child.wait_with_output().map_err(|e| Error::io(&e, Some("git")))?;
-        if let Some(w) = writer {
-            let _ = w.join();
-        }
+            p
+        })?;
         let code = p.status.code().unwrap_or_else(|| -p.status.signal().unwrap_or(0));
         // bytes.strip(): ASCII whitespace including \x0b, which trim_ascii keeps
         if !ok.contains(&code) || (code != 0 && p.stderr.iter().any(|c| !b" \t\n\r\x0b\x0c".contains(c))) {
