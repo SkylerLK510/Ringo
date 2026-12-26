@@ -1440,6 +1440,9 @@ fn a_pipeline_says_the_cost_of_a_call_only_when_it_bills_a_key() {
     };
     let priced = r#"{"input":1,"output":2,"cost_usd":0.25}"#;
     assert!(call("claude-api@opus", priced).contains(&Note::CostUsd(0.25)));
+    // also when it says nothing of its tokens, which are then the unknown part
+    let bare = call("claude-api", r#"{"cost_usd":0.75}"#);
+    assert!(bare.contains(&Note::CostUsd(0.75)) && bare.contains(&Note::Uncounted));
     // on the plan the same number is what it would have cost, and is not a bill
     assert!(!call("claude", priced).iter().any(|n| matches!(n, Note::CostUsd(_))));
     // one that does not say is not a call that cost nothing

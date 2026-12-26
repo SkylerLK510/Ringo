@@ -1284,7 +1284,6 @@ mod tests {
         assert!(parse_ref("plain-secret-value").is_none());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_keychain_password_that_is_not_ascii_is_read_from_its_hex() {
         // as macOS 27 says them
@@ -1318,6 +1317,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn run_secret_command_passes_env_or_stdin_redacts_and_supports_cancel() {
         use std::os::unix::fs::PermissionsExt;

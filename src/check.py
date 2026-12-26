@@ -270,7 +270,7 @@ def run_review(repo, base, head, reviewer, folder, timeout, max_cost, context_mo
     except (OSError, ValueError):
         state = {}
     usage = {'calls': state.get('calls'), 'cost_usd': state.get('cost_usd'),
-             'unpriced_calls': state.get('unpriced_calls'),
+             'unpriced_calls': state.get('unpriced_calls'), 'untokened_calls': state.get('untokened_calls'),
              'tokens': {k: state.get(k) for k in ('input', 'cache_read', 'cache_write', 'output')}}
     review = {'reviewer': reviewer, 'exit_code': proc.returncode, 'status': state.get('status') or 'failed',
               'trace': str(trace), 'usage': usage, 'context_mode': mode,
@@ -555,9 +555,12 @@ def main(argv=None):
     else:
         verdict, reason = decide(results, review, review_wanted)
     usage = (review or {}).get('usage') or {}
+    # a review that left no record may have made a call: its counts are null, and zero only when none was started
+    count = (lambda name: usage.get(name)) if usage else (lambda name: 0)
     receipt.update(verdict=verdict, reason=reason,
-                   cost={'model_calls': usage.get('calls') or 0, 'cost_usd': usage.get('cost_usd'),
-                         'unpriced_calls': usage.get('unpriced_calls') or 0, 'tokens': usage.get('tokens'),
+                   cost={'model_calls': count('calls'), 'cost_usd': usage.get('cost_usd'),
+                         'unpriced_calls': count('unpriced_calls'), 'untokened_calls': count('untokened_calls'),
+                         'tokens': usage.get('tokens'),
                          'check_seconds': round(sum(c['seconds'] for c in results), 3)})
     receipt['finished'] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
     if args.demo:

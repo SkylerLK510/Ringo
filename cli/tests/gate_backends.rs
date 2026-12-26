@@ -1429,6 +1429,13 @@ fn run_isolated_environment_stdin_and_working_folder() {
     ] {
         assert!(!keys.contains(&gone.to_string()), "{gone} reached the child");
     }
+    // a CLI that prints the key it was refused with prints it to no trace or error
+    let seen = key(Case::new("api-key-said", &["{bin}/claude", "-p"])
+        .env("ANTHROPIC_API_KEY", "sk-ant-said")
+        .env("FAKE_STDERR", "401: incorrect key sk-ant-said")
+        .env("FAKE_EXIT", "1"));
+    let said = seen.result["msg"].as_str().unwrap();
+    assert!(said.ends_with("401: incorrect key [key]"), "{said}");
     // and without it there is no call: not on the login either
     for (name, blank) in [("api-key-unset", None), ("api-key-blank", Some("  "))] {
         let case = Case::new(name, &["{bin}/claude", "-p"]);

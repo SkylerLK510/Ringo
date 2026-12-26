@@ -95,9 +95,11 @@ Codex does not say what a turn costs. `/billing claude plan` goes back. The choi
 - The shell's reviews, and the review of `/check auto review`, bill the key when their reviewer is Claude or Codex and you
   chose a key for it. They count toward the limit, and at the limit there is no review. The project's own tests never get the
   key. A Console login cannot be used for a review, so there is none by Claude then.
-- `/ask`, `/design`, `/research` and `/work` stay on the plan, and so does a `ringo check` or `ringo review` that is started
-  outside the shell. A review backend you name yourself as `codex`, `codex:COMMAND` or `claude:COMMAND` uses a key in your
-  environment, as it did without `/billing`, and is not counted here.
+- `/ask`, `/design`, `/research` and `/work` stay on the plan. With the `claude` backend, these and a review look first at
+  how Claude Code is signed in, and do not start when it is the Console, or when it does not say. `/work` takes its models
+  from its spec, which is not looked at. A `ringo check` or `ringo review` that you start outside the shell is on the plan
+  too. A review backend you name yourself as `codex`, `codex:COMMAND` or `claude:COMMAND` uses a key in your environment, as
+  it did without `/billing`, and is not counted here.
 - With Ringo closed, a schedule does not start an agent that bills a key.
 - A `billing.json` that cannot be read is not taken for the plan: Claude and Codex turns do not start, and `/billing` says
   which file to fix or remove.
@@ -654,7 +656,8 @@ same name in Codex's settings; a name that starts with `ringo_` is refused.
 - `--env LINEAR_TOKEN=op://VAULT/ITEM/FIELD` (or `=keychain:SERVICE/ACCOUNT`) names where a password manager holds the value.
   Ringo reads it each time the server starts and gives it to that server alone: the agent does not have it in its
   environment. You have 30 seconds to unlock it, and a turn may go on without the server until then. A project's `.mcp.json`
-  cannot name one.
+  cannot name one, and with Ringo closed a schedule goes without such a server. **What it does not stop:** an agent whose
+  commands run as you, outside a sandbox, can ask an unlocked password manager itself, as any program of yours can.
 - `--env` with a name alone takes a variable that is set where Ringo was started. Its value goes to the server and is never in
   the list, an argument or a log. The agent can use all that the server can do. A Claude or Codex turn has the variable in
   its environment, so its own commands can read it too; an ACP agent is sent it in the protocol, for the server. A variable

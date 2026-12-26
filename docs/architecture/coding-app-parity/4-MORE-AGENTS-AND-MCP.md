@@ -147,7 +147,8 @@ The shell's `/review`, its automatic review and the review of `/check auto revie
 - A review counts toward the day's limit. At the limit, or when the key cannot be read, there is no review and the reason is
   said; the project's tests still run. One with a call that did not say its cost is shown as not known.
 - The receipt and the trace name the backend (`claude-api`), and its `billing` is `api`.
-- A Console login is refused for a review: a call cannot tell it from the plan's before it is made.
+- A Console login is refused for a review: a call cannot tell it from the plan's. The shell asks `claude auth status` before
+  a pipeline on the `claude` preset, also when nothing was chosen, and does not start it on such a login.
 
 ## Tests
 

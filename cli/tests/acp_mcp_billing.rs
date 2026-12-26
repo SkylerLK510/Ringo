@@ -534,6 +534,7 @@ fn a_key_in_a_password_manager_is_read_for_each_turn_and_kept_nowhere() {
 /// The `claude` that `ringo check` finds on PATH, as a reviewer.
 const REVIEWER: &str = r#"#!/bin/sh
 [ "$1" = --version ] && { echo '2.1.358 (Claude Code)'; exit 0; }
+[ "$1" = auth ] && { cat "$0.auth" 2>/dev/null || echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit 0; }
 cat > /dev/null
 env > "$0.env"
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"What this change does: x.\n\nNo defects found.","total_cost_usd":0.25,"usage":{"input_tokens":3,"output_tokens":4}}'
@@ -639,6 +640,32 @@ fn a_review_bills_the_key_of_its_reviewer_and_counts_toward_the_day() {
     );
     assert!(noted("argv").contains("--backend\nclaude\n") && !noted("argv").contains("claude-api"));
 
+    // on the plan, but Claude Code is signed in to the Console, or does not say: no review, and no other pipeline
+    let auth = root().join("bin/claude.auth");
+    let runs = noted("argv").len();
+    for (said, why) in [
+        (
+            r#"{"loggedIn":true,"authMethod":"api_key","apiKeySource":"/login managed key"}"#,
+            "would bill API credits",
+        ),
+        ("what?", "could not see"),
+    ] {
+        fs::write(&auth, said).unwrap();
+        for refused in [b.s.review_repo("HEAD", "HEAD"), b.s.design("x"), b.s.ask("x")] {
+            let refused = refused.unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+        }
+    }
+    fs::remove_file(&auth).unwrap();
+    // nor by naming the backend that bills a key, while no key was chosen
+    for backend in ["claude-api", "codex-api@/low"] {
+        b.s.backend = backend.into();
+        for refused in [b.s.review_repo("HEAD", "HEAD"), b.s.design("x")] {
+            assert!(refused.unwrap_err().contains("/billing"));
+        }
+    }
+    assert_eq!(noted("argv").len(), runs);
+
     // on the key: both of its calls
     b.bill("claude api 2 from op://v/claude/key yes");
     calls(&format!(
@@ -667,6 +694,14 @@ fn a_review_bills_the_key_of_its_reviewer_and_counts_toward_the_day() {
     assert!(b.bill("").contains("$2.25 of $2.00"), "{}", b.bill(""));
     assert!(b.bill("").contains("1 turn whose cost is not known"), "{}", b.bill(""));
 
+    // naming that backend is no way around the limit
+    b.s.backend = "claude-api".into();
+    assert!(
+        b.s.review_repo("HEAD", "HEAD")
+            .unwrap_err()
+            .contains("its limit is $2.00")
+    );
+    b.s.backend = "claude".into();
     // the day's limit is reached: no review by claude, on the key or on the plan; another reviewer is not concerned
     let runs = noted("argv").len();
     let why = b.s.review_repo("HEAD", "HEAD").unwrap_err();
@@ -741,6 +776,16 @@ fn a_servers_kept_secret_reaches_the_server_and_nothing_else() {
     assert_eq!(saw("argv").unwrap(), "serve\n--all\n");
     assert_eq!(holding(&b.state, KEPT_TOKEN), Vec::<PathBuf>::new());
 
+    // nor for a pipeline's model
+    let _ = fs::remove_file(format!("{}.env", server.display()));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ringo"));
+    cmd.arg("mcp-start").arg(&b.state).arg("linear");
+    let out = cmd
+        .env("RINGO_CHILD", "1")
+        .env("RINGO_PIPELINE_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && saw("env").is_err());
     // one that is off or not there does not start
     let _ = fs::remove_file(format!("{}.env", server.display()));
     let refused = |name: &str, said: &str| {

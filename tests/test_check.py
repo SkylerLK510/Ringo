@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'src'))
@@ -237,6 +238,12 @@ class CheckTest(unittest.TestCase):
         for path in (self.tmp / 'state').rglob('*'):
             if path.is_file():
                 self.assertNotIn(key.encode(), path.read_bytes(), path)
+        # a review that is gone before it left a record may have made a call: not zero
+        with mock.patch.object(check.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, '', 'gone')):
+            folder = self.tmp / 'gone'
+            folder.mkdir()
+            review = check.run_review(self.repo, 'a', 'b', 'claude-api', folder, None, None, key=key)
+        self.assertEqual((review['status'], review['usage']['calls']), ('failed', None))
         # none came, and one for a reviewer that does not bill it: nothing runs
         for argv, stdin in ((argv, ''), (('--test', PASS, '--reviewer', 'claude', '--reviewer-key-stdin'), key)):
             told.unlink(missing_ok=True)

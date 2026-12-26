@@ -4273,6 +4273,17 @@ impl Session {
                 ));
             }
         }
+        if self.scheduled_closed {
+            // nobody is there to unlock a password manager
+            servers.retain(|(server, spec)| {
+                if !spec.secrets.is_empty() {
+                    self.jobs[id - 1].push_log(format!(
+                        "this turn goes without {server}: its secret is read only while Ringo is open"
+                    ));
+                }
+                spec.secrets.is_empty()
+            });
+        }
         if let Some(line) = line {
             for server in mcp_list::waiting(&self.root, &self.repo, line) {
                 self.jobs[id - 1].push_log(format!(
@@ -4729,6 +4740,10 @@ impl Session {
         trace: PathBuf,
         key: Option<billing::Key>,
     ) -> Result<usize, String> {
+        let backend = args.iter().skip_while(|a| *a != "--backend").nth(1);
+        if let (None, Some(backend)) = (&key, backend) {
+            billing::on_the_plan(&backend.to_string_lossy())?;
+        }
         let id = self.new_job(
             Kind::Ringo {
                 command: command.into(),
@@ -7183,14 +7198,17 @@ impl Session {
     /// Makes the schedule the owner said yes to, as this shell and not as the agent. Its time counts from the yes.
     fn agree_to_schedule(&mut self, id: usize, pos: usize) -> Result<String, String> {
         let p = self.jobs[id - 1].asks[pos].clone();
-        // the shell's mode may have changed since the question: a yes is only to the mode that was shown
-        let mode = |what: &str| what.lines().nth(1).map(str::to_string);
+        // The mode or the billing may have changed since the question: a yes is only to what was shown. All but the first
+        // line, whose times move with the clock.
+        let terms = |what: &str| what.lines().skip(1).map(str::to_string).collect::<Vec<_>>();
         if let Ok(now) = self.schedule_shown(id, &p)
-            && mode(&now) != mode(&p.what)
+            && terms(&now) != terms(&p.what)
         {
             self.jobs[id - 1].asks[pos].what = now;
             return Err(
-                "the mode, or whether it runs with Ringo closed, changed since you were asked: look again".into(),
+                "its mode, what it bills, or whether it runs with Ringo closed changed since you were asked: look \
+                        again"
+                    .into(),
             );
         }
         self.jobs[id - 1].asks.remove(pos);
@@ -7219,7 +7237,11 @@ impl Session {
     /// Turns a suggested schedule away and says why: told that the owner declined, an agent would not write it right.
     fn refuse_schedule(&mut self, id: usize, p: &Permission, why: &str) {
         self.send_said(id, p, false, &format!("not scheduled: {why}"));
-        self.note_answer(id, p, false, &format!("refused ({why})"));
+        let mut p = p.clone();
+        if billing::typed_key(&p.what) {
+            p.what = "a schedule, not shown because it holds what looks like an API key".into();
+        }
+        self.note_answer(id, &p, false, &format!("refused ({why})"));
     }
 
     /// Answer a `run --secret` request identified by `request_id` (3.1, 5.1, 5.2).
@@ -11361,8 +11383,12 @@ sleep 10 & wait $!"#;
         let why = s.launch_agent(agent, true, "x").unwrap_err();
         assert!(why.contains("needs Ringo to be open"), "{why}");
         s.scheduled_closed = false;
-        s.decide(id, "0", Decision::Deny).unwrap();
+        // the plan again since that question: a yes to a bill is not a yes to this, and the other way round
         fs::remove_file(s.root.join("billing.json")).unwrap();
+        let why = s.decide(id, "0", Decision::Once).unwrap_err();
+        assert!(why.contains("what it bills") && kept(&s).len() == 2, "{why}");
+        assert!(s.jobs[id - 1].asks[0].what.contains("uses your plan"));
+        s.decide(id, "0", Decision::Deny).unwrap();
         while heard.try_recv().is_ok() {}
 
         // what is not a schedule to suggest is refused with the reason, and the owner is not asked

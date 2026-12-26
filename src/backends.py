@@ -717,7 +717,9 @@ def run_isolated(argv, prompt, timeout_s, *, subscription_auth=False, codex_home
         started, ended, threads = time.monotonic(), None, []  # the limit counts setup too
         limit = watch.limit_s if watch else timeout_s
         login = _codex_home(Path(tmp), env, login=not api_key) if codex_home else None
-        snapshot = lambda: tuple(_peek(f).decode('utf-8', 'replace') for f in (out, err))
+        # what a CLI prints goes to traces and errors, and a provider may name the key it refuses
+        hide = lambda text: text.replace(env[api_key], '[key]') if api_key else text
+        snapshot = lambda: tuple(hide(_peek(f).decode('utf-8', 'replace')) for f in (out, err))
         try:
             if codex_home and lean:
                 argv = _lean_codex(argv, Path(tmp) / 'codex', env, max(0.1, min(15, limit)))
@@ -742,7 +744,7 @@ def run_isolated(argv, prompt, timeout_s, *, subscription_auth=False, codex_home
                 _sync_codex_auth(*login)
         out.seek(0)
         err.seek(0)
-        stdout, stderr = out.read().decode('utf-8', 'replace'), err.read().decode('utf-8', 'replace')
+        stdout, stderr = (hide(f.read().decode('utf-8', 'replace')) for f in (out, err))
     if os.name == 'nt':  # a Windows program's text-mode output ends lines with CRLF: read the LF text it printed
         stdout = stdout.replace('\r\n', '\n')
     if ended:

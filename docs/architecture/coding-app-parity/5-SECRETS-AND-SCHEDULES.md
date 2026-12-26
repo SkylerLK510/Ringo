@@ -142,7 +142,7 @@ Not here: a web address that others call to start work. It would open a port and
   `run --secret` needs a Unix socket, so it is not there either.
 - An agent can suggest a schedule only where Ringo's own tool asks the owner. In any other turn the step gives back the
   line for the owner to type.
-- With Ringo closed, a server whose secret a password manager holds starts only if that gives it without a question.
+- With Ringo closed, a turn goes without a server whose secret a password manager holds, since nobody is there to unlock it.
 - A closed run knows that a plan is used up from the usage log. When the log has nothing about it, the run finds out
   itself and is then counted as skipped.
 - The macOS timer was tried for real, with a stand-in agent: it set itself again between two runs and was gone after the

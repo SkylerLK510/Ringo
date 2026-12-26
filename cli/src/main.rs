@@ -139,14 +139,13 @@ fn main() -> ExitCode {
     let info = args.len() == 1 && matches!(command, Some("-h" | "--help" | "help" | "-V" | "--version" | "version"));
     let allowed = info
         || command == Some("ask-server")
-        || command == Some("mcp-start")
         || command == Some("compaction-hook")
         || command == Some("context-server")
         || command == Some("local-worker")
         || command == Some("tools")
         || command == Some("do")
         || (std::env::var_os("RINGO_PIPELINE_CHILD").is_none()
-            && matches!(command, Some("review" | "design" | "check" | "wait")));
+            && matches!(command, Some("review" | "design" | "check" | "wait" | "mcp-start")));
     if std::env::var_os("RINGO_CHILD").is_some() && !allowed {
         eprintln!(
             "ringo: refusing recursive execution (RINGO_CHILD); shell agents may use review, design, check or wait"

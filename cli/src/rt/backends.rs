@@ -1227,9 +1227,18 @@ fn isolated_call(
     } else {
         None
     };
+    // what a CLI prints goes to traces and errors, and a provider may name the key it refuses
+    let key = kw.api_key.as_ref().and_then(|name| {
+        let held = env.iter().find(|(k, _)| k == name.as_str());
+        held.map(|(_, value)| value.to_string_lossy().into_owned())
+    });
+    let hide = move |text: String| match &key {
+        Some(key) => text.replace(key.as_str(), "[key]"),
+        None => text,
+    };
     let snapshot: Snapshot = {
-        let (out, err) = (Arc::clone(&out), Arc::clone(&err));
-        Arc::new(move || Ok((lossy(&peek(&out)?), lossy(&peek(&err)?))))
+        let (out, err, hide) = (Arc::clone(&out), Arc::clone(&err), hide.clone());
+        Arc::new(move || Ok((hide(lossy(&peek(&out)?)), hide(lossy(&peek(&err)?)))))
     };
     let mut argv = argv.to_vec();
     let body = (|| -> Result<()> {
@@ -1281,7 +1290,7 @@ fn isolated_call(
         let mut f = f;
         f.seek(SeekFrom::Start(0))?;
         f.read_to_end(&mut data)?;
-        Ok(lossy(&data))
+        Ok(hide(lossy(&data)))
     };
     let (stdout, stderr) = (read(&out)?, read(&err)?);
     Ok(Call {

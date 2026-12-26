@@ -360,14 +360,17 @@ pub fn for_review(root: &Path, backend: &str) -> Result<Review, String> {
         .find('@')
         .map_or((backend, ""), |at| (&backend[..at], &backend[at..]));
     let of = match preset {
-        "claude" => ("claude", "claude-api"),
-        "codex-chatgpt" => ("codex", "codex-api"),
+        "claude" | "claude-api" => ("claude", "claude-api"),
+        "codex-chatgpt" | "codex-api" => ("codex", "codex-api"),
         _ => ("", backend),
     };
     let key = match Agent::from_name(of.0) {
         Some(agent) => for_turn(root, agent)?,
         None => None,
     };
+    if key.is_none() {
+        on_the_plan(backend)?;
+    }
     if key.as_ref().is_some_and(|k| k.value.is_none()) {
         return Err(
             "claude bills its Console login, and a review cannot tell that login from the plan's: give it a key instead \
@@ -384,6 +387,35 @@ pub fn for_review(root: &Path, backend: &str) -> Result<Review, String> {
     })
 }
 
+/// Whether a pipeline that has no key may start on this backend: a preset that bills one was not chosen here, and `claude`
+/// would bill API credits when Claude Code is signed in to the Console, which it does not say before it has run.
+pub fn on_the_plan(backend: &str) -> Result<(), String> {
+    let preset = backend.split('@').next().unwrap_or(backend);
+    match preset {
+        "claude-api" | "codex-api" => {
+            let account = preset.trim_end_matches("-api");
+            Err(format!(
+                "{preset} bills an API key, and here only a review does, once you chose that: /billing {account} api LIMIT. \
+                 For the plan: /backend {}",
+                if account == "claude" { "claude" } else { "codex-chatgpt" }
+            ))
+        }
+        // the program that the preset runs, whatever this shell's own claude is
+        "claude" if crate::installed(Path::new("claude")) => match crate::claude_status(Path::new("claude")) {
+            Ok(status) if is_console_login(&status) => Err(
+                "Claude Code is signed in to the Claude Console, so this would bill API credits: `claude auth login` goes \
+                 back to the plan's login, or choose another reviewer with /backend"
+                    .into(),
+            ),
+            Ok(_) => Ok(()),
+            Err(why) => Err(format!(
+                "Ringo could not see whether claude would use your plan or bill API credits: {why}"
+            )),
+        },
+        _ => Ok(()),
+    }
+}
+
 impl Key {
     /// Gives it to `ringo review` or `ringo check`, which hands it on to the one backend that bills it.
     pub fn give_review(&self) -> Option<(&'static str, &str)> {
@@ -397,17 +429,22 @@ impl Key {
     /// What a finished check says its review cost, in this account's unit, and whether that is all of it.
     pub fn check_cost(&self, receipt: &serde_json::Value) -> Option<(f64, bool)> {
         let cost = &receipt["cost"];
-        let unpriced = cost["unpriced_calls"].as_u64().unwrap_or(0);
+        if cost.is_null() && receipt["verdict"] == "blocked" {
+            return Some((0.0, true)); // it stopped before the review
+        }
+        let none = |count: &str| cost[count].as_u64() == Some(0);
+        // null when the review left no record: then it may have made a call
         if cost["model_calls"].as_u64()? == 0 {
             return Some((0.0, true));
         }
         match self.account {
-            "claude" => Some((cost["cost_usd"].as_f64()?, unpriced == 0)),
+            "claude" => Some((cost["cost_usd"].as_f64()?, none("unpriced_calls"))),
             _ => {
                 let tokens = &cost["tokens"];
                 let kinds = ["input", "cache_write", "cache_read", "output"].map(|k| tokens[k].as_f64());
                 let known: f64 = kinds.iter().flatten().sum();
-                (known > 0.0).then_some((known, kinds.iter().all(Option::is_some)))
+                let whole = none("untokened_calls") && kinds.iter().all(Option::is_some);
+                (known > 0.0).then_some((known, whole))
             }
         }
     }
@@ -614,6 +651,49 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ringo-billing-{name}-{}", crate::task::request_id()));
         update(&root, "claude", |a| a.daily_limit = Some(5.0)).unwrap();
         root
+    }
+
+    #[test]
+    fn a_check_that_does_not_say_its_whole_cost_is_not_counted_as_free() {
+        let key = |account| Key {
+            account,
+            value: None,
+            left: 1.0,
+        };
+        let cost = |account, cost: serde_json::Value| key(account).check_cost(&serde_json::json!({ "cost": cost }));
+        let tokens = serde_json::json!({"input": 5, "cache_write": 0, "cache_read": 1, "output": 2});
+        for account in ACCOUNTS {
+            let stopped = serde_json::json!({"verdict": "blocked", "reason": "x"});
+            assert_eq!(key(account).check_cost(&stopped), Some((0.0, true)));
+            // no review was started, and a review that left no record
+            assert_eq!(cost(account, serde_json::json!({"model_calls": 0})), Some((0.0, true)));
+            assert_eq!(
+                cost(account, serde_json::json!({"model_calls": null, "cost_usd": null})),
+                None
+            );
+            assert_eq!(cost(account, serde_json::json!({})), None);
+        }
+        let claude = |unpriced: serde_json::Value| {
+            cost(
+                "claude",
+                serde_json::json!({"model_calls": 2, "cost_usd": 0.5, "unpriced_calls": unpriced}),
+            )
+        };
+        assert_eq!(claude(0.into()), Some((0.5, true)));
+        assert_eq!(
+            (claude(1.into()), claude(().into())),
+            (Some((0.5, false)), Some((0.5, false)))
+        );
+        let codex = |untokened: serde_json::Value| {
+            cost(
+                "codex",
+                serde_json::json!({"model_calls": 2, "tokens": tokens, "untokened_calls": untokened}),
+            )
+        };
+        assert_eq!(
+            (codex(0.into()), codex(1.into())),
+            (Some((8.0, true)), Some((8.0, false)))
+        );
     }
 
     #[test]
