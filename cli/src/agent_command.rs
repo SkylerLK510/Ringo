@@ -822,19 +822,27 @@ impl Session {
                 let can_ask = !others.is_empty();
                 let mount_ctx = !write && prompt.trim() != "/compact" && self.context_mcp_enabled();
                 let any_mcp = can_ask || mount_ctx || mount_tools_mcp || native_tools.is_some() || !servers.is_empty();
-                let brief_hook =
-                    self.context_mode != context_policy::Mode::Off && self.epoch_brief_enabled(spec.adapter);
-                let fold_hook = (self.context_mode != context_policy::Mode::Off && self.mode != Mode::Read)
-                    .then_some(self.post_tool_fold)
-                    .flatten();
+                // Never in read mode, whose turns run nothing but Claude Code itself.
+                let may_hook = self.context_mode != context_policy::Mode::Off && self.mode != Mode::Read;
+                let brief_hook = may_hook && self.epoch_brief_enabled(spec.adapter);
+                let fold_hook = self.post_tool_fold.filter(|_| may_hook);
                 let wants_hooks = brief_hook || fold_hook.is_some();
                 let full_env_turn = self.mode != Mode::Read && (spec.skills || connectors);
+                // Safe mode and `disableAllHooks` would turn Ringo's hooks off with the owner's. So a lean turn that has
+                // Ringo's hooks loads none of the owner's settings files (`--setting-sources ""`) and is given what they
+                // limit and choose instead. Where that cannot be done faithfully, the turn goes without the hooks.
+                let mut owner_settings = None;
+                if wants_hooks && !full_env_turn {
+                    match compaction_hooks::owner_claude_settings(&self.claude_settings(cwd)) {
+                        Ok(kept) => owner_settings = Some(kept),
+                        Err(why) => {
+                            self.jobs[id - 1].push_log(format!("Ringo's hooks are left out of this turn: {why}"));
+                        }
+                    }
+                }
+                let lean_hooked = owner_settings.is_some();
                 // a turn that would have run in safe mode, and has Ringo's read-only MCP tool(s) instead
-                let lean_asks = any_mcp && !full_env_turn;
-                // A lean/safe turn that explicitly asks for Ringo's compaction or post-tool-fold hooks cannot use
-                // `--safe-mode` or `disableAllHooks: true` (both suppress hooks inside `--settings`). Isolate
-                // user/project settings with `--setting-sources ""` and copy only safe allowlisted keys below.
-                let lean_hooked = !full_env_turn && wants_hooks;
+                let lean_asks = any_mcp && !full_env_turn && !lean_hooked;
                 if full_env_turn {
                     // The owner's connectors (MCP servers, plugins) load, but not their CLAUDE.md, memory, skills or
                     // main agent: 27.5k tokens a trivial turn instead of 57.8k with all of it (Claude Code 2.1.316).
@@ -943,9 +951,9 @@ impl Session {
                     }
                     let mut settings = serde_json::json!({"permissions": {"ask": ask},
                                                           "attribution": {"commit": "", "pr": ""}});
-                    if lean_hooked {
+                    if let Some(kept) = owner_settings {
+                        compaction_hooks::merge_settings(&mut settings, kept);
                         settings["enabledPlugins"] = self.no_plugins(cwd);
-                        compaction_hooks::merge_safe_user_claude_settings(&mut settings, &self.claude_settings(cwd));
                     }
                     if (full_env_turn || lean_hooked)
                         && wants_hooks
@@ -961,7 +969,7 @@ impl Session {
                     {
                         self.jobs[id - 1].push_log(format!("long output is not folded: {e}"));
                     }
-                    if lean_asks && !lean_hooked {
+                    if lean_asks {
                         settings["disableAllHooks"] = true.into();
                         settings["enabledPlugins"] = self.no_plugins(cwd);
                     } else if full_env_turn {
@@ -977,21 +985,6 @@ impl Session {
                                 ));
                             }
                         }
-                    }
-                    cmd.arg("--settings").arg(settings.to_string());
-                } else if lean_hooked {
-                    let mut settings = serde_json::json!({"enabledPlugins": self.no_plugins(cwd)});
-                    compaction_hooks::merge_safe_user_claude_settings(&mut settings, &self.claude_settings(cwd));
-                    if let Err(e) = compaction_hooks::add_claude_hooks(
-                        &mut settings,
-                        &self.asker,
-                        &self.dir,
-                        &self.jobs[id - 1].dir,
-                        &self.repo,
-                        brief_hook,
-                        fold_hook,
-                    ) {
-                        self.jobs[id - 1].push_log(format!("long output is not folded: {e}"));
                     }
                     cmd.arg("--settings").arg(settings.to_string());
                 } else if lean_asks {

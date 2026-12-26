@@ -124,8 +124,39 @@ fn only_a_claude_turn_that_runs_hooks_is_given_them() {
             .map_or(serde_json::Value::Null, |s| serde_json::from_str(s).unwrap())
     };
 
+    // a lean turn has Ringo's hooks, none of the owner's, and the owner's rules
+    let owners = r.join(".claude/settings.local.json");
+    fs::create_dir_all(owners.parent().unwrap()).unwrap();
+    fs::write(
+        &owners,
+        r#"{"permissions": {"deny": ["Read(.env)"], "ask": ["Bash(git push:*)"]}, "hooks": {"Stop": []},
+            "enabledPlugins": {"theirs@market": true}}"#,
+    )
+    .unwrap();
     turn(&mut s, "claude", false, "fix the retry loop");
+    let with = settings(&argv());
+    assert!(!argv().contains("--safe-mode") && argv().contains("--setting-sources\n\n"));
+    assert_eq!(with["hooks"]["SessionStart"][0]["matcher"], "compact");
+    assert_eq!(with["hooks"]["PostToolUse"][0]["matcher"], "Bash");
+    assert!(
+        with["hooks"]["Stop"].is_null() && with["disableAllHooks"].is_null(),
+        "{with}"
+    );
+    let has = |kind: &str, rule: &str| with["permissions"][kind].as_array().unwrap().contains(&rule.into());
+    assert!(has("deny", "Read(.env)") && has("ask", "Bash(git push:*)"), "{with}");
+    assert_eq!(with["enabledPlugins"]["theirs@market"], false);
+
+    // rules it could not be given: Claude Code reads the file itself, and there are no hooks
+    fs::write(&owners, r#"{"permissions": {"deny": ["Read(/secrets/**)"]}}"#).unwrap();
+    let id = turn(&mut s, "claude", false, "fix the retry loop again");
     assert!(argv().contains("--safe-mode") && settings(&argv())["hooks"].is_null());
+    assert!(!argv().contains("--setting-sources"), "{}", argv());
+    let log = &s.job(id).unwrap().log;
+    assert!(
+        log.iter().any(|l| l.contains("hooks are left out of this turn")),
+        "{log:?}"
+    );
+    fs::remove_file(&owners).unwrap();
 
     let id = turn(&mut s, "claude", false, "what is in my Jira sprint?");
     let with = settings(&argv());
@@ -146,8 +177,14 @@ fn only_a_claude_turn_that_runs_hooks_is_given_them() {
 
     s.context_mode = ringo_cli::context_policy::Mode::Static;
     s.mode = Mode::Read;
-    turn(&mut s, "claude", false, "what is in my Jira sprint?");
-    assert!(!argv().contains("--settings"), "{}", argv());
+    for prompt in ["what is in my Jira sprint?", "fix the retry loop"] {
+        turn(&mut s, "claude", false, prompt);
+        assert!(
+            argv().contains("--safe-mode") && !argv().contains("--settings"),
+            "{}",
+            argv()
+        );
+    }
 }
 
 #[test]

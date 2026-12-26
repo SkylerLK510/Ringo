@@ -1110,9 +1110,19 @@ before this one ended may not be known yet.
 Ringo can pass two Claude Code hooks to a turn with `--settings`. Claude Code runs `ringo compaction-hook` for them;
 you do not run it yourself. Both are off unless you set their variable.
 
-They work only in a Claude turn that loads your connectors: one whose task names a connector, or of a specialist with
-skills. Every other Claude turn, including every read-mode turn, runs in safe mode or with hooks turned off, and gets
-neither hook. Nor does any turn with `/compaction off`, and Codex and agy get neither.
+They work in every Claude turn except in read mode and with `/compaction off`. Codex and agy get neither.
+
+A turn that loads your connectors (its task names one, or it is of a specialist with skills) runs your own hooks beside
+these. Any other turn runs none of yours. It would normally run in safe mode, or with hooks turned off, and that would
+turn these off too. So while a hook is on, such a turn does not load your Claude settings files
+(`--setting-sources ""`). Ringo passes on your `ask` and `deny` rules, `autoMode`, `model`, `effortLevel` and
+`modelSettings` instead. When it cannot do that faithfully, the turn loads the files as before, goes without the two
+hooks, and says why in its log. That is so when a settings file:
+
+- cannot be read or is not valid JSON;
+- has an `ask` or `deny` rule for a path with one leading slash, such as `Read(/secrets/**)`, which Claude Code counts
+  from the folder of that file;
+- sets `sandbox`, `disableAutoMode`, `env` or `apiKeyHelper`.
 
 - **The brief after a compaction** (`RINGO_EPOCH_BRIEF=1`). When Claude compacts, the hook puts
   `<ringo_epoch_brief>` back into its context: your rules and the rest of what the session's ledger holds. Claude

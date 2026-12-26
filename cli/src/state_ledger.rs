@@ -144,6 +144,7 @@ pub struct CompactionInvariantReceipt {
     pub evidence_handles: usize,
     /// True only when the brief as first rendered had no issues; an auto-repaired brief does not pass.
     pub ecc_passed: bool,
+    /// True only when the first rendering had issues and the second had none.
     pub auto_repaired: bool,
     pub issues: Vec<String>,
     pub brief_sha256: String,
@@ -240,6 +241,7 @@ impl StateLedger {
             .count()
     }
 
+    /// How many briefs of this session have a receipt.
     pub fn receipt_count(&self) -> usize {
         let Ok(bytes) = fs::read(&self.receipts_path) else {
             return 0;
@@ -712,45 +714,51 @@ impl StateLedger {
         }
     }
 
-    /// Runs the deterministic Epistemic Completeness Check (ECC) over a rendered `EpochBrief`,
-    /// auto-repairs if any invariant is violated, signs the brief with SHA-256, and appends the
-    /// `CompactionInvariantReceipt` to `<session_dir>/compaction_receipts.jsonl`.
-    pub fn verify_and_sign(
-        &self,
-        brief: &mut EpochBrief,
-        evidence_count: usize,
-        repo: Option<&Path>,
-    ) -> CompactionInvariantReceipt {
+    /// What the Epistemic Completeness Check (ECC) finds wrong with a rendered brief, in its text alone.
+    fn ecc_issues(&self, xml: &str) -> Vec<String> {
         let mut issues = Vec::new();
-        let mut auto_repaired = false;
-
         // 1. Every active constraint ID must be present.
         for c in self.active_constraints() {
             let needle = format!("id=\"{}\"", c.id);
-            if !brief.xml.contains(&needle) {
+            if !xml.contains(&needle) {
                 issues.push(format!("missing active constraint {}", c.id));
             }
         }
         // 2. Zero superseded constraint IDs may appear as active constraints.
         for c in self.superseded_constraints() {
             let needle = format!("<constraint id=\"{}\"", c.id);
-            if brief.xml.contains(&needle) {
+            if xml.contains(&needle) {
                 issues.push(format!("superseded constraint {} listed as active", c.id));
             }
             let shown = format!("<superseded id=\"{}\"", c.id);
-            if !brief.xml.contains(&shown) {
+            if !xml.contains(&shown) {
                 issues.push(format!("superseded constraint {} missing from the brief", c.id));
             }
         }
         // 3. Lookup contract must be present.
-        if !brief.xml.contains("<ringo_lookup_contract>") {
+        if !xml.contains("<ringo_lookup_contract>") {
             issues.push("missing <ringo_lookup_contract>".into());
         }
+        issues
+    }
 
-        if !issues.is_empty() {
-            // Deterministic auto-repair: re-render cleanly from authoritative ledger state.
+    /// Runs the ECC over a rendered `EpochBrief`, renders it again from the ledger if any invariant is violated and
+    /// checks that too, fingerprints the brief with SHA-256, and appends the `CompactionInvariantReceipt` to
+    /// `<session_dir>/compaction_receipts.jsonl`.
+    pub fn verify_and_sign(
+        &self,
+        brief: &mut EpochBrief,
+        evidence_count: usize,
+        repo: Option<&Path>,
+    ) -> CompactionInvariantReceipt {
+        let mut issues = self.ecc_issues(&brief.xml);
+        let ecc_passed = issues.is_empty();
+        let mut auto_repaired = false;
+        if !ecc_passed {
             *brief = self.render_epoch_brief(brief.epoch, evidence_count, repo, brief.tools);
-            auto_repaired = true;
+            let left = self.ecc_issues(&brief.xml);
+            auto_repaired = left.is_empty();
+            issues.extend(left.into_iter().map(|issue| format!("after repair: {issue}")));
         }
 
         let mut hasher = Sha256::new();
@@ -767,7 +775,7 @@ impl StateLedger {
             superseded_listed: self.superseded_constraints().len(),
             refuted_hypotheses: self.refuted.len(),
             evidence_handles: evidence_count,
-            ecc_passed: issues.is_empty(),
+            ecc_passed,
             auto_repaired,
             issues,
             brief_sha256,
