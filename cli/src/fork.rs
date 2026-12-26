@@ -17,6 +17,10 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
+/// How long Codex may take to fork a conversation. The shell draws nothing meanwhile.
+// ceiling: off the drawing thread if a real fork is ever seen to take more than a moment.
+const FORK_WAIT: Duration = Duration::from_secs(10);
+
 /// One-line notice prepended to each agent's first turn after a fork.
 pub const FORK_FILES_NOTICE: &str = "This conversation was forked from an earlier turn; files in the project were not rolled back and may have changed since.";
 
@@ -184,19 +188,6 @@ pub fn codex_thread_fork(
         (Err(msg), Some(tail)) => Err(format!("{msg}: {tail}")),
         (res, _) => res,
     }
-}
-
-fn new_fork_dir(parent_session_dir: &Path) -> Result<PathBuf, String> {
-    let sessions_root = parent_session_dir
-        .parent()
-        .ok_or_else(|| "session directory has no parent".to_string())?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let dir = sessions_root.join(format!("{stamp}-fork-{}", task::request_id()));
-    fs::create_dir_all(dir.join("jobs")).map_err(|e| format!("{}: {e}", dir.display()))?;
-    Ok(dir)
 }
 
 impl Session {
@@ -380,13 +371,8 @@ impl Session {
                     if let Some((ref tid, ref codex_turn_id)) = last_own.codex_turn {
                         // Native `thread/fork` runs before creating the new session dir so any
                         // failure leaves the first conversation untouched.
-                        let new_tid = codex_thread_fork(
-                            &self.program(agent),
-                            &self.repo,
-                            tid,
-                            codex_turn_id,
-                            Duration::from_secs(30),
-                        )?;
+                        let new_tid =
+                            codex_thread_fork(&self.program(agent), &self.repo, tid, codex_turn_id, FORK_WAIT)?;
                         let key = (agent, new_tid.clone());
                         planned_threads.insert(agent, new_tid.clone());
                         if let Some(usage) = last_own.usage_after {
@@ -450,11 +436,8 @@ impl Session {
         }
 
         // Build the new isolated session only after every native fork has succeeded.
-        let dir = new_fork_dir(&self.dir)?;
-        let mut forked = Session::with_state(&self.repo, &self.root)?;
-        let _ = fs::remove_dir_all(&forked.dir);
-        forked.dir = dir;
-        forked.source = None; // NEVER touch or rename the parent session's resume.json.
+        // Its folder is one of its own; `source` stays empty, so the parent's resume.json is never touched or renamed.
+        let mut forked = Session::with_state_home(&self.repo, &self.root, &self.home)?;
         forked.about = self.jobs[self.start.saturating_sub(1)..cutoff]
             .iter()
             .rev()
@@ -474,7 +457,6 @@ impl Session {
         forked.asker = self.asker.clone();
         forked.programs = self.programs.clone();
         forked.codex_home = self.codex_home.clone();
-        forked.home = self.home.clone();
         forked.ringo_home = self.ringo_home.clone();
         forked.pipeline = self.pipeline.clone();
         forked.context_mode = self.context_mode;
@@ -484,6 +466,56 @@ impl Session {
         forked.native_strict = self.native_strict;
         forked.observe_decisions = self.observe_decisions;
         forked.selected_task = self.selected_task.clone();
+        forked.backend = self.backend.clone();
+        forked.workspace = self.workspace.clone();
+        forked.dev_mode = self.dev_mode;
+        forked.max_jobs = self.max_jobs;
+        forked.hold = self.hold.clone();
+        forked.handoff_at = self.handoff_at;
+        forked.handoff_pinned = self.handoff_pinned;
+        forked.context_price = self.context_price;
+        forked.claude_limits = self.claude_limits.clone();
+        forked.codex_limits = self.codex_limits.clone();
+        forked.bases = self.bases.clone();
+        if !self.name.is_empty() {
+            forked.name = format!("{} (fork)", self.name);
+        }
+        // What belongs to a conversation of an agent's goes along where that conversation does.
+        for (agent, thread) in &planned_threads {
+            if let Some(model) = self.thread_models.get(agent) {
+                forked.thread_models.insert(*agent, model.clone());
+            }
+            if let Some(ttl) = self.observed_cache_ttl.get(agent) {
+                forked.observed_cache_ttl.insert(*agent, *ttl);
+            }
+            // Claude goes on under the first conversation's id until its own is told: what that one cost is not the
+            // fork's, and a compaction the task state was not told after is still owed.
+            let first = (*agent, thread.clone());
+            if let Some(cost) = self.cost_so_far.get(&first) {
+                forked.cost_so_far.insert(first.clone(), *cost);
+            }
+            if self.compacted_threads.contains(&first) {
+                forked.compacted_threads.insert(first);
+            }
+            let spoke_after = self.jobs[cutoff..]
+                .iter()
+                .any(|j| matches!(j.kind, Kind::Agent { agent: a, write: false } if a == *agent));
+            if !spoke_after {
+                if let Some(fill) = self.context.get(agent) {
+                    forked.context.insert(*agent, *fill);
+                }
+                if let Some(ended) = self.last_turn_wall.get(agent) {
+                    forked.last_turn_wall.insert(*agent, *ended);
+                }
+            }
+        }
+        if self.selected_task.is_none() {
+            plan::carry(
+                &plan::PlanPaths::in_dir(&self.dir),
+                &plan::PlanPaths::in_dir(&forked.dir),
+                true,
+            )?;
+        }
         forked.threads = planned_threads;
         forked.pending_fork = planned_pending_fork;
         forked.before = planned_before;

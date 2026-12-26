@@ -353,9 +353,10 @@ Agree on a plan before changing files, or take a conversation in another directi
 | `/fork N [edit]` | fork the conversation into a new sibling session through turn `N` (`edit`: stop before `N` and put its message in the input) |
 
 - Plans live in Ringo's state (scoped to the selected task when one is open), never in your project. Read mode refuses
-  `/plan build`, and building warns if files named in the plan changed since it was written.
+  `/plan build`, and building asks first if files named in the plan changed since it was written, or if it was approved before.
 - Forking keeps the first conversation intact for `ringo --resume` and never rolls back files (`/undo` goes back in
-  files). Session approvals, plan approvals, active talks and queued lines do not come along.
+  files). Session approvals, plan approvals, active talks, queued lines and copies waiting to be applied do not come
+  along.
 
 ## Keep a task
 

@@ -476,6 +476,12 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"claude reply","usa
     assert_eq!(s.job(t3).unwrap().tokens.input, 15_000);
     assert_eq!(s.job(t3).unwrap().usage_after.unwrap().input, 25_000);
 
+    s.name = "big job".into();
+    s.handoff_at = 77_000;
+    let plan_paths = s.plan_paths().unwrap();
+    let saved = plan::save_plan(&plan_paths, &repo, "## Goal\nShip it\n", "claude", None).unwrap();
+    let digest = Some(saved.meta.digest.as_str());
+    plan::check_and_approve(&plan_paths, &repo, Mode::Ask, digest, "s", false).unwrap();
     s.keep(None).unwrap();
     let parent_before = snapshot_tree(&s.dir);
 
@@ -491,6 +497,24 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"claude reply","usa
     assert_eq!(snapshot_tree(&s.dir), parent_before);
     assert!(mid.session.allowed.is_empty(), "session approvals must not transfer");
     assert!(mid.session.source.is_none(), "fork must never adopt parent resume.json");
+    assert_eq!(mid.session.name, "big job (fork)");
+    assert_eq!(mid.session.handoff_at, 77_000, "what the owner set goes along");
+    let forked_plan = plan::load_plan(&mid.session.plan_paths().unwrap()).unwrap().unwrap();
+    assert_eq!(
+        (forked_plan.text.as_str(), forked_plan.meta.state),
+        ("## Goal\nShip it\n", plan::PlanStatus::Draft),
+        "an approval does not come along"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&mid.session.dir).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "a fork's folder is the owner's alone, as any session's"
+        );
+    }
 
     // Fork at last turn (t3) and run one more Codex turn: 37k cumulative - 25k baseline = 12k.
     let mut last = s.fork_at(t3, false).unwrap();
@@ -572,6 +596,27 @@ fn plan_paths_are_task_scoped_and_state_only() {
         plan::check_and_approve(&task_paths, &repo, Mode::Ask, Some(&saved.meta.digest), "s1", false).unwrap(),
         BuildCheck::Approved { .. }
     ));
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A plan of no task's belongs to the conversation: it goes on with it, approval and all, and a fork has its text.
+#[test]
+fn a_plan_goes_on_with_its_conversation() {
+    let root = temp_root("plan-resume");
+    let (repo, state) = (root.join("repo"), root.join("state"));
+    init_repo(&repo);
+    let s = Session::with_state(&repo, &state).unwrap();
+    let paths = s.plan_paths().unwrap();
+    let saved = plan::save_plan(&paths, &repo, "## Goal\nShip it\n", "claude", None).unwrap();
+    let digest = Some(saved.meta.digest.as_str());
+    plan::check_and_approve(&paths, &repo, Mode::Ask, digest, "s", false).unwrap();
+    let kept = s.keep(None).unwrap();
+
+    let mut next = Session::with_state(&repo, &state).unwrap();
+    next.go_on(&kept).unwrap();
+    let there = plan::load_plan(&next.plan_paths().unwrap()).unwrap().unwrap();
+    assert_eq!(there.text, "## Goal\nShip it\n");
+    assert!(matches!(there.meta.state, plan::PlanStatus::Approved { .. }));
     let _ = fs::remove_dir_all(&root);
 }
 

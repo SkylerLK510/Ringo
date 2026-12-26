@@ -880,9 +880,9 @@ fn agent_commands_are_pinned() {
     let ask =
         r#"{"id":3,"method":"turn/start","params":{"input":[{"type":"text","text":"the task"}],"threadId":"t-1"}}"#;
     assert_eq!(codex_turn(false), (argv.clone(),
-        r#"{"id":2,"method":"thread/start","params":{"cwd":"REPO","sandbox":"workspace-write","approvalPolicy":"never"}}"#.into(), ask.into()));
+        r#"{"id":2,"method":"thread/start","params":{"cwd":"REPO","sandbox":"workspace-write","approvalPolicy":"on-request"}}"#.into(), ask.into()));
     assert_eq!(codex_turn(false), (argv.clone(),
-        r#"{"id":2,"method":"thread/resume","params":{"cwd":"REPO","sandbox":"workspace-write","approvalPolicy":"never","threadId":"t-1","excludeTurns":true}}"#.into(),
+        r#"{"id":2,"method":"thread/resume","params":{"cwd":"REPO","sandbox":"workspace-write","approvalPolicy":"on-request","threadId":"t-1","excludeTurns":true}}"#.into(),
         ask.into()), "a resumed turn in ask mode says the network is off, whatever an earlier turn had");
     let (copy_argv, copy_thread, copy_ask) = codex_turn(true);
     assert_eq!((copy_argv, copy_ask), (argv.clone(), ask.into()));
@@ -1930,6 +1930,12 @@ fn always_ask_actions_reach_the_owner_every_time() {
         "/usr/bin/git push -f",
         "/usr/bin/sudo -n true",
         "ls; /bin/dd if=a of=b",
+        // handed to a shell as one word, as Codex names every command it asks about
+        "/bin/zsh -lc 'sudo ls'",
+        "/bin/zsh -lc 'git push --force'",
+        "bash -c \"/usr/bin/sudo -n true\"",
+        "bash -lc \"sh -c 'git push origin +main'\"",
+        "zsh -lc 'echo '\\''sudo ls'\\'' | sh'",
     ] {
         assert!(s.always_asks(&bash(line)), "{line}");
     }
@@ -1940,6 +1946,8 @@ fn always_ask_actions_reach_the_owner_every_time() {
         "git fetch --force",
         "git log -p -- push",
         "ls /usr/bin",
+        "/bin/zsh -lc 'git push origin main'",
+        "/bin/zsh -lc 'ls pseudo'",
     ] {
         assert!(!s.always_asks(&bash(line)), "{line}");
     }

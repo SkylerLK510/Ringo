@@ -94,13 +94,38 @@ fn tool_approval(id: &Value, method: &str, params: &Value) -> Option<Permission>
 }
 
 fn command_approval(id: &Value, params: &Value) -> Result<Permission, String> {
-    let command = s(params, "command").trim();
-    if command.is_empty() {
+    // Codex names the shell it starts (`/bin/zsh -lc '…'`); the owner and the rules see the command in it.
+    let command = bare_command(s(params, "command").trim()).trim();
+    let typed = match params.get("kind") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(kind)) if kind == "command" => false,
+        Some(Value::String(kind)) if kind == "writeStdin" => true,
+        // `humanCommand` is only sent to a client that says it can show one, and Ringo does not
+        Some(kind) => {
+            return Err(format!(
+                "declined codex approval of an unknown kind: {}",
+                short(&kind.to_string(), 80)
+            ));
+        }
+    };
+    let network = match params.get("networkApprovalContext") {
+        None | Some(Value::Null) => None,
+        Some(net) => match (s(net, "protocol").trim(), s(net, "host").trim()) {
+            ("", _) | (_, "") => return Err("declined codex network approval that names no host".into()),
+            (protocol, host) => Some(format!("{protocol} {host}")),
+        },
+    };
+    if command.is_empty() && network.is_none() {
         return Err("declined codex command approval with no command text".into());
     }
     let cwd = s(params, "cwd").trim();
     let reason = s(params, "reason").trim();
-    let mut what = format!("Bash {command}");
+    let mut what = match (&network, typed) {
+        (Some(net), _) if command.is_empty() => format!("Network access: {net}"),
+        (Some(net), _) => format!("Network access: {net}, for: {command}"),
+        (None, true) => format!("Type into a program that is running: {command}"),
+        (None, false) => format!("Bash {command}"),
+    };
     if !cwd.is_empty() {
         what.push_str(&format!("\ncwd: {cwd}"));
     }
@@ -120,8 +145,12 @@ fn command_approval(id: &Value, params: &Value) -> Result<Permission, String> {
         tool: "Bash".into(),
         input,
         what,
-        // Exact command rule only: Ringo never auto-generalizes a shell approval.
-        rule: format!("Bash({command})"),
+        // Exact command rule only: Ringo never auto-generalizes a shell approval. What is typed into a program, or
+        // the host a command reaches, is not that command: there is no rule for it, so it is asked about each time.
+        rule: match typed || network.is_some() {
+            true => String::new(),
+            false => format!("Bash({command})"),
+        },
         ..Default::default()
     })
 }
@@ -135,14 +164,18 @@ fn file_approval(id: &Value, params: &Value, changes: &[Value]) -> Result<Permis
     for c in changes {
         let path = s(c, "path").trim();
         if path.is_empty() {
-            continue;
+            return Err("declined codex file change approval: a change names no file".into());
         }
         let kind = c.pointer("/kind/type").and_then(Value::as_str).unwrap_or("update");
         files.push(path.to_string());
-        lines.push(format!("{kind} {path}"));
-    }
-    if files.is_empty() {
-        return Err("declined codex file change approval: item had no file paths".into());
+        match c.pointer("/kind/move_path") {
+            None | Some(Value::Null) => lines.push(format!("{kind} {path}")),
+            Some(Value::String(to)) if !to.trim().is_empty() => {
+                files.push(to.trim().to_string());
+                lines.push(format!("move {path} to {}", to.trim()));
+            }
+            Some(_) => return Err("declined codex file change approval: a move names no new place".into()),
+        }
     }
     let reason = s(params, "reason").trim();
     let grant_root = s(params, "grantRoot").trim();

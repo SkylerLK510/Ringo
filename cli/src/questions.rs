@@ -7,15 +7,22 @@
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Codex CLI versions whose `ToolRequestUserInputParams` / `ToolRequestUserInputResponse` schema
 /// has been checked against `codex app-server generate-json-schema`.
-pub const SUPPORTED_CODEX_QUESTION_VERSIONS: &[&str] = &["0.179.0"];
+pub const SUPPORTED_CODEX_QUESTION_VERSIONS: &[&str] = &["0.179.0", "0.180.0"];
 
 /// Maximum questions accepted in one card.
 pub const MAX_QUESTIONS: usize = 4;
+
+/// Maximum choices accepted in one question: each has a number key, and "Something else" the last.
+pub const MAX_OPTIONS: usize = 8;
+
+/// How long `codex --version` may take before the binary counts as one Ringo does not know.
+const VERSION_WAIT: Duration = Duration::from_secs(5);
 
 /// A single selectable choice in a question.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,12 +80,7 @@ pub fn codex_supports_questions(program: &Path) -> bool {
     let version = match cached {
         Some(v) => v,
         None => {
-            let detected = Command::new(program)
-                .arg("--version")
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| parse_codex_cli_version(&String::from_utf8_lossy(&o.stdout)));
+            let detected = probe_version(program);
             cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -87,6 +89,49 @@ pub fn codex_supports_questions(program: &Path) -> bool {
         }
     };
     version.as_deref().is_some_and(codex_question_schema_supported)
+}
+
+/// `program --version`, without the owner's keys and never waited on for longer than `VERSION_WAIT`.
+fn probe_version(program: &Path) -> Option<String> {
+    let mut ask = Command::new(program);
+    ask.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    crate::agent_env(&mut ask);
+    let mut child = ask.spawn().ok()?;
+    let deadline = Instant::now() + VERSION_WAIT;
+    let mut pause = Duration::from_millis(2);
+    let done = loop {
+        match child.try_wait() {
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(25));
+            }
+            Ok(Some(status)) => break status.success(),
+            _ => break false,
+        }
+    };
+    if !done {
+        let _ = (child.kill(), child.wait());
+        return None;
+    }
+    let mut said = [0; 256];
+    let n = std::io::Read::read(&mut child.stdout.take()?, &mut said).ok()?;
+    parse_codex_cli_version(&String::from_utf8_lossy(&said[..n]))
+}
+
+/// Refuses a card whose answers could not be told apart: they go back by this name.
+fn refuse_twins(questions: &[Question]) -> Result<(), String> {
+    for (i, q) in questions.iter().enumerate() {
+        if questions[..i].iter().any(|other| other.id == q.id) {
+            return Err(format!(
+                "two questions share one name: {}",
+                crate::parse::short(&q.id, 80)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Parses Claude's `AskUserQuestion` tool input into normalized [`Question`] entries.
@@ -127,6 +172,7 @@ pub fn parse_claude_questions(input: &Value) -> Result<Vec<Question>, String> {
             allow_other: true,
         });
     }
+    refuse_twins(&out)?;
     Ok(out)
 }
 
@@ -184,6 +230,7 @@ pub fn parse_codex_questions(params: &Value) -> Result<Vec<Question>, String> {
             allow_other,
         });
     }
+    refuse_twins(&out)?;
     Ok(out)
 }
 
@@ -191,6 +238,12 @@ fn parse_options(raw: Option<&Value>) -> Result<Vec<QuestionOption>, String> {
     let arr = raw
         .and_then(Value::as_array)
         .ok_or("question options must be an array")?;
+    if arr.len() > MAX_OPTIONS {
+        return Err(format!(
+            "a question may have {MAX_OPTIONS} choices at most (got {})",
+            arr.len()
+        ));
+    }
     let mut out = Vec::with_capacity(arr.len());
     for opt in arr {
         let label = opt
@@ -408,50 +461,52 @@ impl QuestionCard {
 
     pub fn next_question(&mut self) {
         if self.current + 1 < self.questions.len() {
-            self.current += 1;
-            self.cursor = 0;
-            self.typing_other = self.question().options.is_empty() && self.question().allow_other;
+            self.go_to(self.current + 1);
         }
     }
 
     pub fn prev_question(&mut self) {
         if self.current > 0 {
-            self.current -= 1;
-            self.cursor = 0;
-            self.typing_other = self.question().options.is_empty() && self.question().allow_other;
+            self.go_to(self.current - 1);
         }
+    }
+
+    fn go_to(&mut self, question: usize) {
+        self.current = question;
+        self.cursor = 0;
+        self.typing_other = self.question().options.is_empty() && self.question().allow_other;
     }
 
     fn advance_or_submit(&mut self) -> CardOutcome {
         if self.current + 1 < self.questions.len() {
-            self.current += 1;
-            self.cursor = 0;
-            self.typing_other = self.question().options.is_empty() && self.question().allow_other;
+            self.go_to(self.current + 1);
             return CardOutcome::Pending;
         }
-        match self.collect_answers() {
-            Some(answers) => CardOutcome::Submit(answers),
-            None => CardOutcome::Pending,
+        if let Some(answers) = self.collect_answers() {
+            return CardOutcome::Submit(answers);
         }
+        // one was passed over (Tab): back to it, or the card could never be sent
+        if let Some(open) = (0..self.questions.len()).find(|&i| self.answers_to(i).is_empty()) {
+            self.go_to(open);
+        }
+        CardOutcome::Pending
     }
 
     pub fn collect_answers(&self) -> Option<Vec<Vec<String>>> {
-        let mut all = Vec::with_capacity(self.questions.len());
-        for (i, q) in self.questions.iter().enumerate() {
-            let mut vals: Vec<String> = self.selected[i]
-                .iter()
-                .filter_map(|&idx| q.options.get(idx).map(|o| o.label.clone()))
-                .collect();
-            let other = self.other_text[i].trim();
-            if !other.is_empty() {
-                vals.push(other.to_string());
-            }
-            if vals.is_empty() {
-                return None;
-            }
-            all.push(vals);
+        let all: Vec<Vec<String>> = (0..self.questions.len()).map(|i| self.answers_to(i)).collect();
+        all.iter().all(|vals| !vals.is_empty()).then_some(all)
+    }
+
+    /// What is chosen and typed for one question; nothing while it is open.
+    fn answers_to(&self, question: usize) -> Vec<String> {
+        let options = &self.questions[question].options;
+        let chosen = self.selected[question].iter().filter_map(|&at| options.get(at));
+        let mut vals: Vec<String> = chosen.map(|o| o.label.clone()).collect();
+        let other = self.other_text[question].trim();
+        if !other.is_empty() {
+            vals.push(other.to_string());
         }
-        Some(all)
+        vals
     }
 }
 
@@ -464,7 +519,8 @@ mod tests {
         assert!(codex_question_schema_supported("0.179.0"));
         assert!(codex_question_schema_supported("v0.179.0"));
         assert!(!codex_question_schema_supported("0.178.0"));
-        assert!(!codex_question_schema_supported("0.180.0"));
+        assert!(codex_question_schema_supported("0.180.0"));
+        assert!(!codex_question_schema_supported("0.181.0"));
         assert!(!codex_question_schema_supported(""));
         assert_eq!(
             parse_codex_cli_version("codex-cli 0.179.0\n").as_deref(),
@@ -524,6 +580,39 @@ mod tests {
         let updated = encode_claude_updated_input(&input, &qs, &[vec!["Auth".into(), "Search".into()]]).unwrap();
         assert_eq!(updated["questions"], input["questions"]);
         assert_eq!(updated["answers"]["Which features?"], "Auth, Search");
+    }
+
+    #[test]
+    fn questions_that_cannot_be_told_apart_or_shown_are_refused() {
+        let options =
+            |n: usize| -> Vec<Value> { (0..n).map(|i| serde_json::json!({"label": i.to_string()})).collect() };
+        let claude = |texts: &[&str], n: usize| {
+            let ask = |text: &&str| serde_json::json!({"question": text, "options": options(n)});
+            parse_claude_questions(&serde_json::json!({"questions": texts.iter().map(ask).collect::<Vec<_>>()}))
+        };
+        assert_eq!(claude(&["a", "b"], MAX_OPTIONS).unwrap().len(), 2);
+        assert!(claude(&["a", "a"], 2).unwrap_err().contains("share one name"));
+        assert!(claude(&["a"], MAX_OPTIONS + 1).unwrap_err().contains("at most"));
+        let twins = serde_json::json!({"questions": [
+            {"id": "q", "question": "one?", "options": options(2)},
+            {"id": "q", "question": "two?", "options": options(2)}]});
+        assert!(parse_codex_questions(&twins).unwrap_err().contains("share one name"));
+    }
+
+    #[test]
+    fn a_question_passed_over_is_come_back_to() {
+        let raw = serde_json::json!({"questions": [
+            {"question": "one?", "options": [{"label": "A"}, {"label": "B"}]},
+            {"question": "two?", "options": [{"label": "C"}, {"label": "D"}]}]});
+        let mut card = QuestionCard::new(parse_claude_questions(&raw).unwrap());
+        card.next_question();
+        assert_eq!(card.select_row(1), CardOutcome::Pending);
+        assert_eq!(card.current, 0, "the first is open, so the card goes back to it");
+        assert_eq!(card.select_row(0), CardOutcome::Pending);
+        assert_eq!(
+            card.confirm(),
+            CardOutcome::Submit(vec![vec!["A".into()], vec!["C".into()]]),
+        );
     }
 
     #[test]

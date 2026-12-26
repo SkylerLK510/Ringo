@@ -233,6 +233,103 @@ fn codex_turn() {
     );
 }
 
+/// What the owner is shown of a Codex approval, and what is declined because it cannot be shown whole.
+#[test]
+fn codex_approvals_show_what_they_let_through() {
+    let mut p = Parser::new(Style::Codex).with_codex_approvals(true);
+    let mut ask = |method: &str, params: serde_json::Value| {
+        let line = serde_json::json!({"id": 5, "method": format!("item/{method}/requestApproval"), "params": params});
+        let asked = p.line(&line.to_string()).into_iter().find_map(|n| match n {
+            Note::Permission(p) => Some((p.what, p.rule, p.files)),
+            _ => None,
+        });
+        // what is not shown is answered at once, and with a no
+        let answered = p.take_writes();
+        match &asked {
+            Some(_) => assert!(answered.is_empty(), "{answered:?}"),
+            None => assert_eq!(answered, [r#"{"id":5,"result":{"decision":"decline"}}"#]),
+        }
+        asked.map(|(what, rule, files)| (what.lines().next().unwrap_or("").to_string(), rule, files))
+    };
+    let command = |more: serde_json::Value| {
+        let mut params = serde_json::json!({"itemId": "c", "command": "/bin/zsh -lc 'cargo test'"});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        params
+    };
+    let run = "commandExecution";
+    let said = |what: &str, rule: &str| Some((what.to_string(), rule.to_string(), Vec::new()));
+    let plain = said("Bash cargo test", "Bash(cargo test)");
+    assert_eq!(ask(run, command(serde_json::json!({}))), plain);
+    assert_eq!(
+        ask(
+            run,
+            command(serde_json::json!({"kind": "command", "networkApprovalContext": null}))
+        ),
+        plain
+    );
+    // a host, or keys for a program that runs, is no yes to the command: no rule, so no "this session"
+    let host = serde_json::json!({"host": "example.com", "protocol": "https"});
+    assert_eq!(
+        ask(run, command(serde_json::json!({"networkApprovalContext": host}))),
+        said("Network access: https example.com, for: cargo test", "")
+    );
+    assert_eq!(
+        ask(run, serde_json::json!({"itemId": "c", "networkApprovalContext": host})),
+        said("Network access: https example.com", "")
+    );
+    assert_eq!(
+        ask(
+            run,
+            serde_json::json!({"itemId": "c", "kind": "writeStdin", "command": "y"})
+        ),
+        said("Type into a program that is running: y", "")
+    );
+    for unknown in [
+        serde_json::json!({"kind": "humanCommand"}),
+        serde_json::json!({"kind": "later"}),
+        serde_json::json!({"kind": 3}),
+        serde_json::json!({"networkApprovalContext": {"protocol": "https"}}),
+    ] {
+        assert_eq!(ask(run, command(unknown.clone())), None, "{unknown}");
+    }
+    assert_eq!(ask(run, serde_json::json!({"itemId": "c"})), None);
+
+    let mut p = Parser::new(Style::Codex).with_codex_approvals(true);
+    let mut change = |changes: serde_json::Value| {
+        let item = serde_json::json!({"id": "f", "type": "fileChange", "changes": changes});
+        p.line(&serde_json::json!({"method": "item/started", "params": {"item": item}}).to_string());
+        let ask = serde_json::json!({"id": 6, "method": "item/fileChange/requestApproval", "params": {"itemId": "f"}});
+        let asked = p.line(&ask.to_string()).into_iter().find_map(|n| match n {
+            Note::Permission(p) => Some((p.what, p.rule, p.files.join(" "))),
+            _ => None,
+        });
+        assert_eq!(p.take_writes().is_empty(), asked.is_some());
+        asked
+    };
+    let update = |path: &str, to: serde_json::Value| serde_json::json!({"path": path, "diff": "@@", "kind": {"type": "update", "move_path": to}});
+    assert_eq!(
+        change(serde_json::json!([update("a.rs", serde_json::Value::Null)])),
+        Some(("Edit update a.rs".into(), "Edit(a.rs)".into(), "a.rs".into()))
+    );
+    // the place a file is moved to is a file it writes: shown, and held against the always-ask rules
+    assert_eq!(
+        change(serde_json::json!([update("a.rs", "/home/me/.claude/a".into())])),
+        Some((
+            "Edit move a.rs to /home/me/.claude/a".into(),
+            String::new(),
+            "a.rs /home/me/.claude/a".into()
+        ))
+    );
+    assert_eq!(
+        change(serde_json::json!([update("a.rs", serde_json::Value::Null), {"diff": "@@"}])),
+        None
+    );
+    assert_eq!(change(serde_json::json!([update("a.rs", 7.into())])), None);
+}
+
 /// The request as codex-cli 0.179.0 sends it with `mcp_elicitations` granted (its description field left out).
 #[test]
 fn codex_asks_about_a_tool_call_and_about_nothing_else() {

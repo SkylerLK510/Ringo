@@ -2721,6 +2721,16 @@ impl Session {
             .map(serde_json::Value::take)
             .filter(|v| !v.is_null())
             .and_then(|v| serde_json::from_value::<KeptTalk>(v).ok());
+        // a plan of no task's is in the folder of the conversation it was written in
+        if let Some(from) = path.parent()
+            && let Err(e) = plan::carry(
+                &plan::PlanPaths::in_dir(from),
+                &plan::PlanPaths::in_dir(&self.dir),
+                false,
+            )
+        {
+            self.record_diagnostic("plan", format!("the open plan could not be taken along: {e}"));
+        }
         self.selected_task = None;
         self.selected_task_error = None;
         if let Some(id) = kept["task"].as_str()
@@ -6782,7 +6792,10 @@ impl Session {
                                     if so_far || matches!(agent.spec().adapter, Adapter::Codex | Adapter::Agy) =>
                                 {
                                     let key = (agent, self.threads.get(&agent).cloned().unwrap_or_default());
-                                    if job.unknown_fork_turn || self.unknown_usage_fork.remove(&key) {
+                                    // taken off in either case: a live count may have marked this turn already,
+                                    // and the next one is counted from the total this one leaves
+                                    let first = self.unknown_usage_fork.remove(&key);
+                                    if job.unknown_fork_turn || first {
                                         job.unknown_fork_turn = true;
                                         let before = self.usage_so_far.get(&key).copied().unwrap_or_default();
                                         if t.total() >= before.total() {
@@ -6802,6 +6815,13 @@ impl Session {
                                         // Observed here from now on: a later delta in this turn is a real increment.
                                         self.usage_synced.insert(key);
                                         trusted = known;
+                                        // agy tells each model call's own count as it goes (`Live`), and an agy
+                                        // turn takes no line while it works, so one result ends it: the calls
+                                        // summed are the turn's own, whatever total was kept. A total kept before
+                                        // agy's cache reads were counted in full (2026-11-14) holds too few of
+                                        // them, and taking it off would count the conversation's earlier cache
+                                        // reads in this turn again. A turn whose calls told no count is still
+                                        // counted by what its total added.
                                         if matches!(agent.spec().adapter, Adapter::Agy) && job.live.total() > 0 {
                                             job.live
                                         } else {

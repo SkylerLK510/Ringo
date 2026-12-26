@@ -1266,12 +1266,23 @@ enum PendingConfirm {
     Push(ringo_cli::copy_git::PushPlan),
     PrCreate(ringo_cli::copy_git::PrPlan),
     PrRerun(ringo_cli::copy_git::RerunPlan),
-    /// Files the open plan names changed since it was written.
+    /// Files the open plan names changed since it was written, or (`again`) the plan was approved before.
     PlanBuild {
         agent: Agent,
         digest: String,
         changed: Vec<String>,
+        again: bool,
     },
+}
+
+/// A read-only `/plan` turn at work.
+struct PlanTurn {
+    job: usize,
+    agent: Agent,
+    /// Where its plan goes, as it was when the turn began: another task may be selected by the time it ends.
+    paths: ringo_cli::plan::PlanPaths,
+    /// The plan it was written from, if there was one.
+    base: Option<String>,
 }
 
 struct PrWatch {
@@ -1439,8 +1450,7 @@ struct App {
     question_card: Option<((usize, String), ringo_cli::questions::QuestionCard)>,
     /// SHA-256 digest of the plan text last displayed in this shell (required for `/plan build`).
     plan_shown_digest: Option<String>,
-    /// Active read-only `/plan` turn: `(job_id, base_digest_before_turn, agent)`.
-    active_plan_job: Option<(usize, Option<String>, Agent)>,
+    active_plan_job: Option<PlanTurn>,
     /// Plan file path to open in the owner's editor on the next loop tick.
     edit_plan: Option<PathBuf>,
     /// `/alerts off|bell|notify`.
@@ -3152,15 +3162,20 @@ impl App {
         if self.talking.as_ref().is_some_and(|talk| talk.job == id) {
             return self.talk_on(id);
         }
-        if let Some((_, base_digest, agent)) = self.active_plan_job.take_if(|(job_id, _, _)| *job_id == id) {
+        if let Some(turn) = self.active_plan_job.take_if(|turn| turn.job == id) {
             let (status, reply) = {
                 let job = &self.s.jobs[id - 1];
                 (job.status.clone(), job.reply())
             };
             if status == Status::Done && !reply.trim().is_empty() {
-                match self.s.plan_paths().and_then(|paths| {
-                    ringo_cli::plan::save_plan(&paths, &self.s.repo, &reply, agent.name(), base_digest.as_deref())
-                }) {
+                let saved = ringo_cli::plan::save_plan(
+                    &turn.paths,
+                    &self.s.repo,
+                    &reply,
+                    turn.agent.name(),
+                    turn.base.as_deref(),
+                );
+                match saved {
                     Ok(saved) => {
                         self.plan_shown_digest = Some(saved.meta.digest.clone());
                         self.say(format!(
@@ -6487,7 +6502,12 @@ impl App {
                 let base_digest = existing.as_ref().map(|p| p.meta.digest.clone());
                 let prompt = plan::planning_prompt(&text, existing.as_ref().map(|p| p.text.as_str()));
                 let id = self.s.launch_plan_turn(self.main, &prompt, Some(text))?;
-                self.active_plan_job = Some((id, base_digest, self.main));
+                self.active_plan_job = Some(PlanTurn {
+                    job: id,
+                    agent: self.main,
+                    paths,
+                    base: base_digest,
+                });
                 Ok(Some(format!(
                     "  #{id}: {} writes a read-only plan (may ask questions with choices)",
                     self.main.name()
@@ -6510,7 +6530,7 @@ impl App {
         }
     }
 
-    fn finish_plan_build(&mut self, agent: Agent, allow_drift: bool, expected_digest: Option<&str>) {
+    fn finish_plan_build(&mut self, agent: Agent, confirmed: bool, expected_digest: Option<&str>) {
         use ringo_cli::plan::{self, BuildCheck};
         let paths = match self.s.plan_paths() {
             Ok(p) => p,
@@ -6523,7 +6543,7 @@ impl App {
             self.s.mode,
             shown,
             &self.s.dir.to_string_lossy(),
-            allow_drift,
+            confirmed,
         ) {
             Ok(BuildCheck::Missing) => self.say("  no open plan; /plan TEXT creates one"),
             Ok(BuildCheck::ReadMode) => self.say("  read mode: cannot build a plan without leaving read mode"),
@@ -6534,21 +6554,34 @@ impl App {
                 self.read_from(at);
                 self.say("  the plan changed since it was shown (or was not shown yet); review it above and run /plan build again");
             }
-            Ok(BuildCheck::AlreadyApproved { by }) => {
+            Ok(BuildCheck::AlreadyApproved { by, changed, digest }) => {
+                let here = by == self.s.dir.to_string_lossy();
                 self.say(format!(
-                    "  this plan is already approved ({by}); run /plan to inspect it"
+                    "  this plan was approved before, {}",
+                    if here {
+                        "in this conversation"
+                    } else {
+                        "in another shell or conversation"
+                    }
                 ));
+                self.ask_plan_build(PendingConfirm::PlanBuild {
+                    agent,
+                    digest,
+                    changed,
+                    again: true,
+                });
             }
             Ok(BuildCheck::ProjectChanged { changed, digest, .. }) => {
                 self.say(format!(
                     "  project files in the plan changed since it was written: {}",
                     changed.join(", ")
                 ));
-                if self.confirm.is_some() {
-                    return self.say("  another confirmation is already waiting; answer it first");
-                }
-                self.confirm = Some(PendingConfirm::PlanBuild { agent, digest, changed });
-                self.confirm_at = Some(Instant::now());
+                self.ask_plan_build(PendingConfirm::PlanBuild {
+                    agent,
+                    digest,
+                    changed,
+                    again: false,
+                });
             }
             Ok(BuildCheck::Approved { text, digest }) => match self.s.launch_plan_build(agent, &text) {
                 Ok(id) => {
@@ -6567,9 +6600,57 @@ impl App {
         }
     }
 
+    fn ask_plan_build(&mut self, ask: PendingConfirm) {
+        if self.confirm.is_some() {
+            return self.say("  another confirmation is already waiting; answer it first");
+        }
+        self.confirm = Some(ask);
+        self.confirm_at = Some(Instant::now());
+    }
+
     fn run_fork(&mut self, turn: usize, edit: bool) -> Result<Option<String>, String> {
+        // What is under way names jobs of this conversation, and the fork numbers its own.
+        if self.confirm.is_some() {
+            return Err("a yes or no is waiting below; answer it before /fork".into());
+        }
+        if self.bg.has_job_work() {
+            return Err("a check or a git command of this conversation is still at work; /fork when it is done".into());
+        }
+        let behind: Vec<String> = self.s.background().iter().map(|b| b.name()).collect();
+        if !behind.is_empty() {
+            return Err(format!(
+                "commands run in the background, and nothing could stop them from the fork: /kill {} first",
+                behind.join(", /kill ")
+            ));
+        }
         let result = self.s.fork_at(turn, edit)?;
+        // The first conversation is on disk as it is now before it is let go: `ringo --resume` opens it.
+        if self.keep().is_none() {
+            return Err("not forked, so that nothing of this conversation is lost".into());
+        }
+        let mut stays = Vec::new();
+        let copies = self.s.waiting_copies();
+        if !copies.is_empty() {
+            let copies: Vec<String> = copies.iter().map(|(id, _)| format!("#{id}")).collect();
+            stays.push(format!("the copies waiting to be applied ({})", copies.join(", ")));
+        }
+        if let Some(watch) = self.pr_watch.take() {
+            stays.push(format!("PR #{}, no longer watched", watch.pr_number));
+        }
+        if !self.queue.is_empty() {
+            stays.push(format!("{} queued line(s), not sent", self.queue.len()));
+        }
         self.s = result.session;
+        self.owner_said.clear();
+        self.verify_retry_root = None;
+        self.check_retry = None;
+        self.checking = None;
+        self.revision = None;
+        self.revision_id = None;
+        self.auto_retry = None;
+        self.task_turns.clear();
+        self.reviewer = None;
+        self.edit_plan = None;
         self.talking = None;
         self.queue.clear();
         self.plan_shown_digest = None;
@@ -6583,6 +6664,8 @@ impl App {
         self.ended = vec![true; self.s.jobs.len()];
         self.streams.clear();
         self.out.clear();
+        self.fitted.clear();
+        self.saved_rows.clear();
         self.scroll = 0;
         self.sel = None;
         let kept: Vec<_> = self
@@ -6621,7 +6704,14 @@ impl App {
             self.input = text.chars().collect();
             self.cursor = self.input.len();
         }
-        Ok(Some(format!("  {}", result.summary)))
+        let mut said = format!(
+            "  {}\n  the first conversation is kept as it was: ringo --resume opens it",
+            result.summary
+        );
+        if !stays.is_empty() {
+            said.push_str(&format!("\n  it has {}", stays.join("; ")));
+        }
+        Ok(Some(said))
     }
 
     fn has_active_work(&self) -> bool {
@@ -7958,12 +8048,19 @@ impl App {
                     }
                     (format!(" rerun failed jobs on PR #{} ", plan.pr_number), rows)
                 }
-                PendingConfirm::PlanBuild { changed, .. } => {
-                    let mut rows = vec!["files the plan names changed since it was written:".to_string()];
-                    rows.extend(changed.iter().map(|f| format!("  {f}")));
-                    rows.push(String::new());
-                    rows.push("build it anyway?".into());
-                    (" the project changed since the plan ".into(), rows)
+                PendingConfirm::PlanBuild { changed, again, .. } => {
+                    let mut rows = Vec::new();
+                    if !changed.is_empty() {
+                        rows.push("files the plan names changed since it was written:".to_string());
+                        rows.extend(changed.iter().map(|f| format!("  {f}")));
+                        rows.push(String::new());
+                    }
+                    let title = match again {
+                        true => " this plan was approved before ",
+                        false => " the project changed since the plan ",
+                    };
+                    rows.push(if *again { "build it again?" } else { "build it anyway?" }.into());
+                    (title.into(), rows)
                 }
             };
             let mut lines: Vec<Line<'static>> = body_lines
@@ -7994,7 +8091,7 @@ impl App {
             let header = if q.header.is_empty() {
                 String::new()
             } else {
-                format!(" · {}", q.header)
+                format!(" · {}", clean(&q.header))
             };
             let title = format!(
                 " {who} #{id} asks ({}/{}){header}{} ",
@@ -8034,7 +8131,7 @@ impl App {
                     let desc = if opt.description.is_empty() {
                         String::new()
                     } else {
-                        format!(" — {}", opt.description)
+                        format!(" — {}", clean(&opt.description))
                     };
                     let style = if focused { self.theme.focus } else { self.theme.dim };
                     lines.push(Line::styled(
@@ -14542,6 +14639,72 @@ echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
         assert!(text.contains("demo commit"));
         assert!(a.answer_key(&KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)));
         assert!(a.confirm.is_none());
+    }
+
+    /// The fork numbers its own jobs, so nothing that names one of the first conversation's may reach it.
+    #[cfg(unix)]
+    #[test]
+    fn a_fork_waits_for_what_is_under_way_and_leaves_the_watch_behind() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut a = app(&["claude"]);
+        let fake = std::env::temp_dir().join(format!("ringo-tui-fork-claude-{}", std::process::id()));
+        std::fs::write(&fake, "#!/bin/sh\nhead -n 1 > /dev/null\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        a.s.programs.insert(a.main, fake);
+        a.talk(a.main, "hello".into(), "hello".into()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while a.s.jobs[0].running() && Instant::now() < deadline {
+            a.s.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        a.feed();
+        a.confirm = Some(PendingConfirm::PlanBuild {
+            agent: a.main,
+            digest: "d".into(),
+            changed: Vec::new(),
+            again: true,
+        });
+        let (title, rows) = a.prompt_lines(80).unwrap();
+        let text: String = rows.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
+        assert!(
+            title.contains("approved before") && text.contains("build it again?"),
+            "{title}{text}"
+        );
+        assert!(a.run_fork(1, false).unwrap_err().contains("yes or no"));
+        a.confirm = None;
+
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        a.bg.spawn_git_op(
+            move || wait.recv().map_err(|e| e.to_string()).map(|()| String::new()),
+            |result| BgEvent::PrRerunExec { job_id: 1, result },
+        );
+        assert!(a.run_fork(1, false).unwrap_err().contains("still at work"));
+        go.send(()).unwrap();
+        while a.bg.has_job_work() {
+            a.bg.drain();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        a.pr_watch = Some(PrWatch {
+            job_id: 1,
+            pr_number: 12,
+            started: Instant::now(),
+            next_at: Instant::now(),
+            interval: ringo_cli::copy_git::WATCH_INITIAL,
+            in_flight: false,
+            last_checks: None,
+            last_reviews: None,
+        });
+        a.task_turns.insert(1);
+        let first = a.s.dir.clone();
+        let said = a.run_fork(1, false).unwrap().unwrap();
+        assert!(said.contains("PR #12, no longer watched"), "{said}");
+        assert!(a.pr_watch.is_none() && a.task_turns.is_empty() && a.s.dir != first);
+        assert!(
+            first.join("resume.json").exists(),
+            "the first conversation can be opened again"
+        );
+        assert_eq!((a.s.jobs.len(), a.ended.len()), (1, 1));
     }
 
     #[test]

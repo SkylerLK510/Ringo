@@ -126,6 +126,17 @@ pub(crate) fn without_command_paths(command: &str) -> String {
     out
 }
 
+/// The command with its quotes read as spaces and its paths cut (`without_command_paths`), so what a shell is handed
+/// as one word (`zsh -lc 'sudo ls'`, `bash -c "git push -f"`) is seen by the always-ask rules as the command it is.
+/// Only for matching, as above.
+fn without_quotes(command: &str) -> String {
+    let open: String = command
+        .chars()
+        .map(|c| if matches!(c, '\'' | '"' | '\\') { ' ' } else { c })
+        .collect();
+    without_command_paths(&open)
+}
+
 /// Whether a shell line runs a `git push` that can overwrite or delete what is on the remote, wherever the flag
 /// sits: `-f` or a short-flag group with `f` or `d`, `--force*`, `--delete`, `--mirror`, `--prune`, or a `+ref` /
 /// `:ref` refspec.
@@ -222,22 +233,22 @@ pub fn always_asks(rules: &[String], p: &Permission) -> bool {
             || p.wants.reads.iter().any(|path| always_asks(rules, &file("Read", path)))
             || p.wants.writes.iter().any(change);
     }
-    let bare = (p.tool == "Bash")
+    let command = (p.tool == "Bash")
         .then(|| p.input.get("command").and_then(|c| c.as_str()))
-        .flatten()
-        .map(|c| (c, without_command_paths(c)))
-        .filter(|(c, bare)| c != bare)
-        .map(|(_, bare)| {
-            let mut q = p.clone();
-            q.input["command"] = serde_json::Value::String(bare);
-            q
-        });
+        .flatten();
+    // the same action, read with its paths cut and with its quotes open
+    let mut read_as: Vec<Permission> = Vec::new();
+    if let Some(command) = command {
+        for other in [without_command_paths(command), without_quotes(command)] {
+            if other != command {
+                let mut q = p.clone();
+                q.input["command"] = serde_json::Value::String(other);
+                read_as.push(q);
+            }
+        }
+    }
     rules
         .iter()
-        .any(|rule| rule_covers(rule, p) || bare.as_ref().is_some_and(|q| rule_covers(rule, q)))
-        || (p.tool == "Bash"
-            && p.input
-                .get("command")
-                .and_then(|c| c.as_str())
-                .is_some_and(rewrites_remote))
+        .any(|rule| rule_covers(rule, p) || read_as.iter().any(|q| rule_covers(rule, q)))
+        || command.is_some_and(|c| rewrites_remote(c) || rewrites_remote(&without_quotes(c)))
 }

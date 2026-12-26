@@ -74,8 +74,12 @@ pub enum BuildCheck {
         text: String,
         digest: String,
     },
+    /// This text was approved before; building it again needs a yes of its own. `changed` are the plan's files that
+    /// differ from when it was written, as a build that got part of the way leaves them.
     AlreadyApproved {
         by: String,
+        changed: Vec<String>,
+        digest: String,
     },
     ProjectChanged {
         changed: Vec<String>,
@@ -269,8 +273,8 @@ pub fn load_plan(paths: &PlanPaths) -> Result<Option<LoadedPlan>, String> {
     }))
 }
 
-/// Atomically saves a plan written or revised by an agent, guarding against concurrent edits when
-/// `expected_base_digest` is provided.
+/// Atomically saves a plan written or revised by an agent. `expected_base_digest` is the plan it was written from
+/// (none: there was no plan): one that another shell or an editor put there since is never written over.
 pub fn save_plan(
     paths: &PlanPaths,
     repo: &Path,
@@ -285,10 +289,8 @@ pub fn save_plan(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("could not read existing plan: {e}")),
     };
-    if let Some(expected) = expected_base_digest
-        && existing.as_deref() != Some(expected)
-    {
-        return Err("the plan changed while the agent was revising it; inspect /plan before overwriting".into());
+    if existing.as_deref() != expected_base_digest {
+        return Err("the plan changed while the agent was writing; /plan shows the one that is there".into());
     }
     let digest = sha256_hex(text.as_bytes());
     let meta = PlanMeta {
@@ -312,14 +314,15 @@ pub fn save_plan(
 }
 
 /// Checks whether the plan may be built now and, if so, atomically records approval under a file
-/// lock so two shells cannot approve the same plan simultaneously.
+/// lock so two shells cannot approve the same plan simultaneously. `confirmed`: the owner said yes to what the last
+/// call named (files that changed, a plan approved before).
 pub fn check_and_approve(
     paths: &PlanPaths,
     repo: &Path,
     mode: Mode,
     shown_digest: Option<&str>,
     by_session: &str,
-    allow_drift: bool,
+    confirmed: bool,
 ) -> Result<BuildCheck, String> {
     if mode == Mode::Read {
         return Ok(BuildCheck::ReadMode);
@@ -338,17 +341,18 @@ pub fn check_and_approve(
         return Ok(BuildCheck::NeedsReview { text, digest });
     }
     let (mut meta, _) = read_meta_unlocked(paths, &digest)?;
-    if let PlanStatus::Approved {
-        digest: approved_digest,
-        by_session: owner,
-        ..
-    } = &meta.state
-        && approved_digest == &digest
-    {
-        return Ok(BuildCheck::AlreadyApproved { by: owner.clone() });
-    }
-    if !allow_drift {
+    if !confirmed {
         let changed = changed_files(&meta, repo);
+        if let PlanStatus::Approved {
+            digest: approved_digest,
+            by_session: owner,
+            ..
+        } = &meta.state
+            && approved_digest == &digest
+        {
+            let by = owner.clone();
+            return Ok(BuildCheck::AlreadyApproved { by, changed, digest });
+        }
         if !changed.is_empty() {
             return Ok(BuildCheck::ProjectChanged { changed, text, digest });
         }
@@ -389,6 +393,24 @@ pub fn unapprove(paths: &PlanPaths, digest: &str, by_session: &str) {
             let _ = state_file::replace(&paths.meta, &meta_bytes);
         }
     }
+}
+
+/// Copies the plan of one conversation's folder to the folder of the conversation that goes on from it. With
+/// `as_draft` its approval stays behind. A folder without a plan, or that already has one, is left as it is.
+pub fn carry(from: &PlanPaths, to: &PlanPaths, as_draft: bool) -> Result<(), String> {
+    if from == to || to.md.exists() {
+        return Ok(());
+    }
+    let Some(mut plan) = load_plan(from)? else {
+        return Ok(());
+    };
+    if as_draft {
+        plan.meta.state = PlanStatus::Draft;
+    }
+    let meta = serde_json::to_vec_pretty(&plan.meta).map_err(|e| e.to_string())?;
+    // the approval first: a plan without it is a draft, never the other way round
+    state_file::replace(&to.meta, &meta).map_err(|e| format!("{}: {e}", to.meta.display()))?;
+    state_file::replace(&to.md, plan.text.as_bytes()).map_err(|e| format!("{}: {e}", to.md.display()))
 }
 
 /// Removes the open plan and its approval metadata.
@@ -576,15 +598,24 @@ mod tests {
             other => panic!("expected ProjectChanged, got {other:?}"),
         }
 
-        // Confirming drift approves atomically for shell-a; shell-b is rejected.
+        // Confirming drift approves atomically for shell-a; shell-b is told so, and asked before it builds again.
         assert!(matches!(
             check_and_approve(&paths, &repo, Mode::Ask, Some(&digest), "shell-a", true).unwrap(),
             BuildCheck::Approved { .. }
         ));
+        let again = BuildCheck::AlreadyApproved {
+            by: "shell-a".into(),
+            changed: vec!["src/app.rs".into()],
+            digest: digest.clone(),
+        };
         assert_eq!(
-            check_and_approve(&paths, &repo, Mode::Ask, Some(&digest), "shell-b", true).unwrap(),
-            BuildCheck::AlreadyApproved { by: "shell-a".into() }
+            check_and_approve(&paths, &repo, Mode::Ask, Some(&digest), "shell-b", false).unwrap(),
+            again
         );
+        assert!(matches!(
+            check_and_approve(&paths, &repo, Mode::Ask, Some(&digest), "shell-a", true).unwrap(),
+            BuildCheck::Approved { .. }
+        ));
 
         // Reverting approval on launch failure allows retrying.
         unapprove(&paths, &digest, "shell-a");
@@ -592,6 +623,25 @@ mod tests {
             check_and_approve(&paths, &repo, Mode::Ask, Some(&digest), "shell-b", true).unwrap(),
             BuildCheck::Approved { .. }
         ));
+
+        // The conversation that goes on from this one has the plan too; a fork has it unapproved.
+        let (next, fork) = (root.join("next"), root.join("fork"));
+        fs::create_dir_all(&next).unwrap();
+        fs::create_dir_all(&fork).unwrap();
+        carry(&paths, &PlanPaths::in_dir(&next), false).unwrap();
+        carry(&paths, &PlanPaths::in_dir(&fork), true).unwrap();
+        let state_of = |dir: &Path| load_plan(&PlanPaths::in_dir(dir)).unwrap().unwrap();
+        assert_eq!(state_of(&next), load_plan(&paths).unwrap().unwrap());
+        assert!(matches!(state_of(&next).meta.state, PlanStatus::Approved { .. }));
+        assert_eq!(
+            (state_of(&fork).text.as_str(), state_of(&fork).meta.state),
+            (text, PlanStatus::Draft)
+        );
+
+        // An agent's plan never goes over one that was not there when it began, or that changed since.
+        assert!(save_plan(&paths, &repo, "other", "codex", None).is_err());
+        assert!(save_plan(&paths, &repo, "other", "codex", Some("0000")).is_err());
+        assert_eq!(load_plan(&paths).unwrap().unwrap().text, text);
 
         assert!(drop_plan(&paths).unwrap());
         assert!(load_plan(&paths).unwrap().is_none());

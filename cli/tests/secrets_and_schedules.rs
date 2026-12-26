@@ -70,7 +70,7 @@ fn stale_request_id_cannot_answer_newer_question_3_1() {
         input: serde_json::json!({"command": "echo hi"}),
         what: "echo hi".into(),
         rule: "Bash(echo:*)".into(),
-        ..Default::default()..Permission::default()
+        ..Permission::default()
     });
     assert!(s.decide(id, "req-1", Decision::Once).is_err());
     assert_eq!(s.waiting(), 1, "stale id must leave newer question waiting");
