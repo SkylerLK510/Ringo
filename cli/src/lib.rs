@@ -9,6 +9,7 @@ mod background;
 pub mod base_prompt;
 pub mod billing;
 pub mod blackboard_lock;
+pub mod compaction_hooks;
 pub mod context_policy;
 mod conversation_record;
 pub mod copy_git;
@@ -39,6 +40,7 @@ pub mod rt;
 pub mod schedules;
 pub mod secrets;
 pub mod session_evidence;
+pub mod slm_delta;
 pub mod state_file;
 pub mod state_ledger;
 pub mod task;
@@ -1220,6 +1222,11 @@ pub struct Session {
     pub restored_warnings: Vec<String>,
     /// Job IDs of finished copies restored from `resume.json` on `go_on`.
     pub restored_copies: Vec<usize>,
+    /// `RINGO_POST_TOOL_FOLD_BYTES`, read once when the session opens: how long a command's output may be before
+    /// Claude is given a part of it.
+    pub post_tool_fold: Option<usize>,
+    /// The local model that reads replies for the state ledger, when `RINGO_SLM_DELTA_MODEL` names one.
+    pub extractor: Option<slm_delta::Extractor>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -1993,7 +2000,7 @@ impl Session {
         let verify_gate = verify_gate::VerificationGate::load(&repo);
         let [native_tools, native_choice, native_strict, native_cli] =
             native_tools(&std::env::var("RINGO_NATIVE_TOOLS").unwrap_or_default());
-        Ok(Session {
+        let mut session = Session {
             repo,
             git: project.is_some(),
             branch,
@@ -2104,7 +2111,22 @@ impl Session {
             background_news: Vec::new(),
             restored_warnings: Vec::new(),
             restored_copies: Vec::new(),
-        })
+            post_tool_fold: None,
+            extractor: None,
+        };
+        match compaction_hooks::fold_bytes(std::env::var("RINGO_POST_TOOL_FOLD_BYTES").ok().as_deref()) {
+            Ok(limit) => session.post_tool_fold = limit,
+            Err(why) => {
+                session.record_diagnostic("compaction-hook", format!("RINGO_POST_TOOL_FOLD_BYTES: {why}"));
+            }
+        }
+        match slm_delta::Extractor::from_env(&session.dir) {
+            Ok(extractor) => session.extractor = extractor,
+            Err(why) => {
+                session.record_diagnostic("slm-delta", why);
+            }
+        }
+        Ok(session)
     }
 
     pub fn running(&self) -> usize {
@@ -5580,6 +5602,24 @@ impl Session {
                 self.told.entry(agent).or_insert(untold);
             }
         }
+        // A conversation turn's reply goes to the local model, when one is set up. Not a copy's or a helper's (they
+        // write nothing to the session's ledger), a lane's (the other agents must not hear it), a /compact's (no
+        // reply of the agent's own) or one from before /clear. A read-mode turn is a conversation turn too.
+        let job = &self.jobs[id - 1];
+        if status == Status::Done
+            && matches!(job.kind, Kind::Agent { write: false, .. })
+            && job.asked_by.is_none()
+            && job.lane.is_none()
+            && job.title_full.trim() != "/compact"
+            && id >= self.start
+            && job.helper.is_none()
+            && let Some(extractor) = &self.extractor
+            && let reply = job.reply()
+            && !reply.trim().is_empty()
+            && let Err(why) = extractor.submit(id as u32, reply)
+        {
+            self.record_diagnostic("slm-delta", why);
+        }
         // A resumed read turn whose saved session is gone, poisoned, or returned an empty `no final reply`
         // with zero work cannot recover by resuming the same session ID again (even across `/restart`).
         // Reset the agent's native session so the next turn starts fresh from Ringo's record.
@@ -6288,6 +6328,10 @@ impl Session {
         self.mark_access();
         self.reap_idle_warm();
         changed |= self.look_behind();
+        while let Some(why) = self.extractor.as_ref().and_then(slm_delta::Extractor::failure) {
+            self.record_diagnostic("slm-delta", why);
+            changed = true;
+        }
         while let Ok(event) = self.rx.try_recv() {
             changed = true;
             match event {
