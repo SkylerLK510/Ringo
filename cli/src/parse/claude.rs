@@ -72,10 +72,16 @@ impl Parser {
         match (s(e, "type"), s(e, "subtype")) {
             ("system", "init") => {
                 let source = s(e, "apiKeySource");
-                if !source.is_empty() && source != "none" {
-                    return self.fail(format!(
-                        "claude is using an API key ({source}), not the subscription login"
-                    ));
+                match (self.bills_key, source) {
+                    (false, "" | "none") | (true, "ANTHROPIC_API_KEY") => {}
+                    (false, _) => {
+                        return self.fail(format!(
+                            "claude is using an API key ({source}), not the subscription login"
+                        ));
+                    }
+                    (true, _) => {
+                        return self.fail("claude is not using the API key that /billing chose".into());
+                    }
                 }
                 notes.push(Note::Session(s(e, "session_id").to_string()));
                 if !s(e, "claude_code_version").is_empty() && parent.is_none() {

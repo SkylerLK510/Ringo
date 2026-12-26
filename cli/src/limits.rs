@@ -14,6 +14,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// minutes (`provider-core/src/server/failure.ts`).
 pub const CODEX_RETRY_STALL: Duration = Duration::from_secs(600);
 
+/// How long an ACP agent has from its start until it is given the prompt: to answer, sign in and open a session. The
+/// protocol sets no limit, and a program that never answers would hold its turn forever.
+pub const ACP_START_LIMIT: Duration = Duration::from_secs(120);
+
 /// What the owner is told when Codex's retries ran out the stall cap: the cap, and the last error it reported.
 pub fn retry_stall_message(last: &str) -> String {
     format!(

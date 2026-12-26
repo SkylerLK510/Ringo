@@ -28,6 +28,8 @@ Subscriptions, access & updates:
   ringo setup               connect, re-sign in, or remove coding agents (claude, codex, agy, grok)
   ringo login openai        sign in with ChatGPT (OAuth PKCE) for the `openai-plan` review backend
   ringo connect             manage connected services (GitHub, Git, ClickUp...) and web access (yes/no)
+  ringo mcp                 the MCP servers a line can name, one list for every agent (add, remove, on, off)
+  ringo billing             which agents bill an API key in place of your plan (none, until you say so)
   ringo env                 manage workspace targets for prompt context (--json, add, probe)
   ringo doctor | status     check connected subscriptions, billing hygiene, Python/git & limits (--json, --limits, --compliance)
   ringo schedule ...        list, drop, run, or manage closed-Ringo schedules (refused under RINGO_CHILD)
@@ -63,6 +65,8 @@ const KNOWN_COMMANDS: &[&str] = &[
     "setup",
     "login",
     "connect",
+    "mcp",
+    "billing",
     "env",
     "workspace",
     "doctor",
@@ -187,6 +191,27 @@ fn main() -> ExitCode {
         }
         Some("setup") => setup::run_cli(&args[1..]),
         Some("connect") => connect::run_cli(&args[1..]),
+        Some(name @ ("mcp" | "billing")) => {
+            let words: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            let state = ringo_cli::state_root();
+            let said = if name == "mcp" {
+                let paused = connect::AccessConfig::load().paused_keywords();
+                let (repo, _) = task_binding(&std::env::current_dir().unwrap_or_default());
+                ringo_cli::mcp_list::handle(&state, &repo, &paused, &[], &words)
+            } else {
+                ringo_cli::billing::handle(&state, &words)
+            };
+            match said {
+                Ok(text) => {
+                    println!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("ringo {name}: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
         Some("env" | "workspace") => run_env_cli(&args[1..]),
         Some("doctor" | "status") => doctor::run_cli(&args[1..]),
         Some("schedule") => {

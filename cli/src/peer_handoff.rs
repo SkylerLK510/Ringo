@@ -110,6 +110,9 @@ impl Session {
                     Some("task or conversation changed")
                 } else if !configured.contains(&target) {
                     Some("peer removed from setup")
+                } else if billing::bills_key(&self.root, target) {
+                    // /billing was turned on after the handoff was queued: only the owner starts such a turn
+                    Some("handoff requires a peer with verifiable subscription sign-in")
                 } else if t.queued.elapsed() >= ASK_WAIT {
                     Some("queue deadline reached")
                 } else if t.parallel && mode == Mode::Read {

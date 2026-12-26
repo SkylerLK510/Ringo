@@ -192,15 +192,12 @@ fn natural_words(text: &str) -> Vec<String> {
     out
 }
 
-/// Best-effort discovery of locally configured MCP server names from Claude and Codex configs.
+/// Best-effort discovery of locally configured MCP server names from Claude and Codex configs. Not from a project's
+/// `.mcp.json`: a project does not choose which words load the owner's connectors.
 /// Never fails or blocks; returns lowercase server names.
-pub fn discover_configured_mcps(home: &Path, codex_home: &Path, repo: &Path) -> Vec<String> {
+pub fn discover_configured_mcps(home: &Path, codex_home: &Path) -> Vec<String> {
     let mut names = BTreeSet::new();
-    for path in [
-        home.join(".claude.json"),
-        home.join(".claude/settings.json"),
-        repo.join(".mcp.json"),
-    ] {
+    for path in [home.join(".claude.json"), home.join(".claude/settings.json")] {
         if let Ok(bytes) = fs::read(&path)
             && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
             && let Some(map) = val.get("mcpServers").and_then(|v| v.as_object())

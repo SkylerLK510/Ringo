@@ -1836,6 +1836,9 @@ const LIMIT_MEMORY_SECS: u64 = 8 * 86_400;
 
 /// Whether the usage log's last limit for `agent_name` has not started over yet.
 pub fn is_agent_exhausted_at(state_root: &Path, agent_name: &str, now_unix: u64) -> bool {
+    if Agent::from_name(agent_name).is_some_and(|a| crate::billing::bills_key(state_root, a)) {
+        return false; // the limit is the plan's
+    }
     let ledger = crate::usage_ledger::JsonlUsageLedger::new(state_root.join("usage.jsonl"));
     crate::usage_ledger::limits_hit_since(&ledger, LIMIT_MEMORY_SECS)
         .into_iter()
@@ -1937,7 +1940,7 @@ pub fn run_due_closed(run: &ClosedRun<'_>) -> Result<String, String> {
                     notes.push(msg);
                     continue;
                 }
-                let id = match session.launch_agent(agent, edit, &schedule.text) {
+                let id = match session.launch_scheduled_agent(agent, edit, &schedule.text, session.mode) {
                     Ok(id) => id,
                     Err(e) => {
                         let _ = finish_run(

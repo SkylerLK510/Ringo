@@ -81,7 +81,7 @@ will check.
 
 - 3.1 (an answer names its question) comes before the rest of 3, and before 4 and 5.
 - 1.1 comes before 5.5 (schedules with Ringo closed) and before 6.
-- 4.4 (API keys) needs nothing first. It can be built at any time.
+- 4.4 (API keys) needed nothing first. It is built.
 - 6.5 waits for the desktop plan's shared core, and for a decision.
 
 ## How a pull request is reviewed
@@ -115,7 +115,7 @@ The owner asked for T3 Code's way. Its source and docs were read at `4f83dee4`, 
 | --- | --- |
 | Runs the Claude Code that the user installed, unmodified | The same today |
 | Sign-in is Claude Code's own, in the browser. It never asks for the password | The same today |
-| Offers both a Claude subscription and Anthropic Console, and takes API keys | **Not today.** Ringo turns away everything but the subscription. 4.4 changes that |
+| Offers both a Claude subscription and Anthropic Console, and takes API keys | The subscription, and an API key when the owner chooses it (4.4). Not a Console login |
 | Resells nothing. Each person pays their own provider | The same today |
 
 The third row matters beyond convenience: Anthropic says a product that runs Claude Code may not "remove, disable, or

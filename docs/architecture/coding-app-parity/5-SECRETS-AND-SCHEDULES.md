@@ -136,7 +136,7 @@ Not here: a web address that others call to start work. It would open a port and
 - With Ringo closed on Windows: Task Scheduler was not tried, so `/schedule closed on` says that Ringo has to be open.
   `run --secret` needs a Unix socket, so it is not there either.
 - An agent cannot suggest a schedule. The owner makes each one.
-- MCP servers cannot name a password manager's reference yet; that waits for 4.3.
+- MCP servers cannot name a password manager's reference yet; they name variables.
 - A closed run knows that a plan is used up from the usage log. When the log has nothing about it, the run finds out
   itself and is then counted as skipped.
 - The macOS timer was tried for real, with a stand-in agent: it set itself again between two runs and was gone after the

@@ -6911,6 +6911,43 @@ fi"#,
 }
 
 #[test]
+fn a_handoff_queued_before_billing_was_turned_on_does_not_start() {
+    let r = repo("billed-transfer");
+    let (from, to) = (agent("claude"), agent("codex"));
+    let codex = fake(
+        &root(),
+        "codex-billed-transfer",
+        "#!/bin/sh\nif [ \"$1\" = login ]; then echo 'Logged in using ChatGPT'; exit 0; fi\n",
+    );
+    let claude = fake(
+        &root(),
+        "claude-billed-transfer",
+        &CLAUDE_ASKS_AGENTS
+            .replace("ask_agent", "handoff_agent")
+            .replace("\"question\"", "\"brief\""),
+    );
+    // a state of its own: the choice in it must reach no other test
+    let mut s = Session::with_state(&r, &root().join("billed-transfer-state")).unwrap();
+    s.programs.insert(from, claude.clone());
+    s.programs.insert(to, codex);
+    s.asker = env!("CARGO_BIN_EXE_ringo").into();
+    s.peers = vec![from, to];
+    fs::write(format!("{}.asks", claude.display()), "codex|verify the parser\n").unwrap();
+    let source = s.launch_agent(from, false, "handoff to codex").unwrap();
+    assert_eq!(wait(&mut s, source), Status::Done);
+    assert!(s.has_transfers());
+    fs::write(
+        s.state().join("billing.json"),
+        r#"{"agents":{"codex":{"daily_limit":5000}}}"#,
+    )
+    .unwrap();
+    let note = s.dispatch_transfer(&[from, to]).unwrap();
+    assert!(note.contains("cancelled: handoff requires"), "{note}");
+    assert!(!s.has_transfers());
+    assert_eq!(s.jobs.len(), 1);
+}
+
+#[test]
 fn peer_batch_publishes_before_waiting_and_preserves_partial_results() {
     let dir = repo("peer-batch");
     let peers = vec!["codex".to_string(), "claude".to_string()];

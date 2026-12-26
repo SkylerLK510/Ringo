@@ -15,6 +15,8 @@ pub const RESUME_GONE: &str = "No conversation found with session ID";
 
 /// The id of the owner's first `turn/steer` request for a running Codex turn; the nth is STEER_ID + n.
 pub const STEER_ID: u64 = 100;
+/// The id of the request that signs a Codex turn in with the owner's API key.
+pub const CODEX_LOGIN_ID: u64 = 4;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tokens {
@@ -324,4 +326,6 @@ pub enum Style {
     Plain,
     /// A Ringo trace.jsonl, read as it grows.
     Trace,
+    /// Agent Client Protocol JSON-RPC messages.
+    Acp,
 }
