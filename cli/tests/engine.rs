@@ -6605,8 +6605,10 @@ fn a_poisoned_resumed_claude_session_is_reset_across_restart_and_preserves_hando
     let claude = fake(
         &root(),
         "claude-poisoned-empty",
-        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
-         head -n 1 > \"$0.stdin\"\n\
+        "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\n\
+         for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
+         IFS= read -r line || true\n\
+         printf '%s\\n' \"$line\" > \"$0.stdin\"\n\
          if grep -qx -- --resume \"$0.argv\"; then\n\
            echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-poison\",\"apiKeySource\":\"none\"}'\n\
            echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"model_usage_since_last_result\":{}}'\n\
@@ -6618,12 +6620,7 @@ fn a_poisoned_resumed_claude_session_is_reset_across_restart_and_preserves_hando
     let codex = fake(
         &root(),
         "codex-poisoned-peer",
-        "#!/bin/sh\n\
-         read -r _ && echo '{\"id\":1,\"result\":{}}'\n\
-         read -r _ && echo '{\"id\":2,\"result\":{\"thread\":{\"id\":\"t-peer\"}}}'\n\
-         read -r _ && echo '{\"id\":3,\"result\":{\"turn\":{\"id\":\"u-peer\"}}}'\n\
-         echo '{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t-peer\",\"item\":{\"type\":\"agentMessage\",\"text\":\"codex fixed the build\"}}}'\n\
-         echo '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t-peer\",\"turn\":{\"id\":\"u-peer\",\"status\":\"completed\"}}}'\n",
+        &codex_script("", &codex_done("codex fixed the build", (10, 4, 2))),
     );
     let mut s = session(&r, agent("claude"), &claude);
     s.programs.insert(agent("codex"), codex);

@@ -41,9 +41,16 @@ function run(a) {
     const p = d.pageAtIndex(i - 1), size = Number(a[3]);
     if (size) {
       const picture = p.thumbnailOfSizeForBox($.NSMakeSize(size, size), 0);
-      $.NSBitmapImageRep.imageRepWithData(picture.TIFFRepresentation)
-        .representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $())
-        .writeToFileAtomically(a[4] + '/' + i + '.png', true);
+      if (picture.isNil()) return JSON.stringify({why: 'page ' + i + ' could not be rendered'});
+      const tiff = picture.TIFFRepresentation;
+      if (tiff.isNil()) return JSON.stringify({why: 'page ' + i + ' gave no image data'});
+      const rep = $.NSBitmapImageRep.imageRepWithData(tiff);
+      if (rep.isNil()) return JSON.stringify({why: 'page ' + i + ' could not be decoded'});
+      const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $());
+      if (png.isNil()) return JSON.stringify({why: 'page ' + i + ' could not be encoded as PNG'});
+      if (!png.writeToFileAtomically(a[4] + '/' + i + '.png', false)) {
+        return JSON.stringify({why: 'page ' + i + ' picture could not be written'});
+      }
     } else {
       const s = p.string;
       out.push({n: i, text: s.isNil() ? '' : ObjC.unwrap(s)});
