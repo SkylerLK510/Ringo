@@ -372,8 +372,9 @@ turn (the conversation's part only: the fixed base can be in the cache for other
 hit after as long a pause between them, shorten it to the longer of the two pauses less 30 seconds, never under five
 minutes. One hit after a longer pause than the life in use lengthens it, to at most twice the assumed one. A turn on
 another model than the one before, one with under 8,000 carried tokens, or one whose first call reported no cache count
-teaches nothing. What was learned is kept in `resume.json`, shown by `/context` (`ttl 14m measured`), and dropped after
-five hours, when the assumed life changes, or on `/clear`. This adds no model call.
+teaches nothing. What was learned is shown by `/context` (`ttl 14m measured`) and dropped after five hours or when the
+assumed life changes. It is a fact about the provider and not the conversation, so `/clear` keeps it, and every session
+shares it through `cache_ttl.json` in Ringo's state folder; `resume.json` has a copy. This adds no model call.
 
 These controls summarize history as the agent works, including history being re-read from
 cache.
