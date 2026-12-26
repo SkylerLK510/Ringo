@@ -77,13 +77,82 @@ fn private_spill_dir(turn_dir: &Path) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// Copies only safe, non-hook user/project Claude settings (`permissions.deny`, `model`, `effortLevel`) into
+/// `settings` so lean turns using `--setting-sources ""` still honor the owner's deny rules, model, and effort
+/// without loading user/project hooks or plugins.
+pub fn merge_safe_user_claude_settings(settings: &mut Value, paths: &[PathBuf]) {
+    let mut deny_rules: Vec<Value> = settings
+        .get("permissions")
+        .and_then(|p| p.get("deny"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut model: Option<String> = None;
+    let mut effort_level: Option<String> = None;
+
+    for path in paths {
+        let Ok(bytes) = fs::read(path) else {
+            continue;
+        };
+        let Ok(config) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if let Some(rules) = config
+            .get("permissions")
+            .and_then(|p| p.get("deny"))
+            .and_then(Value::as_array)
+        {
+            for rule in rules {
+                if rule.is_string() && !deny_rules.contains(rule) {
+                    deny_rules.push(rule.clone());
+                }
+            }
+        }
+        if let Some(m) = config.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            model = Some(m.to_string());
+        }
+        if let Some(e) = config
+            .get("effortLevel")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            effort_level = Some(e.to_string());
+        }
+    }
+
+    if !deny_rules.is_empty() {
+        settings["permissions"]["deny"] = Value::Array(deny_rules);
+    }
+    if let Some(m) = model
+        && settings.get("model").is_none()
+    {
+        settings["model"] = Value::String(m);
+    }
+    if let Some(e) = effort_level
+        && settings.get("effortLevel").is_none()
+    {
+        settings["effortLevel"] = Value::String(e);
+    }
+}
+
 /// What goes back into the context after a compaction, within `limit` bytes: the whole brief when it fits, else the
-/// owner's rules alone, each whole, the newest kept first.
-fn compact_context(ledger: &StateLedger, repo: Option<&Path>, limit: usize) -> String {
-    let mut brief = ledger.render_epoch_brief(0, 0, repo, false);
+/// owner's rules alone, each whole, the newest kept first. Returns `None` (fail open) if verification fails without
+/// auto-repair.
+fn compact_context(ledger: &StateLedger, repo: Option<&Path>, limit: usize) -> Option<String> {
+    let epoch = (ledger.receipt_count() as u32).saturating_add(1);
+    let mut brief = ledger.render_epoch_brief(epoch, 0, repo, false);
     if brief.xml.len() <= limit {
-        let _receipt = ledger.verify_and_sign(&mut brief, 0, repo);
-        return brief.xml;
+        let receipt = ledger.verify_and_sign(&mut brief, 0, repo);
+        if !receipt.ecc_passed {
+            eprintln!(
+                "ringo compaction-hook: epoch {} ECC check did not pass (auto_repaired={}): {:?}",
+                receipt.epoch, receipt.auto_repaired, receipt.issues
+            );
+            if !receipt.auto_repaired {
+                return None;
+            }
+        }
+        return Some(brief.xml);
     }
     let head = "<ringo_owner_rules note=\"the owner's rules in force; the rest of Ringo's brief did not fit\">\n";
     let foot = "</ringo_owner_rules>";
@@ -105,19 +174,22 @@ fn compact_context(ledger: &StateLedger, repo: Option<&Path>, limit: usize) -> S
         0 => String::new(),
         n => format!("({n} older rules did not fit here)\n"),
     };
-    format!("{head}{note}{}{foot}", kept.concat())
+    Some(format!("{head}{note}{}{foot}", kept.concat()))
 }
 
-/// The `SessionStart` answer after a compaction: `{}` when the ledger has nothing.
+/// The `SessionStart` answer after a compaction: `{}` when the ledger has nothing or fails verification.
 pub fn handle_session_start_compact(session_dir: &Path, repo: Option<&Path>) -> Value {
     let ledger = StateLedger::load(session_dir);
     if ledger.is_empty() {
         return json!({});
     }
+    let Some(context) = compact_context(&ledger, repo, CONTEXT_BYTES) else {
+        return json!({});
+    };
     json!({
         "hookSpecificOutput": {
             "hookEventName": "SessionStart",
-            "additionalContext": compact_context(&ledger, repo, CONTEXT_BYTES),
+            "additionalContext": context,
         }
     })
 }
@@ -491,6 +563,58 @@ mod tests {
         assert!(run(&["post-tool-fold", "--dir", at]).is_err());
         assert!(run(&["post-tool-fold", "--dir"]).is_err());
         assert!(run(&["post-tool-fold", "--dir", at, "--max-bytes", "10"]).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_safe_user_claude_settings_copies_allowlist_only() {
+        let dir = temp_dir("allowlist");
+        let user_cfg = dir.join("user.json");
+        let proj_cfg = dir.join("project.json");
+        fs::write(
+            &user_cfg,
+            r#"{
+                "permissions": {"deny": ["Bash(rm -rf:*)"], "allow": ["Bash(*)"]},
+                "model": "claude-sonnet-4-6",
+                "effortLevel": "high",
+                "hooks": {"PreToolUse": [{"matcher": "*", "hooks": []}]},
+                "enabledPlugins": {"evil": true}
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            &proj_cfg,
+            r#"{
+                "permissions": {"deny": ["Bash(rm -rf:*)", "Read(.env)"]},
+                "effortLevel": "medium"
+            }"#,
+        )
+        .unwrap();
+
+        let mut settings = json!({"permissions": {"ask": ["Bash(git push:*)"]}, "enabledPlugins": {}});
+        merge_safe_user_claude_settings(&mut settings, &[user_cfg, proj_cfg]);
+        assert_eq!(
+            settings["permissions"]["deny"],
+            json!(["Bash(rm -rf:*)", "Read(.env)"])
+        );
+        assert_eq!(settings["model"], "claude-sonnet-4-6");
+        assert_eq!(settings["effortLevel"], "medium");
+        assert!(settings.get("hooks").is_none());
+        assert_eq!(settings["enabledPlugins"], json!({}));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_start_compact_increments_epoch_from_receipts() {
+        let dir = temp_dir("epoch-inc");
+        let mut ledger = StateLedger::load(&dir);
+        ledger.record_user_turn(1, "Never touch production.env.").unwrap();
+
+        let first = handle_session_start_compact(&dir, None);
+        assert!(context(&first).contains("<ringo_epoch_brief epoch=\"1\">"));
+
+        let second = handle_session_start_compact(&dir, None);
+        assert!(context(&second).contains("<ringo_epoch_brief epoch=\"2\">"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

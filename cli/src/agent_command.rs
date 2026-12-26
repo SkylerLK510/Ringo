@@ -822,9 +822,20 @@ impl Session {
                 let can_ask = !others.is_empty();
                 let mount_ctx = !write && prompt.trim() != "/compact" && self.context_mcp_enabled();
                 let any_mcp = can_ask || mount_ctx || mount_tools_mcp || native_tools.is_some() || !servers.is_empty();
+                let brief_hook =
+                    self.context_mode != context_policy::Mode::Off && self.epoch_brief_enabled(spec.adapter);
+                let fold_hook = (self.context_mode != context_policy::Mode::Off && self.mode != Mode::Read)
+                    .then_some(self.post_tool_fold)
+                    .flatten();
+                let wants_hooks = brief_hook || fold_hook.is_some();
+                let full_env_turn = self.mode != Mode::Read && (spec.skills || connectors);
                 // a turn that would have run in safe mode, and has Ringo's read-only MCP tool(s) instead
-                let lean_asks = any_mcp && !(self.mode != Mode::Read && (spec.skills || connectors));
-                if self.mode != Mode::Read && (spec.skills || connectors) {
+                let lean_asks = any_mcp && !full_env_turn;
+                // A lean/safe turn that explicitly asks for Ringo's compaction or post-tool-fold hooks cannot use
+                // `--safe-mode` or `disableAllHooks: true` (both suppress hooks inside `--settings`). Isolate
+                // user/project settings with `--setting-sources ""` and copy only safe allowlisted keys below.
+                let lean_hooked = !full_env_turn && wants_hooks;
+                if full_env_turn {
                     // The owner's connectors (MCP servers, plugins) load, but not their CLAUDE.md, memory, skills or
                     // main agent: 27.5k tokens a trivial turn instead of 57.8k with all of it (Claude Code 2.1.316).
                     // Without CLAUDE.md the owner's instruction to use Ringo cannot start Ringo again either.
@@ -848,21 +859,27 @@ impl Session {
                     if prompt.trim() != "/compact" {
                         cmd.arg("--disable-slash-commands");
                     }
-                    match any_mcp {
-                        false => cmd.arg("--safe-mode"),
-                        // Safe mode would drop the one tool this turn is given with the rest (checked live, Claude
-                        // Code 2.1.322: the tool was not there). So what it drops is turned off piece by piece: no
-                        // CLAUDE.md or memory, no commands or skills (above), no main agent of the owner's, no hooks
-                        // (in the settings below), and no MCP server but the one given below. The owner's settings
-                        // files still load, as they do in safe mode: their deny rules, model and effort are theirs
-                        // to keep. Skipping those files (--setting-sources "") was 361 tokens leaner and dropped the
-                        // owner's own deny rules, so it was not taken. The owner's plugins are turned off by name in
-                        // the settings below; what is left over safe mode is their agent files.
-                        true => cmd
-                            .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
+                    if lean_hooked {
+                        cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
                             .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
-                            .args(["--agent", "claude", "--strict-mcp-config"]),
-                    };
+                            .args(["--setting-sources", "", "--agent", "claude", "--strict-mcp-config"]);
+                    } else {
+                        match any_mcp {
+                            false => cmd.arg("--safe-mode"),
+                            // Safe mode would drop the one tool this turn is given with the rest (checked live, Claude
+                            // Code 2.1.322: the tool was not there). So what it drops is turned off piece by piece: no
+                            // CLAUDE.md or memory, no commands or skills (above), no main agent of the owner's, no hooks
+                            // (in the settings below), and no MCP server but the one given below. The owner's settings
+                            // files still load, as they do in safe mode: their deny rules, model and effort are theirs
+                            // to keep. Skipping those files (--setting-sources "") was 361 tokens leaner and dropped the
+                            // owner's own deny rules, so it was not taken. The owner's plugins are turned off by name in
+                            // the settings below; what is left over safe mode is their agent files.
+                            true => cmd
+                                .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
+                                .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
+                                .args(["--agent", "claude", "--strict-mcp-config"]),
+                        };
+                    }
                 }
                 // Ask: Claude's default permission checks, every prompt sent to Ringo (`--permission-prompt-tool
                 // stdio`, the Agent SDK's own channel; `--permission-prompts host` alone denies). Auto: Claude's
@@ -926,26 +943,28 @@ impl Session {
                     }
                     let mut settings = serde_json::json!({"permissions": {"ask": ask},
                                                           "attribution": {"commit": "", "pr": ""}});
-                    // The only turns whose hooks run: every other one is in safe mode or has `disableAllHooks`.
-                    if !lean_asks
-                        && (spec.skills || connectors)
-                        && self.context_mode != context_policy::Mode::Off
+                    if lean_hooked {
+                        settings["enabledPlugins"] = self.no_plugins(cwd);
+                        compaction_hooks::merge_safe_user_claude_settings(&mut settings, &self.claude_settings(cwd));
+                    }
+                    if (full_env_turn || lean_hooked)
+                        && wants_hooks
                         && let Err(e) = compaction_hooks::add_claude_hooks(
                             &mut settings,
                             &self.asker,
                             &self.dir,
                             &self.jobs[id - 1].dir,
                             &self.repo,
-                            self.epoch_brief_enabled(spec.adapter),
-                            self.post_tool_fold,
+                            brief_hook,
+                            fold_hook,
                         )
                     {
                         self.jobs[id - 1].push_log(format!("long output is not folded: {e}"));
                     }
-                    if lean_asks {
+                    if lean_asks && !lean_hooked {
                         settings["disableAllHooks"] = true.into();
                         settings["enabledPlugins"] = self.no_plugins(cwd);
-                    } else if spec.skills || connectors {
+                    } else if full_env_turn {
                         // Without a terminal Claude Code starts the servers of a project's .mcp.json and asks nobody. Those
                         // start only with the owner's yes (`/mcp on`), and Ringo gives them to the turn itself.
                         match mcp_list::suggested_names(cwd) {
@@ -958,6 +977,21 @@ impl Session {
                                 ));
                             }
                         }
+                    }
+                    cmd.arg("--settings").arg(settings.to_string());
+                } else if lean_hooked {
+                    let mut settings = serde_json::json!({"enabledPlugins": self.no_plugins(cwd)});
+                    compaction_hooks::merge_safe_user_claude_settings(&mut settings, &self.claude_settings(cwd));
+                    if let Err(e) = compaction_hooks::add_claude_hooks(
+                        &mut settings,
+                        &self.asker,
+                        &self.dir,
+                        &self.jobs[id - 1].dir,
+                        &self.repo,
+                        brief_hook,
+                        fold_hook,
+                    ) {
+                        self.jobs[id - 1].push_log(format!("long output is not folded: {e}"));
                     }
                     cmd.arg("--settings").arg(settings.to_string());
                 } else if lean_asks {

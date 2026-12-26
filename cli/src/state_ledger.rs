@@ -240,6 +240,16 @@ impl StateLedger {
             .count()
     }
 
+    pub fn receipt_count(&self) -> usize {
+        let Ok(bytes) = fs::read(&self.receipts_path) else {
+            return 0;
+        };
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter(|line| serde_json::from_str::<CompactionInvariantReceipt>(line).is_ok())
+            .count()
+    }
+
     pub fn rollout_distillates(&self) -> &[(String, String, u32)] {
         &self.rollout_distillates
     }
