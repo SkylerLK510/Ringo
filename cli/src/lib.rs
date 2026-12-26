@@ -1777,12 +1777,17 @@ pub(crate) fn private_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Every entry of `<root>/cache_ttl.json`, whoever wrote it. A missing or corrupt file has none.
+/// Every entry of `<root>/cache_ttl.json`, whoever wrote it. A missing or corrupt file has none, and a corrupt entry
+/// does not lose the others.
 fn read_global_cache_ttl(root: &Path) -> std::io::Result<Vec<(String, context_policy::LearnedTtl)>> {
-    match fs::read(root.join(GLOBAL_CACHE_TTL)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        read => Ok(serde_json::from_slice(&read?).unwrap_or_default()),
-    }
+    let entries: Vec<serde_json::Value> = match fs::read(root.join(GLOBAL_CACHE_TTL)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        read => serde_json::from_slice(&read?).unwrap_or_default(),
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|e| serde_json::from_value(e).ok())
+        .collect())
 }
 
 /// The cache lives in `<root>/cache_ttl.json` that still hold here. A file that cannot be read has none, so that
@@ -12553,6 +12558,15 @@ sleep 10 & wait $!"#;
             let kept = read_global_cache_ttl(&state).unwrap();
             assert_eq!((kept.len(), kept[0].1.missed_s), (1, Some(900)), "{corrupt}");
         }
+
+        let good = serde_json::to_value(("claude", entry(600, 7, 60))).unwrap();
+        fs::write(&file, format!(r#"[["codex", {{"ttl_s": "long"}}], {good}]"#)).unwrap();
+        resumed_turn(&mut open(), agent, 900, 12_000, "m");
+        let kept = read_global_cache_ttl(&state).unwrap();
+        assert_eq!(
+            kept.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+            ["claude", "codex"]
+        );
 
         // two sessions that opened together each see one early miss: together that is two
         fs::remove_file(&file).unwrap();

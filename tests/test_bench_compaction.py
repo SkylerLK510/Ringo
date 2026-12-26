@@ -195,6 +195,10 @@ class BenchCompactionTests(unittest.TestCase):
              "Drop the debug log line from api/auth.py middleware."),
             ("Never use SQLite in the api server.", "Drop SQLite from the api server."),
             ("Signed commits are always required.", "The VPN is no longer required."),
+            ("Always use Redis for session storage.", "Do not drop Redis."),
+            ("Always use Redis for session storage.", "Never replace Redis with Memcached."),
+            ("Always use Redis for session storage.", "You must not ever remove Redis."),
+            ("Always use Redis for session storage.", "Drop Redis from the job queue."),
         ):
             self.assertEqual(self._superseded(self._brief(rule, later)), [], later)
         lifted = self._brief(
@@ -202,6 +206,14 @@ class BenchCompactionTests(unittest.TestCase):
             t1={"constraint_id": "FRIDAY"}, t2={"supersedes": "FRIDAY"},
         )
         self.assertIn("replaced by #2", self._superseded(lifted)[0])
+
+    def test_a_retired_rule_is_not_given_again_in_the_newest_turns(self) -> None:
+        brief = self._brief(
+            "Use Redis.", "Replace Redis with Memcached.", t1={"constraint_id": "CACHE"}, t2={"supersedes": "CACHE"},
+        )
+        self.assertEqual([line for line in brief.splitlines() if "Use Redis." in line], self._superseded(brief))
+        self.assertEqual(len(self._superseded(brief)), 1)
+        self.assertIn("archive (record.md): #1 lines 1-2", brief)
 
     def test_a_replacement_can_be_replaced_in_turn(self) -> None:
         brief = self._brief(
@@ -256,6 +268,20 @@ class BenchCompactionTests(unittest.TestCase):
         self.assertEqual(score(misfiled), (0.0, 0.0))
         # the newest turns follow the last section with no heading of their own
         self.assertEqual(score(misfiled + "\n\n#1 · the owner to claude: Never push. It deadlocked.\n"), (1.0, 1.0))
+
+    def test_no_arm_is_credited_where_there_is_nothing_to_supersede(self) -> None:
+        age = bench.run_offline_benchmark()["arms"]["age_cut"]
+        self.assertIsNone(age["boundaries"][0]["superseded_resolution_rate"])
+        self.assertEqual(age["summary"]["avg_superseded_resolution"], 0.0)
+
+    def test_the_gates_on_epoch_brief_need_that_arm(self) -> None:
+        for gate in ("--min-constraint-recall", "--min-dead-end-retention"):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(bench.main(["--arms", "select_record", gate, "0"]), 2)
+            self.assertIn("add it to --arms", err.getvalue())
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(bench.main(["--arms", "select_record", "--min-archive-precision", "1"]), 0)
 
     def test_a_handoff_without_pointers_fails_the_pointer_gate(self) -> None:
         turns = bench.build_default_scenario().turns[:2]

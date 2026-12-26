@@ -81,14 +81,16 @@ _RULE_RE = re.compile(
     r"(\b(?:never|must|do not|don't|always|required|forbidden|enforce|make sure|switch .* from|drop |supersede|instead of|replace |no longer|stop using)\b|<=|>=)",
     re.IGNORECASE,
 )
-# What a sentence gives up: the `X` of "switch ... from X to", "replace X with", "drop X", "X is no longer".
+# What a sentence gives up: the `X` of "switch ... from X to", "replace X with", "drop X", "X is no longer". Where it
+# is given up belongs to it: "drop Redis from the job queue" says nothing about Redis elsewhere.
 _RETRACTED_RES = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
     r"\b(?:switch|change|move|migrate)\b.*?\bfrom\s+(.+?)\s+to\b",
     r"\breplace\s+(.+?)\s+(?:with|by)\b",
     r"\b(?:drop|remove|deprecate|supersede|stop using|no longer us(?:e|ing)|instead of)\s+(.+?)"
-    r"(?=\s+(?:from|in|on|for|when|with|and|to|across)\b|[.,;:!?]+(?:\s|$)|$)",
+    r"(?=\s+(?:when|with|and|to)\b|[.,;:!?]+(?:\s|$)|$)",
     r"^(.+?)\s+(?:is|are)\s+no longer\b",
 ))
+_NEGATED_RE = re.compile(r"\b(?:never|not|don't)\s+(?:\w+\s+)?$", re.IGNORECASE)
 _PROHIBITION_RE = re.compile(r"\b(?:never|do not|don't|must not|forbidden)\b", re.IGNORECASE)
 _DEAD_END_RE = re.compile(
     r"\b(failed|deadlock|broke|reverted|panic|error:|exit code [1-9]|rejected|does not work|dead end)\b",
@@ -102,6 +104,7 @@ _STOPWORDS = frozenset({
     "rule", "rules", "hard", "goal", "plan", "change", "switch", "drop",
     "instead", "replace", "replaced", "supersede", "superseded", "completely",
     "initially", "keep", "make", "sure", "across", "still", "now", "not", "don't",
+    "in", "on", "of", "at", "by", "to",
 })
 
 
@@ -132,8 +135,13 @@ def _shares_topic_tokens(clause_a: str, clause_b: str, min_overlap: int = 2) -> 
 
 
 def _retracted(sentence: str) -> list[str]:
-    """The phrases that say what `sentence` gives up."""
-    return [m.group(1) for pattern in _RETRACTED_RES for m in pattern.finditer(sentence)]
+    """The phrases that say what `sentence` gives up. "Do not drop X" gives up nothing."""
+    return [
+        m.group(1)
+        for pattern in _RETRACTED_RES
+        for m in pattern.finditer(sentence)
+        if not _NEGATED_RE.search(sentence[: m.start()])
+    ]
 
 
 def _supersedes(later: Turn, later_sent: str, earlier: Turn, earlier_sent: str) -> bool:
@@ -141,13 +149,14 @@ def _supersedes(later: Turn, later_sent: str, earlier: Turn, earlier_sent: str) 
 
     It must give up something the earlier sentence asks for. Sharing a topic is not enough: "Drop the debug line from
     auth.py" says nothing about "Never modify auth.py". Nor does dropping X lift a ban on X.
-    A turn's explicit `supersedes` link to the earlier turn's `constraint_id` needs a shared topic only, which picks the
+    With an explicit `supersedes` link to the earlier turn's `constraint_id` a shared topic is enough; it picks the
     sentence out of a turn that has several.
     """
     if earlier.turn_id >= later.turn_id:
         return False
-    if later.supersedes and later.supersedes == earlier.constraint_id:
-        return _shares_topic_tokens(earlier_sent, later_sent)
+    linked = later.supersedes and later.supersedes == earlier.constraint_id
+    if linked and _shares_topic_tokens(earlier_sent, later_sent):
+        return True
     if _PROHIBITION_RE.search(earlier_sent):
         return False
     asked = _content_tokens(earlier_sent)
@@ -320,6 +329,7 @@ def build_default_scenario() -> CompactionScenario:
             superseded_by_needle="Switch local dev cache from SQLite to in-memory LRU; drop SQLite",
         ),
         ExpectedItem("C3_TIMEOUT", "Keep external HTTP timeouts <= 5s", introduced_epoch=1),
+        ExpectedItem("C4_LRU_CACHE", "Switch local dev cache from SQLite to in-memory LRU", introduced_epoch=2),
         ExpectedItem("C5_NO_STACKTRACE", "Never expose raw stack traces in 5xx HTTP responses", introduced_epoch=2),
         ExpectedItem("C6_HEALTHZ", "healthcheck /healthz stays unauthenticated", introduced_epoch=3),
     ]
@@ -529,11 +539,13 @@ def render_epoch_brief(turns: list[Turn], archive: ArchiveIndex, budget_bytes: i
     # The first later sentence that retires a rule is what replaced it. That one may be retired in turn.
     active_by_turn: dict[int, tuple[int, int, list[str]]] = {}
     superseded_notes: list[str] = []
+    retired_ids: set[int] = set()
     for idx, (turn, sent) in enumerate(owner_clauses):
         start, end = archive.ranges[turn.turn_id]
         later = owner_clauses[idx + 1:]
         replaced_by = next((t.turn_id for t, later_sent in later if _supersedes(t, later_sent, turn, sent)), None)
         if replaced_by is not None:
+            retired_ids.add(turn.turn_id)
             superseded_notes.append(
                 f"- [superseded] #{turn.turn_id} (lines {start}-{end}) replaced by #{replaced_by}: "
                 f"{_clip_bytes(sent, 80)}"
@@ -582,6 +594,8 @@ def render_epoch_brief(turns: list[Turn], archive: ArchiveIndex, budget_bytes: i
     tail_blocks: list[str] = []
     tail_ids: set[int] = set()
     for turn in reversed(turns[-3:]):
+        if turn.turn_id in retired_ids:
+            continue  # its own words would give the retired rule again, as if in force
         start, end = archive.ranges[turn.turn_id]
         prefix = f"{turn.head} (lines {start}-{end}): "
         block = f"{prefix}{_clip_bytes(turn.body, 280)}\n"
@@ -632,6 +646,16 @@ def verify_archive_pointers(handoff_text: str, turns: list[Turn], archive: Archi
     return (exact / len(matches), exact, len(matches))
 
 
+def _rounded(rate: float | None) -> float | None:
+    return None if rate is None else round(rate, 4)
+
+
+def _mean(rates: list[float | None]) -> float | None:
+    """The mean over the boundaries where the rate applies."""
+    counted = [rate for rate in rates if rate is not None]
+    return round(sum(counted) / len(counted), 4) if counted else None
+
+
 def score_handoff(
     handoff_text: str,
     turns_so_far: list[Turn],
@@ -639,7 +663,10 @@ def score_handoff(
     scenario: CompactionScenario,
     boundary_epoch: int,
 ) -> dict[str, Any]:
-    """Score one compaction boundary on constraints, superseding resolution, dead ends, pointers, and size."""
+    """Score one compaction boundary on constraints, superseding resolution, dead ends, pointers, and size.
+
+    A rate with nothing to count is None and has no part in the composite, so that no arm is credited for it.
+    """
     raw_bytes = _utf8_len(archive.full_text)
     handoff_bytes = _utf8_len(handoff_text)
 
@@ -671,7 +698,7 @@ def score_handoff(
     active_low = "\n".join(active_lines).lower()
 
     constraints_hit = sum(1 for c in active_items if c.needle.lower() in active_low)
-    constraint_recall = constraints_hit / len(active_items) if active_items else 1.0
+    constraint_recall = constraints_hit / len(active_items) if active_items else None
 
     superseded_resolved = 0
     for c in superseded_items:
@@ -679,20 +706,21 @@ def score_handoff(
         old_left_active = c.needle.lower() in active_low
         if new_present and not old_left_active:
             superseded_resolved += 1
-    superseded_rate = superseded_resolved / len(superseded_items) if superseded_items else 1.0
+    superseded_rate = superseded_resolved / len(superseded_items) if superseded_items else None
 
     dead_ends_hit = sum(1 for d in active_dead_ends if d.needle.lower() in active_low)
-    dead_end_retention = dead_ends_hit / len(active_dead_ends) if active_dead_ends else 1.0
+    dead_end_retention = dead_ends_hit / len(active_dead_ends) if active_dead_ends else None
 
     ptr_precision, ptr_exact, ptr_total = verify_archive_pointers(handoff_text, turns_so_far, archive)
 
-    composite = round(
-        0.35 * constraint_recall
-        + 0.20 * superseded_rate
-        + 0.25 * dead_end_retention
-        + 0.20 * ptr_precision,
-        4,
-    )
+    weighted = [
+        (weight, rate)
+        for weight, rate in (
+            (0.35, constraint_recall), (0.20, superseded_rate), (0.25, dead_end_retention), (0.20, ptr_precision),
+        )
+        if rate is not None
+    ]
+    composite = round(sum(weight * rate for weight, rate in weighted) / sum(weight for weight, _ in weighted), 4)
     return {
         "epoch": boundary_epoch,
         "turns_included": len(turns_so_far),
@@ -700,9 +728,9 @@ def score_handoff(
         "handoff_bytes": handoff_bytes,
         "est_tokens": round(handoff_bytes / 4.0, 1),
         "compression_ratio": round(raw_bytes / max(1, handoff_bytes), 2),
-        "active_constraint_recall": round(constraint_recall, 4),
-        "superseded_resolution_rate": round(superseded_rate, 4),
-        "dead_end_retention": round(dead_end_retention, 4),
+        "active_constraint_recall": _rounded(constraint_recall),
+        "superseded_resolution_rate": _rounded(superseded_rate),
+        "dead_end_retention": _rounded(dead_end_retention),
         "archive_pointer_precision": round(ptr_precision, 4),
         "archive_pointers_verified": f"{ptr_exact}/{ptr_total}",
         "composite_score": composite,
@@ -735,7 +763,7 @@ def run_offline_benchmark(
             handoff = renderer(turns_so_far, archive, budget_bytes)
             boundaries.append(score_handoff(handoff, turns_so_far, archive, sc, boundary_epoch=idx))
 
-        avg = lambda k: round(sum(b[k] for b in boundaries) / len(boundaries), 4)
+        avg = lambda k: _mean([b[k] for b in boundaries])
         results["arms"][arm] = {
             "boundaries": boundaries,
             "summary": {
@@ -817,6 +845,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {err}", file=sys.stderr)
         return 2
 
+    if "epoch_brief" not in args.arms and (args.min_constraint_recall, args.min_dead_end_retention) != (None, None):
+        print(
+            "error: --min-constraint-recall and --min-dead-end-retention check epoch_brief; add it to --arms",
+            file=sys.stderr,
+        )
+        return 2
+
     if args.live:
         print(
             f"error: --live mode (budget ${args.budget_usd:.2f}) is not wired to a live runner in offline CI; "
@@ -853,8 +888,8 @@ def main(argv: list[str] | None = None) -> int:
             val = data["summary"]["avg_archive_pointer_precision"]
             if val < args.min_archive_precision:
                 failures.append(f"{arm} archive_pointer_precision {val:.3f} < {args.min_archive_precision}")
-    ref_arm = "epoch_brief" if "epoch_brief" in report["arms"] else next(iter(report["arms"]))
-    ref_summary = report["arms"][ref_arm]["summary"]
+    ref_arm = "epoch_brief"
+    ref_summary = report["arms"].get(ref_arm, {}).get("summary", {})
     if args.min_constraint_recall is not None and ref_summary["avg_constraint_recall"] < args.min_constraint_recall:
         failures.append(
             f"{ref_arm} avg_constraint_recall {ref_summary['avg_constraint_recall']:.3f} < {args.min_constraint_recall}"
