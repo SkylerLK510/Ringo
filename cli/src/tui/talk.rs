@@ -52,6 +52,7 @@ pub(super) enum TalkStep {
 /// The agents' talk under way (`/discuss`): they take turns in the conversation they share, each
 /// answering what the others said, until none has more to add or each has spoken `TALK_ROUNDS`
 /// times.
+#[derive(Clone)]
 pub(super) struct Talk {
     pub(super) order: Vec<Agent>,
     /// Whose turn runs now (in `order`), and its job (0 when restored paused before resuming).

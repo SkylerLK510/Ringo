@@ -427,6 +427,7 @@ impl QuestionCard {
     pub fn cancel_or_decline(&mut self) -> CardOutcome {
         if self.typing_other && !self.question().options.is_empty() {
             self.typing_other = false;
+            self.other_text[self.current].clear(); // else it would go along as an answer
             return CardOutcome::Pending;
         }
         CardOutcome::Decline
@@ -670,6 +671,15 @@ mod tests {
             multi: false,
             allow_other: true,
         }]);
+        // text put away with Esc is no answer, also beside a choice
+        card2.questions[0].multi = true;
+        card2.toggle_current();
+        card2.move_cursor(1);
+        assert_eq!(card2.confirm(), CardOutcome::Pending);
+        card2.push_other_char('x');
+        assert_eq!(card2.cancel_or_decline(), CardOutcome::Pending);
+        card2.move_cursor(-1);
+        assert_eq!(card2.confirm(), CardOutcome::Submit(vec![vec!["Yes".into()]]));
         assert_eq!(card2.cancel_or_decline(), CardOutcome::Decline);
     }
 }

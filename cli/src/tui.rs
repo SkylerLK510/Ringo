@@ -1271,6 +1271,8 @@ enum PendingConfirm {
         agent: Agent,
         digest: String,
         changed: Vec<String>,
+        /// What the yes is to: `plan::BuildCheck`'s `seen`.
+        seen: String,
         again: bool,
     },
 }
@@ -2861,33 +2863,17 @@ impl App {
                     return Ok(Some("  the paused talk was stopped".into()));
                 }
                 if named.is_empty() && topic.is_empty() {
-                    let mut talk = self.talking.take().expect("checked is_some");
+                    // on a copy: the saved talk keeps its speaker and the owner's lines until a turn has started
+                    let mut talk = talk.clone();
                     let was_interrupted = talk.was_running;
-                    let (next, prompt, owner_words, owner_spoke) = match talk.prepare_resume() {
-                        Ok(step) => step,
-                        Err(e) => {
-                            self.talking = Some(talk);
-                            return Err(e);
-                        }
-                    };
+                    let (next, prompt, owner_words, owner_spoke) = talk.prepare_resume()?;
                     if self.must_wait(next) {
-                        talk.paused = true;
-                        talk.was_running = was_interrupted;
-                        self.talking = Some(talk);
                         return Err(format!(
                             "{} is at work here: the talk can go on when its turn ends (Esc stops it)",
                             next.name()
                         ));
                     }
-                    let id = match self.talk_turn(next, &prompt, owner_words) {
-                        Ok(id) => id,
-                        Err(e) => {
-                            talk.paused = true;
-                            talk.was_running = was_interrupted;
-                            self.talking = Some(talk);
-                            return Err(e);
-                        }
-                    };
+                    let id = self.talk_turn(next, &prompt, owner_words)?;
                     if was_interrupted {
                         talk.record_resumed_interrupted(id, owner_spoke);
                     } else {
@@ -2974,7 +2960,18 @@ impl App {
             return;
         };
         let t = self.theme;
-        let tokens: u64 = talk.jobs.iter().map(|id| self.s.jobs[id - 1].tokens_so_far()).sum();
+        let taken: Vec<&ringo_cli::Job> = talk.jobs.iter().map(|id| &self.s.jobs[id - 1]).collect();
+        let tokens: u64 = taken.iter().map(|j| j.tokens_so_far()).sum();
+        let used = match (taken.iter().any(|j| j.tokens_unknown()), tokens) {
+            (true, 0) => "unknown tokens".to_string(),
+            (true, n) => format!("{} tokens, and some unknown", fmt_tokens(n)),
+            (false, n) => format!("{} tokens", fmt_tokens(n)),
+        };
+        // the turns before a restart are counted, and what they used is not at hand
+        let used = match talk.count > taken.len() {
+            true => format!("{used} since the restart"),
+            false => used,
+        };
         let turns = match talk.count {
             1 => "1 turn".to_string(),
             n => format!("{n} turns"),
@@ -2987,9 +2984,8 @@ impl App {
                 Span::styled(format!("the talk is over: {why}"), t.ok),
                 Span::styled(
                     format!(
-                        " · {turns} · {} · {} tokens · /discuss goes on with it",
-                        fmt_age(Duration::from_secs(talk.elapsed_secs())),
-                        fmt_tokens(tokens)
+                        " · {turns} · {} · {used} · /discuss goes on with it",
+                        fmt_age(Duration::from_secs(talk.elapsed_secs()))
                     ),
                     t.dim,
                 ),
@@ -6431,7 +6427,9 @@ impl App {
                 );
                 self.say(format!("  re-running failed jobs for PR #{pr_number}..."));
             }
-            PendingConfirm::PlanBuild { agent, digest, .. } => self.finish_plan_build(agent, true, Some(&digest)),
+            PendingConfirm::PlanBuild {
+                agent, digest, seen, ..
+            } => self.finish_plan_build(agent, Some(&seen), Some(&digest)),
         }
     }
 
@@ -6448,7 +6446,7 @@ impl App {
         let paths = self.s.plan_paths()?;
         match cmd {
             PlanCmd::Show => {
-                let Some(loaded) = plan::load_plan(&paths)? else {
+                let Some(loaded) = plan::show_plan(&paths, &self.s.repo)? else {
                     return Ok(Some("  no open plan; /plan TEXT creates one".into()));
                 };
                 self.plan_shown_digest = Some(loaded.meta.digest.clone());
@@ -6524,13 +6522,13 @@ impl App {
                 if self.s.mode == Mode::Read {
                     return Err("read mode: cannot build a plan without leaving read mode".into());
                 }
-                self.finish_plan_build(agent, false, None);
+                self.finish_plan_build(agent, None, None);
                 Ok(None)
             }
         }
     }
 
-    fn finish_plan_build(&mut self, agent: Agent, confirmed: bool, expected_digest: Option<&str>) {
+    fn finish_plan_build(&mut self, agent: Agent, confirmed: Option<&str>, expected_digest: Option<&str>) {
         use ringo_cli::plan::{self, BuildCheck};
         let paths = match self.s.plan_paths() {
             Ok(p) => p,
@@ -6554,7 +6552,12 @@ impl App {
                 self.read_from(at);
                 self.say("  the plan changed since it was shown (or was not shown yet); review it above and run /plan build again");
             }
-            Ok(BuildCheck::AlreadyApproved { by, changed, digest }) => {
+            Ok(BuildCheck::AlreadyApproved {
+                by,
+                changed,
+                digest,
+                seen,
+            }) => {
                 let here = by == self.s.dir.to_string_lossy();
                 self.say(format!(
                     "  this plan was approved before, {}",
@@ -6568,10 +6571,13 @@ impl App {
                     agent,
                     digest,
                     changed,
+                    seen,
                     again: true,
                 });
             }
-            Ok(BuildCheck::ProjectChanged { changed, digest, .. }) => {
+            Ok(BuildCheck::ProjectChanged {
+                changed, digest, seen, ..
+            }) => {
                 self.say(format!(
                     "  project files in the plan changed since it was written: {}",
                     changed.join(", ")
@@ -6580,6 +6586,7 @@ impl App {
                     agent,
                     digest,
                     changed,
+                    seen,
                     again: false,
                 });
             }
@@ -8688,6 +8695,9 @@ pub fn run(start: Start) -> ExitCode {
                     }
                 }
             }
+            if let Some(anew) = app.s.renumbered_turns() {
+                app.say(format!("  turns have new numbers for /fork: {anew}"));
+            }
             for warning in std::mem::take(&mut app.s.restored_warnings) {
                 app.say(format!("  {warning}"));
             }
@@ -10559,6 +10569,33 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
     }
 
     #[cfg(unix)]
+    #[test]
+    fn a_talk_that_cannot_go_on_yet_keeps_its_speaker_and_the_owners_line() {
+        let mut a = app(&["claude", "codex"]);
+        let kept = ringo_cli::KeptTalk {
+            order: vec!["claude".into(), "codex".into()],
+            at: 0,
+            job: 1,
+            count: 1,
+            limit: 4,
+            passes: 0,
+            said: vec!["keep the old tests".into()],
+            was_running: false,
+            elapsed_secs: 0,
+        };
+        a.talking = Some(Talk::from_kept(&kept).unwrap());
+        a.s.max_jobs = 0;
+        for _ in 0..2 {
+            assert!(
+                a.discuss(vec![], String::new())
+                    .unwrap_err()
+                    .contains("codex is at work")
+            );
+            let talk = a.talking.as_ref().unwrap();
+            assert!(talk.paused && talk.at == 0 && talk.said == ["keep the old tests"]);
+        }
+    }
+
     #[test]
     fn the_agents_talk_a_topic_over_among_themselves() {
         let mut a = app(&["claude", "codex", "grok"]);
@@ -14662,6 +14699,7 @@ echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
             agent: a.main,
             digest: "d".into(),
             changed: Vec::new(),
+            seen: String::new(),
             again: true,
         });
         let (title, rows) = a.prompt_lines(80).unwrap();

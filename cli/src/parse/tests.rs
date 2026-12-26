@@ -236,8 +236,22 @@ fn codex_turn() {
 /// What the owner is shown of a Codex approval, and what is declined because it cannot be shown whole.
 #[test]
 fn codex_approvals_show_what_they_let_through() {
-    let mut p = Parser::new(Style::Codex).with_codex_approvals(true);
+    // each request is of the turn at work, unless it says otherwise
+    let started = || {
+        let mut p = Parser::new(Style::Codex).with_codex_approvals(true);
+        p.line(r#"{"id":2,"result":{"thread":{"id":"t"}}}"#);
+        p.line(r#"{"id":3,"result":{"turn":{"id":"u"}}}"#);
+        p.take_writes();
+        p
+    };
+    let of_turn = |params: serde_json::Value| {
+        let mut all = serde_json::json!({"threadId": "t", "turnId": "u"});
+        all.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+        all
+    };
+    let mut p = started();
     let mut ask = |method: &str, params: serde_json::Value| {
+        let params = of_turn(params);
         let line = serde_json::json!({"id": 5, "method": format!("item/{method}/requestApproval"), "params": params});
         let asked = p.line(&line.to_string()).into_iter().find_map(|n| match n {
             Note::Permission(p) => Some((p.what, p.rule, p.files)),
@@ -296,12 +310,21 @@ fn codex_approvals_show_what_they_let_through() {
         assert_eq!(ask(run, command(unknown.clone())), None, "{unknown}");
     }
     assert_eq!(ask(run, serde_json::json!({"itemId": "c"})), None);
+    for other in [
+        serde_json::json!({"threadId": "another"}),
+        serde_json::json!({"turnId": "another"}),
+        serde_json::json!({"threadId": null}),
+        serde_json::json!({"turnId": null}),
+    ] {
+        assert_eq!(ask(run, command(other.clone())), None, "{other}");
+    }
 
-    let mut p = Parser::new(Style::Codex).with_codex_approvals(true);
+    let mut p = started();
     let mut change = |changes: serde_json::Value| {
         let item = serde_json::json!({"id": "f", "type": "fileChange", "changes": changes});
         p.line(&serde_json::json!({"method": "item/started", "params": {"item": item}}).to_string());
-        let ask = serde_json::json!({"id": 6, "method": "item/fileChange/requestApproval", "params": {"itemId": "f"}});
+        let ask = serde_json::json!({"id": 6, "method": "item/fileChange/requestApproval",
+                                    "params": of_turn(serde_json::json!({"itemId": "f"}))});
         let asked = p.line(&ask.to_string()).into_iter().find_map(|n| match n {
             Note::Permission(p) => Some((p.what, p.rule, p.files.join(" "))),
             _ => None,
@@ -328,6 +351,19 @@ fn codex_approvals_show_what_they_let_through() {
         None
     );
     assert_eq!(change(serde_json::json!([update("a.rs", 7.into())])), None);
+    // a yes to edit a file for the session is none to delete it
+    let of_kind = |kind: serde_json::Value| serde_json::json!([{"path": "a.rs", "diff": "", "kind": kind}]);
+    assert_eq!(
+        change(of_kind(serde_json::json!({"type": "delete"}))),
+        Some(("Edit delete a.rs".into(), String::new(), "a.rs".into()))
+    );
+    for unclear in [serde_json::Value::Null, serde_json::json!({"type": "chmod"}), 1.into()] {
+        assert_eq!(change(of_kind(unclear.clone())), None, "{unclear}");
+    }
+    assert_eq!(
+        change(serde_json::json!([{"path": "a.rs", "kind": {"type": "update"}}])),
+        None
+    );
 }
 
 /// The request as codex-cli 0.179.0 sends it with `mcp_elicitations` granted (its description field left out).

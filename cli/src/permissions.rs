@@ -126,15 +126,19 @@ pub(crate) fn without_command_paths(command: &str) -> String {
     out
 }
 
-/// The command with its quotes read as spaces and its paths cut (`without_command_paths`), so what a shell is handed
-/// as one word (`zsh -lc 'sudo ls'`, `bash -c "git push -f"`) is seen by the always-ask rules as the command it is.
+/// The command as the always-ask rules read it beside how it is written, each time with its paths cut
+/// (`without_command_paths`): with its quotes as spaces, so what a shell is handed as one word (`zsh -lc 'sudo ls'`) is
+/// seen as the command it is, and with its quotes left out, as a shell joins what they part (`su'do' ls`, `pu\sh`).
 /// Only for matching, as above.
-fn without_quotes(command: &str) -> String {
-    let open: String = command
-        .chars()
-        .map(|c| if matches!(c, '\'' | '"' | '\\') { ' ' } else { c })
-        .collect();
-    without_command_paths(&open)
+fn as_a_shell_reads(command: &str) -> [String; 3] {
+    let quote = |c: char| matches!(c, '\'' | '"' | '\\');
+    let open: String = command.chars().map(|c| if quote(c) { ' ' } else { c }).collect();
+    let joined: String = command.replace("\\\n", "").chars().filter(|c| !quote(*c)).collect();
+    [
+        without_command_paths(command),
+        without_command_paths(&open),
+        without_command_paths(&joined),
+    ]
 }
 
 /// Whether a shell line runs a `git push` that can overwrite or delete what is on the remote, wherever the flag
@@ -236,19 +240,19 @@ pub fn always_asks(rules: &[String], p: &Permission) -> bool {
     let command = (p.tool == "Bash")
         .then(|| p.input.get("command").and_then(|c| c.as_str()))
         .flatten();
-    // the same action, read with its paths cut and with its quotes open
-    let mut read_as: Vec<Permission> = Vec::new();
-    if let Some(command) = command {
-        for other in [without_command_paths(command), without_quotes(command)] {
-            if other != command {
-                let mut q = p.clone();
-                q.input["command"] = serde_json::Value::String(other);
-                read_as.push(q);
-            }
-        }
-    }
+    let readings = command.map(as_a_shell_reads).unwrap_or_default();
+    let read_as: Vec<Permission> = readings
+        .iter()
+        .filter(|other| command.is_some_and(|c| c != other.as_str()))
+        .map(|other| {
+            let mut q = p.clone();
+            q.input["command"] = other.as_str().into();
+            q
+        })
+        .collect();
     rules
         .iter()
         .any(|rule| rule_covers(rule, p) || read_as.iter().any(|q| rule_covers(rule, q)))
-        || command.is_some_and(|c| rewrites_remote(c) || rewrites_remote(&without_quotes(c)))
+        || command.is_some_and(rewrites_remote)
+        || readings.iter().any(|c| rewrites_remote(c))
 }

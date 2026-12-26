@@ -161,12 +161,22 @@ fn file_approval(id: &Value, params: &Value, changes: &[Value]) -> Result<Permis
     }
     let mut files = Vec::new();
     let mut lines = Vec::new();
+    let mut deletes = false;
     for c in changes {
         let path = s(c, "path").trim();
         if path.is_empty() {
             return Err("declined codex file change approval: a change names no file".into());
         }
-        let kind = c.pointer("/kind/type").and_then(Value::as_str).unwrap_or("update");
+        let kind = match c.pointer("/kind/type").and_then(Value::as_str) {
+            Some(kind @ ("add" | "delete" | "update")) if c.get("diff").is_some_and(Value::is_string) => kind,
+            _ => {
+                return Err(format!(
+                    "declined codex file change approval: it does not say what happens to {}",
+                    short(path, 80)
+                ));
+            }
+        };
+        deletes |= kind == "delete";
         files.push(path.to_string());
         match c.pointer("/kind/move_path") {
             None | Some(Value::Null) => lines.push(format!("{kind} {path}")),
@@ -186,8 +196,9 @@ fn file_approval(id: &Value, params: &Value, changes: &[Value]) -> Result<Permis
     if !reason.is_empty() {
         what.push_str(&format!("\nreason: {reason}"));
     }
-    // Single-file edits can be allowed for this session inside Ringo's own list; multi-file bundles ask each time.
-    let rule = if files.len() == 1 {
+    // Single-file edits can be allowed for this session inside Ringo's own list; multi-file bundles ask each time, and
+    // so does a deletion, which a yes to edit the file does not cover.
+    let rule = if files.len() == 1 && !deletes {
         format!("Edit({})", files[0])
     } else {
         String::new()
@@ -205,6 +216,16 @@ fn file_approval(id: &Value, params: &Value, changes: &[Value]) -> Result<Permis
 }
 
 impl Parser {
+    /// Why an approval is not this turn's to answer: it names another conversation or turn, or none.
+    fn codex_not_this_turns(&self, params: &Value) -> Option<String> {
+        let (thread, turn) = (s(params, "threadId"), s(params, "turnId"));
+        let ours = !thread.is_empty()
+            && !turn.is_empty()
+            && thread == self.codex.thread
+            && (self.codex.turn_id.is_empty() || turn == self.codex.turn_id);
+        (!ours).then(|| "declined a codex approval that is not this turn's".to_string())
+    }
+
     /// `codex app-server` messages (JSON-RPC over stdio): the answers to Ringo's requests (1 initialize, 2 the
     /// thread, 3 the turn), the thread's notifications, and requests of the server's own. A tool call that needs a yes
     /// goes to the owner (`tool_approval`); any other request is refused at once, so the turn never waits on it.
@@ -244,6 +265,13 @@ impl Parser {
                             vec![Note::Log(format!("refused codex's requestUserInput: {why}"))]
                         }
                     };
+                }
+                if let "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" = method
+                    && let Some(why) = self.codex_not_this_turns(params)
+                {
+                    self.writes
+                        .push(serde_json::json!({"id": id, "result": {"decision": "decline"}}).to_string());
+                    return vec![Note::Log(why)];
                 }
                 if method == "item/commandExecution/requestApproval" {
                     if !self.codex.approvals_enabled {

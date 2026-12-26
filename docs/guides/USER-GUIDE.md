@@ -356,7 +356,7 @@ Agree on a plan before changing files, or take a conversation in another directi
   `/plan build`, and building asks first if files named in the plan changed since it was written, or if it was approved before.
 - Forking keeps the first conversation intact for `ringo --resume` and never rolls back files (`/undo` goes back in
   files). Session approvals, plan approvals, active talks, queued lines and copies waiting to be applied do not come
-  along.
+  along. A plan comes along as a draft; a task's plan stays the task's, shared by every shell that selects it.
 
 ## Keep a task
 

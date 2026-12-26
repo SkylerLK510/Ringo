@@ -60,8 +60,10 @@ In ask mode, start the thread with `approvalPolicy: "on-request"` and serve `ite
 - Auto mode keeps Codex's own reviewer. Read mode keeps `never`.
 - Codex's sandbox stays on. A yes covers one action outside it.
 - Codex sends a command as `/bin/zsh -lc 'sudo ls'`. The always-ask rules read what is inside the quotes, for every agent.
-- An approval for a host, or for typing into a program that runs, says so and has no "for this session". One of a kind
-  that Ringo does not know, or that leaves out a file or a host, is declined.
+- An approval for a host, for typing into a program that runs, or for deleting a file says so and has no "for this
+  session". One of a kind that Ringo does not know, that leaves out a file or a host, or that names another thread or
+  turn is declined.
+- Codex 0.180.0 may let its own reviewer answer unless told otherwise, so ask mode also sends `approvalsReviewer: "user"`.
 - Check whether a turn that waits a long time keeps its connection. This has not been tried.
 
 ## Pull request 3.4: plan, approve, build
@@ -76,7 +78,8 @@ In ask mode, start the thread with `approvalPolicy: "on-request"` and serve `ite
 | `/plan drop` | Puts it away |
 
 - The plan is a file in Ringo's state, not in the project. When a task is selected it belongs to that task.
-- Approval holds the digest of the text that was on screen. If the text changed since, show it again.
+- Approval holds the digest of the text that was on screen. If the text changed since, show it again. A yes to a warning
+  covers what the warning named, not what changed after it.
 - Building uses the session's mode and never raises it. In read mode, say so and start nothing.
 - If the project changed since the plan was written, name the files of the plan that changed, and ask. A plan that was
   approved before can be built again, after a yes: a build can fail half way.
@@ -101,7 +104,10 @@ the input. The first conversation is kept and is in `ringo --resume`.
   goes back in files.
 - Do not count tokens twice. Codex reports a thread's total so far, so the fork must start from the total at the fork
   (`usage_so_far` in `cli/src/lib.rs`). When that is not known, the first turn is unknown, not zero.
-- Approvals given "for this session", a plan's approval and queued lines do not come along.
+- Approvals given "for this session", a plan's approval and queued lines do not come along. A plan of no task's comes
+  along as a draft. A plan of a task's is the task's: every shell that selects the task sees the same one, a fork too, and
+  building it a second time asks first.
+- Turns are numbered again after a restart. When that changes a number, the shell says which became which.
 - A failed fork leaves the first conversation in use.
 - Copies that wait to be applied stay with the first conversation, and the shell names them. A fork is refused while a
   yes or no, a check, a git command or a background command of the conversation is open: they name its jobs by number.

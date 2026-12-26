@@ -736,6 +736,10 @@ impl Session {
                                                     "approvalPolicy": if auto || ask_codex { "on-request" } else { "never" }});
                 if auto {
                     thread["approvalsReviewer"] = "auto_review".into();
+                } else if ask_codex || judged {
+                    // named, or Codex lets a model of its own answer where it sees fit, and a resumed thread keeps
+                    // the one of an earlier turn in auto mode
+                    thread["approvalsReviewer"] = "user".into();
                 }
                 if judged {
                     // Of all Codex may ask for, only a tool call reaches Ringo; the rest is refused as with "never".

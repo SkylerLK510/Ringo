@@ -365,7 +365,7 @@ printf '%s\n' '{"method":"turn/completed","params":{"turn":{"id":"turn-a","statu
     let thread_req: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(format!("{}.thread", codex.display())).unwrap()).unwrap();
     assert_eq!(thread_req["params"]["approvalPolicy"], "on-request");
-    assert!(thread_req["params"].get("approvalsReviewer").is_none());
+    assert_eq!(thread_req["params"]["approvalsReviewer"], "user");
 
     let answers = read_json_lines(&PathBuf::from(format!("{}.answers", codex.display())));
     assert_eq!(answers.len(), 8, "{answers:?}");
@@ -414,16 +414,21 @@ if echo "$req" | grep -q '"method":"thread/fork"'; then
     printf '%s\n' '{"id":2,"error":{"code":-32000,"message":"simulated fork failure"}}'
     exit 0
   fi
-  printf '%s\n' '{"id":2,"result":{"thread":{"id":"t-forked"}}}'
+  # a fork of a fork is a thread of its own; t-orig with .same_thread stands for a Codex that gives back the first
+  made=t-forked
+  echo "$req" | grep -q '"threadId":"t-forked"' && made=t-forked-2
+  [ -f "$0.same_thread" ] && made=t-orig
+  printf '%s\n' "{\"id\":2,\"result\":{\"thread\":{\"id\":\"$made\"}}}"
   exit 0
 fi
 printf '%s\n' '{"id":1,"result":{"userAgent":"codex_cli_rs/0.179.0 (macOS)"}}'
-if echo "$req" | grep -q 't-forked'; then
-  printf '%s\n' '{"id":2,"result":{"thread":{"id":"t-forked"},"model":"gpt-5"}}'
+t=$(echo "$req" | grep -o 't-forked-*2*' | head -n 1)
+if [ -n "$t" ]; then
+  printf '%s\n' "{\"id\":2,\"result\":{\"thread\":{\"id\":\"$t\"},\"model\":\"gpt-5\"}}"
   IFS= read -r turn_req
   printf '%s\n' "$turn_req" > "$0.forked_turn"
   printf '%s\n' '{"id":3,"result":{"turn":{"id":"turn-f1"}}}'
-  printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"threadId":"t-forked","turnId":"turn-f1","tokenUsage":{"total":{"inputTokens":37000,"cachedInputTokens":0,"outputTokens":0},"last":{"inputTokens":12000,"outputTokens":0}}}}'
+  printf '%s\n' '{"method":"thread/tokenUsage/updated","params":{"threadId":"'"$t"'","turnId":"turn-f1","tokenUsage":{"total":{"inputTokens":37000,"cachedInputTokens":0,"outputTokens":0},"last":{"inputTokens":12000,"outputTokens":0}}}}'
   printf '%s\n' '{"method":"item/completed","params":{"item":{"type":"agentMessage","text":"fork reply"}}}'
   printf '%s\n' '{"method":"turn/completed","params":{"turn":{"id":"turn-f1","status":"completed"}}}'
 else
@@ -481,7 +486,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"claude reply","usa
     let plan_paths = s.plan_paths().unwrap();
     let saved = plan::save_plan(&plan_paths, &repo, "## Goal\nShip it\n", "claude", None).unwrap();
     let digest = Some(saved.meta.digest.as_str());
-    plan::check_and_approve(&plan_paths, &repo, Mode::Ask, digest, "s", false).unwrap();
+    plan::check_and_approve(&plan_paths, &repo, Mode::Ask, digest, "s", None).unwrap();
     s.keep(None).unwrap();
     let parent_before = snapshot_tree(&s.dir);
 
@@ -490,6 +495,11 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"claude reply","usa
     fs::write(&fail_marker, "").unwrap();
     assert!(s.fork_at(t3, false).is_err());
     fs::remove_file(&fail_marker).unwrap();
+    // One that gives back the first conversation is no fork: the next turn would go into that one.
+    let same_marker = PathBuf::from(format!("{}.same_thread", codex.display()));
+    fs::write(&same_marker, "").unwrap();
+    assert!(s.fork_at(t3, false).err().unwrap().contains("the first conversation"));
+    fs::remove_file(&same_marker).unwrap();
     assert_eq!(snapshot_tree(&s.dir), parent_before);
 
     // Fork at middle turn (t2): Claude is at its last turn, Codex forks at its own last turn <= t2 (t1!).
@@ -518,6 +528,12 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"claude reply","usa
 
     // Fork at last turn (t3) and run one more Codex turn: 37k cumulative - 25k baseline = 12k.
     let mut last = s.fork_at(t3, false).unwrap();
+    // What was said came along as the fork's own, so writing there changes nothing here.
+    for job in &last.session.jobs {
+        assert!(job.dir.starts_with(&last.session.dir), "{}", job.dir.display());
+        assert!(!job.reply().is_empty());
+        fs::write(job.dir.join("later.txt"), "the fork's").unwrap();
+    }
     assert_eq!(snapshot_tree(&s.dir), parent_before);
     let tf = last
         .session
@@ -589,11 +605,11 @@ fn plan_paths_are_task_scoped_and_state_only() {
     )
     .unwrap();
     assert_eq!(
-        plan::check_and_approve(&task_paths, &repo, Mode::Read, Some(&saved.meta.digest), "s1", false).unwrap(),
+        plan::check_and_approve(&task_paths, &repo, Mode::Read, Some(&saved.meta.digest), "s1", None).unwrap(),
         BuildCheck::ReadMode
     );
     assert!(matches!(
-        plan::check_and_approve(&task_paths, &repo, Mode::Ask, Some(&saved.meta.digest), "s1", false).unwrap(),
+        plan::check_and_approve(&task_paths, &repo, Mode::Ask, Some(&saved.meta.digest), "s1", None).unwrap(),
         BuildCheck::Approved { .. }
     ));
     let _ = fs::remove_dir_all(&root);
@@ -609,7 +625,7 @@ fn a_plan_goes_on_with_its_conversation() {
     let paths = s.plan_paths().unwrap();
     let saved = plan::save_plan(&paths, &repo, "## Goal\nShip it\n", "claude", None).unwrap();
     let digest = Some(saved.meta.digest.as_str());
-    plan::check_and_approve(&paths, &repo, Mode::Ask, digest, "s", false).unwrap();
+    plan::check_and_approve(&paths, &repo, Mode::Ask, digest, "s", None).unwrap();
     let kept = s.keep(None).unwrap();
 
     let mut next = Session::with_state(&repo, &state).unwrap();
@@ -799,12 +815,30 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"seen","usage":{"in
     assert!(s.job(t1).unwrap().usage_after.is_none());
     let kept = s.keep(None).unwrap();
 
+    // A copy between two turns is not kept with them, so the later ones move up, and the owner is told where to.
+    let turns = fs::read_to_string(&kept).unwrap();
+    let mut turns: serde_json::Value = serde_json::from_str(&turns).unwrap();
+    let mut later = turns["fork_turns"][0].clone();
+    for id in [3, 4, 6] {
+        later["id"] = id.into();
+        turns["fork_turns"].as_array_mut().unwrap().push(later.clone());
+    }
+    let moved = kept.with_file_name("moved.json");
+    fs::write(&moved, turns.to_string()).unwrap();
+    let mut after_copy = Session::with_state(&repo, &state).unwrap();
+    after_copy.go_on(&moved).unwrap();
+    assert_eq!(
+        after_copy.renumbered_turns().as_deref(),
+        Some("#3-#4 are #2-#3, #6 is #4")
+    );
+
     // Restart, then fork at t1.
     let mut resumed = Session::with_state(&repo, &state).unwrap();
     resumed.programs.insert(codex_agent, codex);
     resumed.programs.insert(claude_agent, claude.clone());
     resumed.go_on(&kept).unwrap();
     assert!(resumed.jobs[0].restored && resumed.jobs[0].historical);
+    assert_eq!(resumed.renumbered_turns(), None);
 
     let mut forked = resumed.fork_at(1, false).unwrap().session;
     // Fresh Claude turn must see unique-alpha-marker exactly once (no duplication from before + jobs).

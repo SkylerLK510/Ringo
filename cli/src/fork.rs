@@ -135,6 +135,7 @@ pub fn codex_thread_fork(
         return Err(format!("could not send thread/fork to codex: {e}"));
     }
     let (tx, rx) = channel::<Result<String, String>>();
+    let first = thread_id.to_string();
     thread::spawn(move || {
         let reader = BufReader::new(stdout);
         for line in reader.lines() {
@@ -163,6 +164,9 @@ pub fn codex_thread_fork(
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
                 match new_id {
+                    Some(id) if id == first => {
+                        let _ = tx.send(Err("codex thread/fork gave back the first conversation".into()));
+                    }
                     Some(id) => {
                         let _ = tx.send(Ok(id));
                     }
@@ -261,6 +265,7 @@ impl Session {
                 continue;
             };
             let job = &mut self.jobs[id - 1];
+            job.was_id = (t.id != id).then_some(t.id);
             job.title = t.title;
             job.title_full = t.title_full;
             job.status = status;
@@ -295,6 +300,24 @@ impl Session {
             job.restored = true;
             job.historical = true;
         }
+    }
+
+    /// The turns a restart gave another number, as the owner knew them and as they are now (`#3-#5 are #2-#4`): the
+    /// conversation on the screen still has the first. None when every number is as it was.
+    pub fn renumbered_turns(&self) -> Option<String> {
+        let mut runs: Vec<[usize; 4]> = Vec::new();
+        for job in self.jobs.iter().filter(|j| j.historical) {
+            let Some(was) = job.was_id else { continue };
+            match runs.last_mut() {
+                Some([_, to, _, now]) if was == *to + 1 && job.id == *now + 1 => (*to, *now) = (was, job.id),
+                _ => runs.push([was, was, job.id, job.id]),
+            }
+        }
+        let shown = |[from, to, first, last]: &[usize; 4]| match from == to {
+            true => format!("#{from} is #{first}"),
+            false => format!("#{from}-#{to} are #{first}-#{last}"),
+        };
+        (!runs.is_empty()).then(|| runs.iter().map(shown).collect::<Vec<_>>().join(", "))
     }
 
     /// Forks the conversation at turn `turn_id` (`edit = false` ends with `turn_id`; `edit = true`
@@ -547,9 +570,14 @@ impl Session {
             dst.title_full = src.title_full.clone();
             dst.status = src.status.clone();
             dst.elapsed = src.elapsed;
-            if src.dir.is_dir() {
-                let _ = fs::remove_dir(&dst.dir);
-                dst.dir = src.dir.clone();
+            // what a turn said, in the fork's own folder: neither conversation reaches into the other's
+            for name in ["reply.md", "prompt.txt"] {
+                match fs::copy(src.dir.join(name), dst.dir.join(name)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(format!("could not take #{} along: {e}", src.id));
+                    }
+                    _ => {}
+                }
             }
             dst.lane = src.lane;
             dst.talk = src.talk;

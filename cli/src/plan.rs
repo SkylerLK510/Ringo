@@ -80,11 +80,14 @@ pub enum BuildCheck {
         by: String,
         changed: Vec<String>,
         digest: String,
+        /// Stands for what the owner was told: a yes that carries it holds only while this is still so.
+        seen: String,
     },
     ProjectChanged {
         changed: Vec<String>,
         text: String,
         digest: String,
+        seen: String,
     },
     Approved {
         text: String,
@@ -171,7 +174,8 @@ pub fn extract_plan_files(text: &str, repo: &Path) -> BTreeSet<String> {
         if let Some(after_tick) = body.strip_prefix('`')
             && let Some((candidate, _)) = after_tick.split_once('`')
         {
-            if looks_like_path(candidate)
+            // in backticks it is a path as it stands: `Makefile` and `.gitignore` too
+            if !candidate.contains("://")
                 && let Some((norm, _)) = safe_repo_path(repo, candidate)
             {
                 files.insert(norm);
@@ -179,8 +183,8 @@ pub fn extract_plan_files(text: &str, repo: &Path) -> BTreeSet<String> {
             continue;
         }
         let first = body.split_whitespace().next().unwrap_or("").trim_end_matches(':');
-        if looks_like_path(first)
-            && let Some((norm, _)) = safe_repo_path(repo, first)
+        if let Some((norm, full)) = safe_repo_path(repo, first)
+            && (looks_like_path(first) || full.is_file())
         {
             files.insert(norm);
         }
@@ -225,6 +229,38 @@ pub fn changed_files(meta: &PlanMeta, repo: &Path) -> Vec<String> {
             (now != *recorded).then(|| rel.clone())
         })
         .collect()
+}
+
+/// The metadata of a plan that was edited, for the text the owner is shown now: each file it still names keeps the
+/// digest from when the plan was written, and one it names since is taken as it is at this moment.
+fn follow_edit(paths: &PlanPaths, meta: &mut PlanMeta, text: &str, repo: &Path) -> Result<(), String> {
+    let known = std::mem::take(&mut meta.file_digests);
+    meta.file_digests = snapshot_plan_files(text, repo)
+        .into_iter()
+        .map(|(rel, now)| {
+            let then = known.get(&rel).cloned().unwrap_or(now);
+            (rel, then)
+        })
+        .collect();
+    let bytes = serde_json::to_vec_pretty(meta).map_err(|e| e.to_string())?;
+    state_file::replace(&paths.meta, &bytes)
+        .map_err(|e| format!("could not write plan metadata {}: {e}", paths.meta.display()))
+}
+
+/// `load_plan` for the owner to read: what they are shown of an edited plan is what a build is held to.
+pub fn show_plan(paths: &PlanPaths, repo: &Path) -> Result<Option<LoadedPlan>, String> {
+    if !paths.md.exists() {
+        return Ok(None);
+    }
+    let _lock =
+        state_file::lock(&paths.meta).map_err(|e| format!("could not lock plan {}: {e}", paths.meta.display()))?;
+    let Some(mut plan) = load_plan(paths)? else {
+        return Ok(None);
+    };
+    if plan.edited_since_meta || !paths.meta.exists() {
+        follow_edit(paths, &mut plan.meta, &plan.text, repo)?;
+    }
+    Ok(Some(plan))
 }
 
 fn read_meta_unlocked(paths: &PlanPaths, actual_digest: &str) -> Result<(PlanMeta, bool), String> {
@@ -314,15 +350,15 @@ pub fn save_plan(
 }
 
 /// Checks whether the plan may be built now and, if so, atomically records approval under a file
-/// lock so two shells cannot approve the same plan simultaneously. `confirmed`: the owner said yes to what the last
-/// call named (files that changed, a plan approved before).
+/// lock so two shells cannot approve the same plan simultaneously. `confirmed`: the owner said yes to what an earlier
+/// call named (files that changed, a plan approved before), by its `seen`. If that is no longer so, it is asked anew.
 pub fn check_and_approve(
     paths: &PlanPaths,
     repo: &Path,
     mode: Mode,
     shown_digest: Option<&str>,
     by_session: &str,
-    confirmed: bool,
+    confirmed: Option<&str>,
 ) -> Result<BuildCheck, String> {
     if mode == Mode::Read {
         return Ok(BuildCheck::ReadMode);
@@ -337,12 +373,17 @@ pub fn check_and_approve(
     let text =
         String::from_utf8(bytes.clone()).map_err(|e| format!("plan {} is not valid UTF-8: {e}", paths.md.display()))?;
     let digest = sha256_hex(&bytes);
+    let (mut meta, edited) = read_meta_unlocked(paths, &digest)?;
+    if edited || !paths.meta.exists() {
+        follow_edit(paths, &mut meta, &text, repo)?;
+    }
     if shown_digest != Some(digest.as_str()) {
         return Ok(BuildCheck::NeedsReview { text, digest });
     }
-    let (mut meta, _) = read_meta_unlocked(paths, &digest)?;
-    if !confirmed {
-        let changed = changed_files(&meta, repo);
+    let changed = changed_files(&meta, repo);
+    let now: Vec<_> = changed.iter().map(|rel| (rel, digest_repo_file(repo, rel))).collect();
+    let seen = sha256_hex(serde_json::json!([meta.state, now]).to_string().as_bytes());
+    if confirmed != Some(seen.as_str()) {
         if let PlanStatus::Approved {
             digest: approved_digest,
             by_session: owner,
@@ -351,10 +392,20 @@ pub fn check_and_approve(
             && approved_digest == &digest
         {
             let by = owner.clone();
-            return Ok(BuildCheck::AlreadyApproved { by, changed, digest });
+            return Ok(BuildCheck::AlreadyApproved {
+                by,
+                changed,
+                digest,
+                seen,
+            });
         }
         if !changed.is_empty() {
-            return Ok(BuildCheck::ProjectChanged { changed, text, digest });
+            return Ok(BuildCheck::ProjectChanged {
+                changed,
+                text,
+                digest,
+                seen,
+            });
         }
     }
     meta.state = PlanStatus::Approved {
@@ -575,54 +626,60 @@ mod tests {
 
         // Read mode refuses and starts nothing.
         assert_eq!(
-            check_and_approve(&paths, &repo, Mode::Read, Some(&digest), "shell-a", false).unwrap(),
+            check_and_approve(&paths, &repo, Mode::Read, Some(&digest), "shell-a", None).unwrap(),
             BuildCheck::ReadMode
         );
 
         // Unshown or edited digest forces review again.
         assert!(matches!(
-            check_and_approve(&paths, &repo, Mode::Ask, None, "shell-a", false).unwrap(),
+            check_and_approve(&paths, &repo, Mode::Ask, None, "shell-a", None).unwrap(),
             BuildCheck::NeedsReview { .. }
         ));
         fs::write(&paths.md, format!("{text}\nextra line\n")).unwrap();
         assert!(matches!(
-            check_and_approve(&paths, &repo, Mode::Ask, Some(&digest), "shell-a", false).unwrap(),
+            check_and_approve(&paths, &repo, Mode::Ask, Some(&digest), "shell-a", None).unwrap(),
             BuildCheck::NeedsReview { .. }
         ));
 
         // Restore text, then modify project file to trigger drift warning.
         fs::write(&paths.md, text).unwrap();
         fs::write(repo.join("src/app.rs"), "fn main() { println!(\"changed\"); }\n").unwrap();
-        match check_and_approve(&paths, &repo, Mode::Ask, Some(&digest), "shell-a", false).unwrap() {
-            BuildCheck::ProjectChanged { changed, .. } => assert_eq!(changed, vec!["src/app.rs"]),
-            other => panic!("expected ProjectChanged, got {other:?}"),
-        }
-
-        // Confirming drift approves atomically for shell-a; shell-b is told so, and asked before it builds again.
-        assert!(matches!(
-            check_and_approve(&paths, &repo, Mode::Ask, Some(&digest), "shell-a", true).unwrap(),
-            BuildCheck::Approved { .. }
-        ));
-        let again = BuildCheck::AlreadyApproved {
-            by: "shell-a".into(),
-            changed: vec!["src/app.rs".into()],
-            digest: digest.clone(),
+        let ask = |shell: &str, yes: Option<&str>| {
+            check_and_approve(&paths, &repo, Mode::Ask, Some(&digest), shell, yes).unwrap()
         };
-        assert_eq!(
-            check_and_approve(&paths, &repo, Mode::Ask, Some(&digest), "shell-b", false).unwrap(),
-            again
-        );
+        let drifted = || match ask("shell-a", None) {
+            BuildCheck::ProjectChanged { changed, seen, .. } => {
+                assert_eq!(changed, vec!["src/app.rs"]);
+                seen
+            }
+            other => panic!("expected ProjectChanged, got {other:?}"),
+        };
+        // A yes is to the files as they were shown: when one changed again under the question, it is asked anew.
+        let stale = drifted();
+        fs::write(repo.join("src/app.rs"), "fn main() { panic!() }\n").unwrap();
         assert!(matches!(
-            check_and_approve(&paths, &repo, Mode::Ask, Some(&digest), "shell-a", true).unwrap(),
-            BuildCheck::Approved { .. }
+            ask("shell-a", Some(&stale)),
+            BuildCheck::ProjectChanged { .. }
         ));
+        let seen = drifted();
+
+        // Confirming drift approves atomically for shell-a; shell-b is told so, and asked before it builds again, as is
+        // a yes given before that approval.
+        assert!(matches!(ask("shell-a", Some(&seen)), BuildCheck::Approved { .. }));
+        let again = |yes: Option<&str>| match ask("shell-b", yes) {
+            BuildCheck::AlreadyApproved { by, changed, seen, .. } => {
+                assert_eq!((by.as_str(), changed), ("shell-a", vec!["src/app.rs".to_string()]));
+                seen
+            }
+            other => panic!("expected AlreadyApproved, got {other:?}"),
+        };
+        let seen = again(Some(&seen));
+        assert_eq!(seen, again(None));
+        assert!(matches!(ask("shell-b", Some(&seen)), BuildCheck::Approved { .. }));
 
         // Reverting approval on launch failure allows retrying.
-        unapprove(&paths, &digest, "shell-a");
-        assert!(matches!(
-            check_and_approve(&paths, &repo, Mode::Ask, Some(&digest), "shell-b", true).unwrap(),
-            BuildCheck::Approved { .. }
-        ));
+        unapprove(&paths, &digest, "shell-b");
+        assert!(matches!(ask("shell-b", Some(&drifted())), BuildCheck::Approved { .. }));
 
         // The conversation that goes on from this one has the plan too; a fork has it unapproved.
         let (next, fork) = (root.join("next"), root.join("fork"));
@@ -670,5 +727,37 @@ mod tests {
             split_editor_command("nvim -u 'my init.lua'"),
             vec!["nvim", "-u", "my init.lua"]
         );
+    }
+
+    /// An owner's edit names other files: those are what a build is held to, from when the owner was shown it.
+    #[test]
+    fn an_edited_plan_is_held_to_the_files_it_names_now() {
+        let root = temp_dir("edited");
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        for name in ["a.rs", "b.rs", "Makefile", ".gitignore"] {
+            fs::write(repo.join(name), name).unwrap();
+        }
+        let paths = PlanPaths::in_dir(&root);
+        save_plan(&paths, &repo, "## Files\n- `a.rs`\n- `Makefile`\n", "claude", None).unwrap();
+        fs::write(
+            &paths.md,
+            "## Files\n- `b.rs`\n- `Makefile`\n- `.gitignore`\n- Makefile\n- none\n",
+        )
+        .unwrap();
+        fs::write(repo.join("Makefile"), "changed before it was shown").unwrap();
+        let shown = show_plan(&paths, &repo).unwrap().unwrap();
+        assert_eq!(
+            shown.meta.file_digests.keys().collect::<Vec<_>>(),
+            [".gitignore", "Makefile", "b.rs"]
+        );
+        fs::write(repo.join("a.rs"), "no longer named").unwrap();
+        fs::write(repo.join("b.rs"), "changed after").unwrap();
+        let digest = Some(shown.meta.digest.as_str());
+        match check_and_approve(&paths, &repo, Mode::Ask, digest, "s", None).unwrap() {
+            BuildCheck::ProjectChanged { changed, .. } => assert_eq!(changed, ["Makefile", "b.rs"]),
+            other => panic!("{other:?}"),
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }
