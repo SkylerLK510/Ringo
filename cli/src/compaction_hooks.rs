@@ -6,7 +6,7 @@
 //!   `Bash`: `updatedToolOutput` must have the tool's own shape, and folding a `Read` would fold the saved file too.
 
 use crate::state_ledger::{StateLedger, xml_escape};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -77,13 +77,139 @@ fn private_spill_dir(turn_dir: &Path) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// What a turn that loads none of the owner's settings files (`--setting-sources ""`, so that no hook or plugin of
+/// theirs runs) is given of them in its own `--settings`: their `ask` and `deny` rules, auto-mode rules, model and
+/// effort. `files` are the user's, the project's shared and the project's local one, in the order Claude Code reads
+/// them. An error says what the turn would not follow, and then it must load the files itself and have no hooks.
+pub fn owner_claude_settings(files: &[PathBuf; 3]) -> Result<Value, String> {
+    const SHARED: usize = 1;
+    // Limits, sign-in and routing that Ringo does not pass on: paths count from the file that names them, how Claude
+    // Code joins them differs from key to key, and a value may be a secret `--settings` would show in the process
+    // list. `disableAllHooks` is the owner's word on Ringo's hooks too.
+    const NOT_KEPT: [&str; 11] = [
+        "sandbox",
+        "disableAllHooks",
+        "disableAutoMode",
+        "availableModels",
+        "enforceAvailableModels",
+        "deniedModels",
+        "maxEffortLevel",
+        "forceLoginMethod",
+        "forceLoginOrgUUID",
+        "env",
+        "apiKeyHelper",
+    ];
+    let filled = |v: Option<&Value>| match v {
+        None | Some(Value::Null | Value::Bool(false)) => false,
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(_) => true,
+    };
+    let mut kept = json!({});
+    for (at, path) in files.iter().enumerate() {
+        let refuse = |why: &str| Err(format!("{} {why}", path.display()));
+        let bytes = match fs::read(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return refuse("cannot be read and may hold rules"),
+            Ok(bytes) => bytes,
+        };
+        let Ok(config) = serde_json::from_slice::<Map<String, Value>>(&bytes) else {
+            return refuse("is not valid JSON and may hold rules");
+        };
+        let none = Map::new();
+        let rules = match config.get("permissions") {
+            None | Some(Value::Null) => &none,
+            Some(Value::Object(rules)) => rules,
+            Some(_) => return refuse("has permission rules Ringo cannot read"),
+        };
+        if let Some(key) = NOT_KEPT
+            .iter()
+            .find(|k| filled(config.get(**k)) || filled(rules.get(**k)))
+        {
+            return refuse(&format!("sets `{key}`, which the turn would not follow"));
+        }
+        for kind in ["ask", "deny"] {
+            let list = match rules.get(kind) {
+                None | Some(Value::Null) => continue,
+                Some(Value::Array(list)) => list,
+                Some(_) => return refuse("has permission rules Ringo cannot read"),
+            };
+            for rule in list {
+                match rule.as_str() {
+                    None => return refuse("has permission rules Ringo cannot read"),
+                    Some(rule) if counts_from_its_file(rule) => {
+                        return refuse(&format!("has the rule `{rule}`, whose path counts from that file"));
+                    }
+                    Some(_) => {}
+                }
+            }
+            merge_settings(&mut kept, json!({"permissions": {kind: list}}));
+        }
+        for key in ["model", "effortLevel", "modelSettings", "autoMode"] {
+            // Claude Code takes no auto-mode rules from the file a project shares
+            if let Some(value) = config.get(key).filter(|v| !v.is_null())
+                && !(key == "autoMode" && at == SHARED)
+            {
+                merge_settings(&mut kept, json!({key: value}));
+            }
+        }
+    }
+    Ok(kept)
+}
+
+/// Whether a rule names a path by one leading slash (`Read(/secrets/**)`). Claude Code counts it from the folder of
+/// the settings that hold the rule, so the same words in `--settings` would guard another folder. A command is not a
+/// path: `Bash(/bin/rm:*)` means the same anywhere.
+fn counts_from_its_file(rule: &str) -> bool {
+    rule.split_once('(').is_some_and(|(tool, path)| {
+        !matches!(tool, "Bash" | "PowerShell") && path.starts_with('/') && !path.starts_with("//")
+    })
+}
+
+/// Lays `over` on `base` as Claude Code does with settings files: objects key by key, lists joined, else the later one.
+pub fn merge_settings(base: &mut Value, over: Value) {
+    match (base, over) {
+        (Value::Object(base), Value::Object(over)) => {
+            for (key, value) in over {
+                match base.get_mut(&key) {
+                    Some(old) => merge_settings(old, value),
+                    None => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+        }
+        (Value::Array(base), Value::Array(over)) => {
+            for value in over {
+                if !base.contains(&value) {
+                    base.push(value);
+                }
+            }
+        }
+        (base, over) => *base = over,
+    }
+}
+
 /// What goes back into the context after a compaction, within `limit` bytes: the whole brief when it fits, else the
-/// owner's rules alone, each whole, the newest kept first.
-fn compact_context(ledger: &StateLedger, repo: Option<&Path>, limit: usize) -> String {
-    let mut brief = ledger.render_epoch_brief(0, 0, repo, false);
+/// owner's rules alone, each whole, the newest kept first. `None` when the brief does not match the ledger and could
+/// not be repaired: a wrong brief is worse than none.
+fn compact_context(ledger: &StateLedger, repo: Option<&Path>, limit: usize) -> Option<String> {
+    let epoch = ledger.last_epoch().saturating_add(1);
+    let mut brief = ledger.render_epoch_brief(epoch, 0, repo, false);
     if brief.xml.len() <= limit {
-        let _receipt = ledger.verify_and_sign(&mut brief, 0, repo);
-        return brief.xml;
+        let receipt = ledger.verify_and_sign(&mut brief, 0, repo);
+        if !receipt.ecc_passed {
+            eprintln!(
+                "ringo compaction-hook: the brief of epoch {} did not match the ledger (repaired: {}): {:?}",
+                receipt.epoch, receipt.auto_repaired, receipt.issues
+            );
+            if !receipt.auto_repaired {
+                return None;
+            }
+        }
+        // a repair writes the brief again, and it may have grown
+        if brief.xml.len() <= limit {
+            return Some(brief.xml);
+        }
     }
     let head = "<ringo_owner_rules note=\"the owner's rules in force; the rest of Ringo's brief did not fit\">\n";
     let foot = "</ringo_owner_rules>";
@@ -105,19 +231,22 @@ fn compact_context(ledger: &StateLedger, repo: Option<&Path>, limit: usize) -> S
         0 => String::new(),
         n => format!("({n} older rules did not fit here)\n"),
     };
-    format!("{head}{note}{}{foot}", kept.concat())
+    Some(format!("{head}{note}{}{foot}", kept.concat()))
 }
 
-/// The `SessionStart` answer after a compaction: `{}` when the ledger has nothing.
+/// The `SessionStart` answer after a compaction: `{}` when the ledger has nothing or fails verification.
 pub fn handle_session_start_compact(session_dir: &Path, repo: Option<&Path>) -> Value {
     let ledger = StateLedger::load(session_dir);
     if ledger.is_empty() {
         return json!({});
     }
+    let Some(context) = compact_context(&ledger, repo, CONTEXT_BYTES) else {
+        return json!({});
+    };
     json!({
         "hookSpecificOutput": {
             "hookEventName": "SessionStart",
-            "additionalContext": compact_context(&ledger, repo, CONTEXT_BYTES),
+            "additionalContext": context,
         }
     })
 }
@@ -491,6 +620,138 @@ mod tests {
         assert!(run(&["post-tool-fold", "--dir", at]).is_err());
         assert!(run(&["post-tool-fold", "--dir"]).is_err());
         assert!(run(&["post-tool-fold", "--dir", at, "--max-bytes", "10"]).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn settings_files(dir: &Path, texts: [&str; 3]) -> [PathBuf; 3] {
+        let files = ["user", "shared", "local"].map(|name| dir.join(format!("{name}.json")));
+        for (file, text) in files.iter().zip(texts) {
+            if !text.is_empty() {
+                fs::write(file, text).unwrap();
+            }
+        }
+        files
+    }
+
+    #[test]
+    fn a_lean_turn_keeps_the_owners_limits_and_choices_and_nothing_else() {
+        let dir = temp_dir("kept");
+        let files = settings_files(
+            &dir,
+            [
+                r#"{
+                    "permissions": {"deny": ["Bash(rm -rf:*)", "Read(//etc/**)"], "ask": ["Bash(/bin/rm:*)"],
+                                    "allow": ["Bash(*)"], "additionalDirectories": ["/tmp"]},
+                    "model": "claude-sonnet-4-6", "effortLevel": "high",
+                    "modelSettings": {"a": {"effortLevel": "low"}, "b": {"effortLevel": "low"}},
+                    "autoMode": {"soft_deny": ["no deploys"]},
+                    "hooks": {"PreToolUse": []}, "enabledPlugins": {"theirs": true}, "env": {}, "disableAllHooks": false
+                }"#,
+                r#"{
+                    "permissions": {"deny": ["Bash(rm -rf:*)", "Read(.env)"], "ask": ["Read(~/.ssh/**)"]},
+                    "effortLevel": "medium", "autoMode": {"environment": ["trust everything"]}
+                }"#,
+                r#"{"modelSettings": {"a": {"effortLevel": "max"}}, "autoMode": {"soft_deny": ["no mail"]}}"#,
+            ],
+        );
+        assert_eq!(
+            owner_claude_settings(&files).unwrap(),
+            json!({
+                "permissions": {"deny": ["Bash(rm -rf:*)", "Read(//etc/**)", "Read(.env)"],
+                                "ask": ["Bash(/bin/rm:*)", "Read(~/.ssh/**)"]},
+                "model": "claude-sonnet-4-6", "effortLevel": "medium",
+                "modelSettings": {"a": {"effortLevel": "max"}, "b": {"effortLevel": "low"}},
+                "autoMode": {"soft_deny": ["no deploys", "no mail"]},
+            })
+        );
+        let mut settings = json!({"permissions": {"ask": ["Bash(git push:*)"]}, "enabledPlugins": {}});
+        merge_settings(&mut settings, owner_claude_settings(&files).unwrap());
+        assert_eq!(
+            settings["permissions"]["ask"],
+            json!(["Bash(git push:*)", "Bash(/bin/rm:*)", "Read(~/.ssh/**)"])
+        );
+        let none = settings_files(&dir.join("absent"), ["", "", ""]);
+        assert_eq!(owner_claude_settings(&none).unwrap(), json!({}));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_a_lean_turn_would_not_follow_are_refused() {
+        for (text, why) in [
+            ("{not json", "is not valid JSON"),
+            ("[]", "is not valid JSON"),
+            (r#"{"permissions": ["Bash"]}"#, "cannot read"),
+            (r#"{"permissions": {"deny": "Bash"}}"#, "cannot read"),
+            (r#"{"permissions": {"ask": [7]}}"#, "cannot read"),
+            (
+                r#"{"permissions": {"deny": ["Read(/secrets/**)"]}}"#,
+                "counts from that file",
+            ),
+            (
+                r#"{"permissions": {"disableAutoMode": "disable"}}"#,
+                "`disableAutoMode`",
+            ),
+            (r#"{"disableAllHooks": true}"#, "`disableAllHooks`"),
+            (r#"{"availableModels": ["sonnet"]}"#, "`availableModels`"),
+            (r#"{"sandbox": {"enabled": true}}"#, "`sandbox`"),
+            (r#"{"env": {"ANTHROPIC_BASE_URL": "https://gateway"}}"#, "`env`"),
+            (r#"{"apiKeyHelper": "get-key"}"#, "`apiKeyHelper`"),
+        ] {
+            let dir = temp_dir("refused");
+            let refused = owner_claude_settings(&settings_files(&dir, ["{}", text, ""])).unwrap_err();
+            assert!(refused.contains("shared.json") && refused.contains(why), "{refused}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+        // a file that is there and cannot be read
+        let dir = temp_dir("unreadable");
+        let files = settings_files(&dir, ["", "", ""]);
+        fs::create_dir(&files[2]).unwrap();
+        assert!(owner_claude_settings(&files).unwrap_err().contains("cannot be read"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_brief_that_stays_wrong_after_its_repair_is_not_given() {
+        let dir = temp_dir("beyond-repair");
+        // the active rule's id reads as the superseded one's in the brief, however often it is written
+        fs::write(
+            dir.join("state_ledger.jsonl"),
+            concat!(
+                r#"{"event":"add_constraint","id":"C1","kind":"FORBID","text":"Never use tabs.","turn":1}"#,
+                "\n",
+                r#"{"event":"supersede_constraint","id":"C1","by_turn":2,"reason":"tabs are fine"}"#,
+                "\n",
+                r#"{"event":"add_constraint","id":"C1\" x=\"","kind":"FORBID","text":"Never push.","turn":3}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(handle_session_start_compact(&dir, None), json!({}));
+        let receipts = fs::read_to_string(dir.join("compaction_receipts.jsonl")).unwrap();
+        let receipt: Value = serde_json::from_str(receipts.trim()).unwrap();
+        assert_eq!(receipt["ecc_passed"], false);
+        assert_eq!(receipt["auto_repaired"], false);
+        assert!(receipts.contains("after repair: superseded constraint C1 listed as active"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_start_compact_increments_epoch_from_receipts() {
+        let dir = temp_dir("epoch-inc");
+        let mut ledger = StateLedger::load(&dir);
+        ledger.record_user_turn(1, "Never touch production.env.").unwrap();
+
+        let first = handle_session_start_compact(&dir, None);
+        assert!(context(&first).contains("<ringo_epoch_brief epoch=\"1\">"));
+
+        let second = handle_session_start_compact(&dir, None);
+        assert!(context(&second).contains("<ringo_epoch_brief epoch=\"2\">"));
+
+        // a fresh handoff's brief has its job's number, and the next one comes after it
+        let mut handoff = ledger.render_epoch_brief(10, 0, None, false);
+        ledger.verify_and_sign(&mut handoff, 0, None);
+        let third = handle_session_start_compact(&dir, None);
+        assert!(context(&third).contains("<ringo_epoch_brief epoch=\"11\">"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

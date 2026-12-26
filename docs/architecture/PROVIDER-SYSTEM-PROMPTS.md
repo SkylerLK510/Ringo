@@ -40,7 +40,7 @@ What still loaded on the observed `2.1.353` `"hello"` turn (with `slash_commands
 Ruled out previously:
 
 - **`--bare` (Claude):** drops OAuth/keychain login and requires API-key authentication ([RRSI campaign](../evaluation/RRSI-CAMPAIGN.md)).
-- **`--setting-sources ""` (Claude):** measured on `2.1.322`; saved only 361 tokens (`10,655 → 10,294`) and dropped the user's deny rules ([Shell reference](../reference/SHELL.md#an-agent-asks-another)).
+- **`--setting-sources ""` (Claude):** measured on `2.1.322`; saved only 361 tokens (`10,655 → 10,294`) and dropped the user's deny rules ([Shell reference](../reference/SHELL.md#an-agent-asks-another)). Used only for a turn that has Ringo's own [hooks](../reference/SHELL.md#hooks-in-claude-turns), which passes those rules on itself.
 
 ## 2. Proposed design
 

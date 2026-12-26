@@ -822,9 +822,28 @@ impl Session {
                 let can_ask = !others.is_empty();
                 let mount_ctx = !write && prompt.trim() != "/compact" && self.context_mcp_enabled();
                 let any_mcp = can_ask || mount_ctx || mount_tools_mcp || native_tools.is_some() || !servers.is_empty();
+                // Never in read mode, whose turns run nothing but Claude Code itself.
+                let may_hook = self.context_mode != context_policy::Mode::Off && self.mode != Mode::Read;
+                let brief_hook = may_hook && self.epoch_brief_enabled(spec.adapter);
+                let fold_hook = self.post_tool_fold.filter(|_| may_hook);
+                let wants_hooks = brief_hook || fold_hook.is_some();
+                let full_env_turn = self.mode != Mode::Read && (spec.skills || connectors);
+                // Safe mode and `disableAllHooks` would turn Ringo's hooks off with the owner's. So a lean turn that has
+                // Ringo's hooks loads none of the owner's settings files (`--setting-sources ""`) and is given what they
+                // limit and choose instead. Where that cannot be done faithfully, the turn goes without the hooks.
+                let mut owner_settings = None;
+                if wants_hooks && !full_env_turn {
+                    match compaction_hooks::owner_claude_settings(&self.claude_settings(cwd)) {
+                        Ok(kept) => owner_settings = Some(kept),
+                        Err(why) => {
+                            self.jobs[id - 1].push_log(format!("Ringo's hooks are left out of this turn: {why}"));
+                        }
+                    }
+                }
+                let lean_hooked = owner_settings.is_some();
                 // a turn that would have run in safe mode, and has Ringo's read-only MCP tool(s) instead
-                let lean_asks = any_mcp && !(self.mode != Mode::Read && (spec.skills || connectors));
-                if self.mode != Mode::Read && (spec.skills || connectors) {
+                let lean_asks = any_mcp && !full_env_turn && !lean_hooked;
+                if full_env_turn {
                     // The owner's connectors (MCP servers, plugins) load, but not their CLAUDE.md, memory, skills or
                     // main agent: 27.5k tokens a trivial turn instead of 57.8k with all of it (Claude Code 2.1.316).
                     // Without CLAUDE.md the owner's instruction to use Ringo cannot start Ringo again either.
@@ -848,21 +867,27 @@ impl Session {
                     if prompt.trim() != "/compact" {
                         cmd.arg("--disable-slash-commands");
                     }
-                    match any_mcp {
-                        false => cmd.arg("--safe-mode"),
-                        // Safe mode would drop the one tool this turn is given with the rest (checked live, Claude
-                        // Code 2.1.322: the tool was not there). So what it drops is turned off piece by piece: no
-                        // CLAUDE.md or memory, no commands or skills (above), no main agent of the owner's, no hooks
-                        // (in the settings below), and no MCP server but the one given below. The owner's settings
-                        // files still load, as they do in safe mode: their deny rules, model and effort are theirs
-                        // to keep. Skipping those files (--setting-sources "") was 361 tokens leaner and dropped the
-                        // owner's own deny rules, so it was not taken. The owner's plugins are turned off by name in
-                        // the settings below; what is left over safe mode is their agent files.
-                        true => cmd
-                            .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
+                    if lean_hooked {
+                        cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
                             .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
-                            .args(["--agent", "claude", "--strict-mcp-config"]),
-                    };
+                            .args(["--setting-sources", "", "--agent", "claude", "--strict-mcp-config"]);
+                    } else {
+                        match any_mcp {
+                            false => cmd.arg("--safe-mode"),
+                            // Safe mode would drop the one tool this turn is given with the rest (checked live, Claude
+                            // Code 2.1.322: the tool was not there). So what it drops is turned off piece by piece: no
+                            // CLAUDE.md or memory, no commands or skills (above), no main agent of the owner's, no hooks
+                            // (in the settings below), and no MCP server but the one given below. The owner's settings
+                            // files still load, as they do in safe mode: their deny rules, model and effort are theirs
+                            // to keep. Skipping those files (--setting-sources "") was 361 tokens leaner and dropped the
+                            // owner's own deny rules, so it was not taken. The owner's plugins are turned off by name in
+                            // the settings below; what is left over safe mode is their agent files.
+                            true => cmd
+                                .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
+                                .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
+                                .args(["--agent", "claude", "--strict-mcp-config"]),
+                        };
+                    }
                 }
                 // Ask: Claude's default permission checks, every prompt sent to Ringo (`--permission-prompt-tool
                 // stdio`, the Agent SDK's own channel; `--permission-prompts host` alone denies). Auto: Claude's
@@ -926,18 +951,20 @@ impl Session {
                     }
                     let mut settings = serde_json::json!({"permissions": {"ask": ask},
                                                           "attribution": {"commit": "", "pr": ""}});
-                    // The only turns whose hooks run: every other one is in safe mode or has `disableAllHooks`.
-                    if !lean_asks
-                        && (spec.skills || connectors)
-                        && self.context_mode != context_policy::Mode::Off
+                    if let Some(kept) = owner_settings {
+                        compaction_hooks::merge_settings(&mut settings, kept);
+                        settings["enabledPlugins"] = self.no_plugins(cwd);
+                    }
+                    if (full_env_turn || lean_hooked)
+                        && wants_hooks
                         && let Err(e) = compaction_hooks::add_claude_hooks(
                             &mut settings,
                             &self.asker,
                             &self.dir,
                             &self.jobs[id - 1].dir,
                             &self.repo,
-                            self.epoch_brief_enabled(spec.adapter),
-                            self.post_tool_fold,
+                            brief_hook,
+                            fold_hook,
                         )
                     {
                         self.jobs[id - 1].push_log(format!("long output is not folded: {e}"));
@@ -945,7 +972,7 @@ impl Session {
                     if lean_asks {
                         settings["disableAllHooks"] = true.into();
                         settings["enabledPlugins"] = self.no_plugins(cwd);
-                    } else if spec.skills || connectors {
+                    } else if full_env_turn {
                         // Without a terminal Claude Code starts the servers of a project's .mcp.json and asks nobody. Those
                         // start only with the owner's yes (`/mcp on`), and Ringo gives them to the turn itself.
                         match mcp_list::suggested_names(cwd) {
