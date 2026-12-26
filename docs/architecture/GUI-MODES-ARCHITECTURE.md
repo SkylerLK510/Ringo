@@ -205,37 +205,52 @@ Adversarial review of the in-process Rust + GPUI design surfaced 10 structural h
 
 **Rules for Ringo's own copies**
 
-1. **Locked from the first moment.** Create with `git worktree add --lock --reason "ringo:<thread>"`, in that one command, and keep the lock for the life of the copy. `prune` skips a locked record, whoever runs it. This is the only defence that also holds against programs Ringo does not control. `gc.worktreePruneExpire` is not enough: it covers only the `prune` that `git gc` runs.
-2. **Never a bare `git worktree prune` in a repository the owner works in.** Clean up one named copy at a time: check that Ringo made it and that no work would be lost, note the removal in the `Journal`, `git worktree unlock`, then `git worktree remove`. `remove --force` refuses a locked copy, so every removal path has to unlock first. A removal cut short by a crash is finished, or the copy locked again, at the next start.
+1. **Locked from the first moment.** Create with `git worktree add --lock --reason "ringo:<thread>"`, in that one command, and keep the lock for the life of the copy. `prune` skips a locked record, whoever runs it. This is the only defence here that also holds against a `prune` by a program Ringo does not control. It does not stop `remove --force --force` or a plain `rm -rf`. `gc.worktreePruneExpire` is not enough: it covers only the `prune` that `git gc` runs.
+2. **Never a bare `git worktree prune` in a repository the owner works in.** Clean up one named copy at a time: check that Ringo made it and that no work would be lost, note the removal in the `Journal`, `git worktree unlock`, then `git worktree remove`. A single `remove --force` refuses a locked copy, so every removal path has to unlock first. `--force --force` gets past the lock, so Ringo never uses it. A removal cut short by a crash is finished, or the copy locked again, at the next start.
 3. **A second record outside Git.** The `Journal` keeps `{repo, worktree_path, branch, head, lock_reason}`, with `head` updated at the end of each turn. It is what a repair starts from.
 4. **Checked before each turn, and when Git says "not a git repository".** The check compares the folder, its `.git` file and the record it points to, so a loss shows within one command, not an hour later.
 5. **A lost record never silences a thread.** Its transcript, running turn and replies stay on screen, and new lines wait in the queue instead of failing one by one. The thread shows as `BLOCKED` with one action, **Repair copy**. A folder that holds something else, such as a separate clone, is never moved or overwritten by itself.
 6. **Agents cannot delete each other's records.** Ringo's sandbox denies an agent's commands deletion under `.git/worktrees/`, apart from what Git needs in its own copy's record.
 
-**Repair, keeping every file.** `git worktree repair` alone cannot help, because the record it would fix is gone. This sequence was tested in the scratch repository and then used on two of the three real copies:
+**Repair, keeping every file.** `git worktree repair` alone cannot help, because the record it would fix is gone. The script below was tested in scratch repositories. The same steps, without its checks, brought back two of the three real copies. Run it with `bash`, outside any sandbox. It stops at the first failure, and it refuses a copy whose record still exists, cannot be read, or belongs to another repository:
 
 ```bash
-# COPY: the folder that lost its record. HEAD_REF: its branch, or --detach and the saved commit.
-[ -f "$COPY/.git" ] && [ ! -e "$(sed 's/^gitdir: //' "$COPY/.git")" ] || exit 1   # only when the record is gone
-cp "$COPY/.git" "$COPY.gitfile.bak"
-git -C "$REPO" worktree add --no-checkout --lock --reason "ringo:<thread>" "$COPY.new" $HEAD_REF
-mv "$COPY.new/.git" "$COPY/.git" && rmdir "$COPY.new"
+set -euo pipefail
+# REPO: the main repository. COPY: the folder that lost its record, as a full path.
+# HEAD_REF: its branch, or the saved commit.
+common=$(cd "$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)" && pwd -P)
+[ -f "$COPY/.git" ]                                       # a linked copy, not a separate clone
+old=$(sed -n 's/^gitdir: //p' "$COPY/.git")
+case "$old" in /*) ;; *) old="$COPY/$old" ;; esac         # Git also allows a relative path
+[ "$(basename "$(dirname "$old")")" = worktrees ]
+[ "$(cd "$(dirname "$(dirname "$old")")" && pwd -P)" = "$common" ]
+top=$(ls -A "$common"); names=                            # an unreadable folder stops the script here
+if grep -Fxq worktrees <<<"$top"; then names=$(ls -A "$common/worktrees"); fi
+if grep -Fxq -- "$(basename "$old")" <<<"$names"; then echo "the record still exists" >&2; exit 1; fi
+
+[ ! -e "$COPY.gitfile.bak" ]; cp "$COPY/.git" "$COPY.gitfile.bak"
+tmp=$(mktemp -d "$COPY.repair.XXXXXX")                    # always a new folder
+git -C "$REPO" worktree add --no-checkout --lock --reason "ringo:<thread>" "$tmp/copy" "$HEAD_REF"
+mv -f "$tmp/copy/.git" "$COPY/.git"; rmdir "$tmp/copy" "$tmp"
 git -C "$REPO" worktree repair "$COPY"
-git -C "$COPY" reset -q        # rebuilds the index only; no file changes
+git -C "$COPY" reset -q                                   # rebuilds the index only; no file changes
 ```
 
-Files, edits and untracked files come back as they were. What was staged and a merge that was under way do not: they lived in the lost record. When another copy has the branch checked out, attach with `--detach` at the saved `head`.
+Files, edits and untracked files come back as they were. What was staged and a merge that was under way do not: they lived in the lost record. When another copy has the branch checked out, pass the saved `head` commit as `HEAD_REF`, which attaches it detached.
 
 **What today's code needs first.** Neither place that makes a copy locks it (`launch` in `cli/src/lib.rs`, `WorktreeManager::create` in `cli/src/worktree.rs`), and neither place that removes one unlocks it (`drop_worktree`, `WorktreeManager::prune_orphans`). `run_git` in `cli/src/snapshot.rs` finds the path to convert on Windows by its place after `worktree add --detach`, so new flags must go behind it or that rule must change. `build` in `cli/src/updates.rs` runs a bare `prune`, but only in Ringo's private clone, not in the owner's repository.
 
 **Until T3 Code keeps its own copies locked.** The T3 Code build looked at (nightly of 20 December 2026) locks a copy only while it creates it. Lock the finished ones by hand, once for each repository, and again after new threads:
 
 ```bash
-git worktree list --porcelain | sed -n 's/^worktree //p' | grep '/\.t3/worktrees/' |
-  while IFS= read -r copy; do git worktree lock --reason "T3 Code thread: do not prune" "$copy"; done
+git worktree list --porcelain -z | while IFS= read -r -d '' line; do
+  case "$line" in "worktree "*/.t3/worktrees/*)
+    git worktree lock --reason "T3 Code thread: do not prune" "${line#worktree }" ;;
+  esac
+done
 ```
 
-An "already locked" message is harmless. The cost: T3 Code refuses to delete a locked copy until `git worktree unlock` is run on it.
+An "already locked" message is harmless; any other error means that copy is not protected. The cost: T3 Code refuses to delete a locked copy until `git worktree unlock` is run on it.
 
 **Tests to pin it:** a sandboxed `prune` that cannot see the copies leaves every record in place; a removal cut at each step is finished or locked again after a restart; a repair keeps edited, untracked and ignored files byte for byte; a thread whose record is deleted during a turn still shows that turn's reply; a separate clone in the copy's place is left alone.
 
