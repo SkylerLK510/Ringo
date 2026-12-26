@@ -1,24 +1,128 @@
 # Ringo desktop app
 
-**Status:** design proposal, 23 December 2026. No app code exists yet. Code references are to `main` at `78649cd`.
+**Status:** design proposal, 23 December 2026. The window was redesigned on 26 December 2026. No app code exists yet.
+Code references are to `main` at `78649cd`.
 
 Ringo gets a native Mac window that starts fast, stays quiet when nothing runs, and holds the same conversations as
-the terminal. This page covers how it is built and in what order. How it looks is on the
-[visual page](desktop-app/index.html), which is one HTML file: download it and open it in a browser. You can switch
-coats, day and night, and what the agents are doing.
+the terminal. This page covers what the window does, how it is built and in what order. The
+[visual page](desktop-app/index.html) shows all 18 screens in both coats, day and night, with Ringo's animations. It
+is one HTML file: download it and open it in a browser.
 
-| Siamese, day | Pink, day |
+| | Day | Night |
+| --- | --- | --- |
+| Siamese | ![Siamese by day: a cream thread bar, one open thread where Claude talks to Codex, and Ringo on the message box](desktop-app/siamese-day.png) | ![The same window in Siamese by night](desktop-app/siamese-night.png) |
+| Pink | ![The same window in Pink by day](desktop-app/pink-day.png) | ![The same window in Pink by night](desktop-app/pink-night.png) |
+
+## The window
+
+### Threads
+
+- **One main model per thread.** Its subagents work in the same thread. A message goes to the model or to one of them.
+- **Models talk across threads.** The owner asks Claude to talk to Codex, and Codex works in a thread of its own, new or
+  already open. Both models and their subagents can write to each other. Each thread shows the talk, and both can be
+  open side by side.
+- **They go on until they are done.** Checking in is an option: both threads pause every 10 messages and ask. It can be
+  set for one talk, or in Settings for all of them. Nobody has to choose before starting.
+- **The bar on the left shows who needs the owner.** A ring turns while a model works, a blue dot asks for an answer, a
+  clock marks a thread that starts by itself, and a strand joins two threads that talk.
+
+![Two threads side by side: Claude's thread on the left, and the thread where Codex and the subagents talk on the right](desktop-app/side-by-side.png)
+
+![A check-in: both threads are paused after 10 messages, with three ways on](desktop-app/check-in.png)
+
+### Normal and Experimental
+
+A thread uses Normal features unless the owner picks Experimental: in Settings for new threads, or in the model menu for
+one thread. An Experimental thread says so at the top, where the same choice opens, and has a flask in the bar. Nothing
+else in the window changes. A change starts with the next message, so a turn that is running keeps what it began with.
+[GUI modes](GUI-MODES-ARCHITECTURE.md) says what belongs in each. The choice stays hidden until there is something
+experimental to try, which is step 4 there.
+
+![An Experimental thread, with its label open: Normal, or Experimental, which can use more of the plan](desktop-app/experimental.png)
+
+### When a model runs out
+
+The dark card shows what is left of each plan and when it is full again. The model menu shows the same, and says when a
+model that is out comes back. When that happens in a thread, its work is saved and it offers three ways on: another
+model of the same plan in this thread, another vendor in a new thread, or waiting. A thread that waits starts by itself
+after the reset, as long as Ringo is open and the computer is awake.
+
+![Opus is out until Friday. The thread offers Sonnet, Codex or waiting](desktop-app/model-ran-out.png)
+
+### Search
+
+Search looks at what was said and which files changed, in every thread. It can be narrowed to a file, a model, or what
+is working now.
+
+![Five threads that mention a queue, with the word marked in each](desktop-app/search.png)
+
+### Look
+
+- Rust is Claude and green is Codex, in both coats. A blue dot means something needs the owner. A name always stands
+  beside a colour, so nothing depends on colour alone.
+- Siamese is the first coat, and Pink is in Settings. Day and night follow the computer unless the owner picks one.
+- The words on screen say "computer" and not "Mac", so the same screens fit Windows and Linux later.
+- Every setting has an answer from the start, so the first launch asks only for a folder.
+
+![Settings: coat, day or night, how models talk, permissions, features and providers](desktop-app/settings.png)
+
+### Ringo
+
+Ringo sits on the message box and is the status light. She hunts while a model works, plays with yarn in both models'
+colours while two threads talk, waves when something needs an answer, and pushes an empty bowl over when a plan runs
+out. She sleeps while a thread waits for a set time, hops when the checks pass and jumps when one fails. The visual page
+shows all of it. Her drawing is 46 pixels high, shown at twice that size, and one setting keeps her still.
+
+An artist is drawing the app icon, so there is none here. It needs:
+
+- 1024 × 1024, with the background and the cat on separate transparent layers, and square corners.
+- A normal, a dark and a single-colour version, and one for Pink.
+- Ears and eyes that still read at 16 pixels.
+- A written agreement on whether the art falls under the repository's Apache 2.0 licence or stays the artist's.
+
+### Coming from the terminal
+
+| In the terminal | In the window |
 | --- | --- |
-| ![The Siamese window: cream centre, brown edges, two agents at work and Ringo on the message box](desktop-app/siamese-day.png) | ![The same window in Pink](desktop-app/pink-day.png) |
+| `@claude`, `@codex` | Name the model in the message, or pick it under the message box |
+| `/discuss` | Two threads that talk |
+| `/handoff` | One of the ways on when a model runs out |
+| `/diff` | The Changes panel, with who changed what |
+| `/mode`, Shift-Tab | Under the message box. Full access is still typed each time and never remembered |
+| `ringo check` | A receipt at the end of the thread: what passed, and who reviewed it |
+| Everything else | The same commands, typed |
+
+Not drawn yet: a sign-in or an install while it runs, taking back a waiting line, applying or dropping a work copy,
+undoing a single turn, copying a Normal thread into an Experimental one, the question before a sign-out, and the held
+lines after a crash.
+
+### What this changes further down
+
+The contract in [The shared core](#the-shared-core) was written for one conversation that several agents share. These
+parts no longer fit. They have to be settled before the build plan's phase 1 moves the code behind them.
+
+| Contract | What the window needs |
+| --- | --- |
+| `Seen::to`, `State::addressee`: any agent, changing as they speak | The thread's main model or one of its subagents. A line for another model goes to another thread |
+| `State::talk`: a talk inside one conversation | A link between two conversations. It counts the messages and knows whether to check in. A pause stops both sides, and a crash may not deliver a message twice |
+| `Offer`: a handover inside one conversation | Another model of the same plan stays in the thread. Another vendor gets a new thread with the request and the changed files |
+| `OpenSpec`: what a thread is opened with | Its features (`ExecutionProfile`), and a change to them that waits for the next turn |
+| `Holds`: why lines wait | Two more reasons: a check-in, and a set time |
+| [Two threads in one folder](#several-projects) never run at the same time | Threads that talk usually share a project. The second one works in its own copy, and its files have to join the first one's changes. When that happens, and what a conflict looks like, is open |
+| `State::running` | Subagents as rows of their own, with a name, a state and a time |
+| `Read`: entries of one thread | A search over all of them |
+| `ProviderCommand` | Signing out, which the provider's own program does |
 
 ## Decisions
 
 | Decision | Why | Turned down |
 | --- | --- | --- |
 | Draw with gpui, from Ringo's own fork, on Metal | A streaming frame costs about 0.5 ms of processor time, and the app carries no browser | Electron and Tauri. A web view brings its own processes and its own idle cost |
+| One main model per thread, and threads that talk | It is always clear who gets a message, and each model keeps its own context | Several models answering in one conversation |
+| Talk until done, with check-in as an option | It works without a choice, and whoever wants a say can have one | Asking the owner to pick each time |
 | Link `ringo_cli` into the app | No server, port or protocol between the window and the engine | A background service. It would keep turns alive through a window crash, but adds a second program to version and secure |
 | Move the conversation rules into one shared core | A fix to queueing or handover reaches both front ends | Copying the rules into the window |
-| Fill in the first screen for people, and sign in through each provider's own program | Someone with a working agent can type at once, and Ringo never holds a login | A form for keys or passwords, and a setup wizard with steps |
+| Fill in the first screen for people, and sign in through each provider's own program | Someone with a working agent only picks a folder, and Ringo never holds a login | A form for keys or passwords, and a setup wizard with steps |
 | Give each open thread one owner on its own background thread | Git and shutdown can block for longer than a frame | A shared lock. The window would wait on it during a git snapshot |
 | Send the window the current picture, newest wins, and let it read finished entries from disk | Unread pictures cannot pile up, and a missed one never matters | Sending changes. They have to be merged, and a window that falls behind has to be rebuilt |
 | Mac first, on macOS 14 or later | One platform makes the speed goals testable. From macOS 14, gpui can stop the display timer when nothing changes | Windows and Linux at the same time. gpui supports both, so they can follow |
@@ -26,10 +130,10 @@ coats, day and night, and what the agents are doing.
 ## Connecting providers
 
 The first launch is one screen that is already filled in. While the window opens, Ringo looks for the agents on the
-Mac and checks who is signed in. If one is ready, the owner can type at once. The same screen sits in Settings, and
-the list is the `agents.json` the terminal already uses, so agents set up there are ready here.
+Mac and checks who is signed in. If one is ready, the owner picks a folder and starts typing. The same rows sit in
+Settings, and the list is the `agents.json` the terminal already uses, so agents set up there are ready here.
 
-![The first launch: Claude is ready, Codex has a Sign in button and Antigravity an Install button](desktop-app/first-launch.png)
+![The first launch: Claude is ready, Codex has a Sign in button, Antigravity an Install button, and anything else can be added](desktop-app/first-launch.png)
 
 | What Ringo finds | The row says | One click |
 | --- | --- | --- |
@@ -76,7 +180,9 @@ the list is the `agents.json` the terminal already uses, so agents set up there 
 - **A late answer changes nothing.** Each provider has a private attempt number. An install, a sign-in, a cancel and a
   removal each start a new one, and so does a check when none of them is running. A result that carries an older
   number is dropped, so a slow check from before a sign-in cannot turn the row back to `SignedOut`.
-- **It asks where it matters.** The `@` list shows providers that are not connected, with a Connect button. When a
+- **Signing out is the provider's own too.** Settings starts the provider's own sign-out. That signs out the terminal as
+  well, so Ringo says so and asks first.
+- **It asks where it matters.** The model menu shows providers that are not connected, with a Connect button. When a
   plan runs out and nobody can take over, the offer is to connect someone. When a login expires during a turn, the
   thread keeps the line and asks for a new sign-in.
 - **Nothing installs quietly.** The exact command is on screen before it runs, and Ringo never asks for an
@@ -308,7 +414,7 @@ pub enum Read { Entries(Range<u64>), Changes { turn: TurnId, from: u64 } }
   holds at most 256 entries or 256 KB of a diff, and the window asks for the next part when it is scrolled to. The core
   keeps one waiting read of each kind. A newer one replaces it, so answers nobody wants cannot pile up.
 - **Closing a window is not stopping.** The app holds each thread's `Port`, and the window only draws from it. Closing a
-  window stops the drawing and sends nothing, so its agents go on and its questions show in the sidebar. `ShutDown`
+  window stops the drawing and sends nothing, so its agents go on and its questions show in the thread bar. `ShutDown`
   stops the running turns and the background commands, notes both in the journal and ends with `Closed`. Quitting asks
   first when anything runs, then sends it to every thread. A thread that has no window, no turn, no background command
   and no waiting line is shut down by the app, and opens again from disk.
@@ -374,6 +480,22 @@ One frame at 120 Hz is 8.3 ms. A release that misses a goal does not ship.
 | Memory, ten threads open | 150 MB, app only | Not measured. The core keeps only what is still changing and pages the rest from disk. An entry that is still growing stays in memory whole, so long replies and command output are the risk |
 | App on disk | 40 MB | The terminal program is 5.7 MB |
 
+### Next to other apps
+
+Megabytes, on an M4 Pro on 22 and 23 December 2026. The other three each carry a copy of Chromium, 230 to 377 MB of
+their size on disk.
+
+| App | Memory in use | On disk |
+| --- | --- | --- |
+| T3 Code | 1,062 | 598 |
+| ChatGPT with Codex | 1,034 | 1,580 |
+| Claude | 693 | 685 |
+| Ringo, goal | 150 | 40 |
+
+This shows scale and is not a fair race. T3 Code was running an agent, and its figure is the middle of seven readings
+between 1,035 and 1,116 MB. The other two sat in the background and were read once. ChatGPT's figure leaves out 216 MB
+for the agent processes it bundles.
+
 ### Measured so far
 
 gpui's own `realistic_ui` benchmark, on an Apple M4 Pro at 1728 × 1080 and 2x scale, without a visible window. Three
@@ -408,15 +530,18 @@ Two more checks shaped the core:
 - Any change redraws the whole window. Only rows on screen are laid out, and unchanged text is not shaped again.
 - A streaming token reshapes its whole paragraph, which is why the open block of a reply stops at 4 KB.
 - gpui stops reusing drawn views while VoiceOver is on, so scrolling is measured with it on too.
-- Ringo's sprite is scaled to whole pixels ahead of time, because gpui only smooths images. She moves at 10 frames a
-  second, only while an agent works.
+- The design uses only what gpui draws: solid fills, straight blends of two colours, rounded corners, borders, shadows
+  and images. It has no blur behind a panel, no blend modes and no round gradients.
+- Ringo's sprite is scaled to whole pixels ahead of time, because gpui only smooths images. She moves at 12 frames a
+  second while a model works. Otherwise she plays her move once and holds still, so nothing is drawn. The visual page
+  repeats every move so it can be looked at.
 - The caret stops blinking after a few seconds. Blinking alone is an estimated 8 wake-ups a second, and the idle
   limit is 5.
 - gpui does not report Reduce Motion, so the app reads that setting from macOS itself.
 - gpui has no text selection, formatted-text view or multi-line input for every language. Selection and formatting
   are built on its text layout. The message box is a native `NSTextView` unless a gpui one passes the language
   tests.
-- The sidebar reads an index file. One real state folder holds over 12,000 sessions, and listing them today reads
+- The thread bar reads an index file. One real state folder holds over 12,000 sessions, and listing them today reads
   each one.
 
 ## Build plan
@@ -427,9 +552,9 @@ Each phase ends with something to run and a gate. A failed gate stops the next p
 | --- | --- | --- |
 | 0. Speed proof | One window replaying three recorded agent streams | Launch, key to screen, formatted text, scrolling with VoiceOver on, and idle all meet their limits. If plain text misses, the project stops. A native `NSTextView` inside the gpui window is tried here too: Ringo's sprite drawn over its edge, clipping, focus, and typing Japanese |
 | 1. Shared core | The ten moves below. The terminal gains crash recovery | Every existing check still holds after each move, and latency and idle results match the release before |
-| 2. One good thread | First launch and providers, both coats, message box, live replies, questions, stop and undo, one agent at a time | On a new Mac account, opened from the Dock: with an agent signed in, the first message needs no setup click. Signed out, each provider needs one click and its own page. Each install command is the vendor's current one, from a package manager or with a checksum where the vendor has either. Claude's way back through Terminal is on the visual page and has been tried. Then a day of real work without opening the terminal |
-| 3. Every day | Several projects, sidebar, Changes pane, command palette, plan limits | Ten threads under 150 MB, also while each one writes a single entry of 5 MB. If that misses, finished blocks of a growing entry move to disk. The app-wide cap on agents is set |
-| 4. Only in Ringo | Side-by-side lanes, handovers, the Done tag, `/discuss` | A handover and a crash in the middle of one both end with the right queue |
+| 2. One good thread | First launch and providers, both coats, message box, live replies, questions, stop and undo, one agent at a time | On a new Mac account, opened from the Dock: with an agent signed in, the first message needs no click but choosing a folder. Signed out, each provider needs one click and its own page. Each install command is the vendor's current one, from a package manager or with a checksum where the vendor has either. Claude's way back through Terminal is on the visual page and has been tried. Then a day of real work without opening the terminal |
+| 3. Every day | Several projects, thread bar, search, Changes and details panels, plan limits, waiting for a reset | Ten threads under 150 MB, also while each one writes a single entry of 5 MB. If that misses, finished blocks of a growing entry move to disk. The app-wide cap on agents is set |
+| 4. Only in Ringo | Threads that talk, side by side, check-ins, handovers, the receipt | A handover and a crash in the middle of one both end with the right queue. After a crash in the middle of a talk, no message is lost or delivered twice |
 | 5. Finish | Icon, notifications, menu bar item, signed updates | All goals measured on the signed app |
 
 Phases 0 and 1 do not depend on each other. Building gpui needs the full Xcode, because the command line tools have
@@ -468,6 +593,8 @@ Old saved conversations keep opening through the current code until move 6 has s
 - How Anthropic's rules apply to an app that starts Claude Code for its owner. They also say products that offer
   Claude Code may not restrict its sign-in methods, while Ringo turns away Console and API key logins today. Settle
   both with Anthropic before a release.
+- Writing to a subagent while it runs. If Claude or Codex does not let an app do that, the main model passes it on.
+- Starting a thread by itself after a plan resets, and a search over every thread.
 - That moving the rules is the larger half of the work. It is a guess.
 
 ## Not in the first version
