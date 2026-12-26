@@ -241,15 +241,15 @@ impl StateLedger {
             .count()
     }
 
-    /// How many briefs of this session have a receipt.
-    pub fn receipt_count(&self) -> usize {
-        let Ok(bytes) = fs::read(&self.receipts_path) else {
-            return 0;
-        };
+    /// The highest epoch a brief of this session has a receipt for, or 0. Fresh handoffs number theirs by job.
+    pub fn last_epoch(&self) -> u32 {
+        let bytes = fs::read(&self.receipts_path).unwrap_or_default();
         String::from_utf8_lossy(&bytes)
             .lines()
-            .filter(|line| serde_json::from_str::<CompactionInvariantReceipt>(line).is_ok())
-            .count()
+            .filter_map(|line| serde_json::from_str::<CompactionInvariantReceipt>(line).ok())
+            .map(|receipt| receipt.epoch)
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn rollout_distillates(&self) -> &[(String, String, u32)] {

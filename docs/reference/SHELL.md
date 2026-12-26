@@ -1122,7 +1122,8 @@ hooks, and says why in its log. That is so when a settings file:
 - cannot be read or is not valid JSON;
 - has an `ask` or `deny` rule for a path with one leading slash, such as `Read(/secrets/**)`, which Claude Code counts
   from the folder of that file;
-- sets `sandbox`, `disableAutoMode`, `env` or `apiKeyHelper`.
+- sets `disableAllHooks`, `sandbox`, `disableAutoMode`, `env` or `apiKeyHelper`, or limits the models, the effort or
+  the sign-in.
 
 - **The brief after a compaction** (`RINGO_EPOCH_BRIEF=1`). When Claude compacts, the hook puts
   `<ringo_epoch_brief>` back into its context: your rules and the rest of what the session's ledger holds. Claude

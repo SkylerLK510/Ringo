@@ -83,11 +83,24 @@ fn private_spill_dir(turn_dir: &Path) -> io::Result<PathBuf> {
 /// them. An error says what the turn would not follow, and then it must load the files itself and have no hooks.
 pub fn owner_claude_settings(files: &[PathBuf; 3]) -> Result<Value, String> {
     const SHARED: usize = 1;
-    // limits, sign-in and routing that do not carry over: paths count from the file that names them, a command would
-    // run, and a value may be a secret that `--settings` would show in the process list
-    const NOT_KEPT: [&str; 4] = ["sandbox", "disableAutoMode", "env", "apiKeyHelper"];
+    // Limits, sign-in and routing that Ringo does not pass on: paths count from the file that names them, how Claude
+    // Code joins them differs from key to key, and a value may be a secret `--settings` would show in the process
+    // list. `disableAllHooks` is the owner's word on Ringo's hooks too.
+    const NOT_KEPT: [&str; 11] = [
+        "sandbox",
+        "disableAllHooks",
+        "disableAutoMode",
+        "availableModels",
+        "enforceAvailableModels",
+        "deniedModels",
+        "maxEffortLevel",
+        "forceLoginMethod",
+        "forceLoginOrgUUID",
+        "env",
+        "apiKeyHelper",
+    ];
     let filled = |v: Option<&Value>| match v {
-        None | Some(Value::Null) => false,
+        None | Some(Value::Null | Value::Bool(false)) => false,
         Some(Value::Object(map)) => !map.is_empty(),
         Some(_) => true,
     };
@@ -180,7 +193,7 @@ pub fn merge_settings(base: &mut Value, over: Value) {
 /// owner's rules alone, each whole, the newest kept first. `None` when the brief does not match the ledger and could
 /// not be repaired: a wrong brief is worse than none.
 fn compact_context(ledger: &StateLedger, repo: Option<&Path>, limit: usize) -> Option<String> {
-    let epoch = (ledger.receipt_count() as u32).saturating_add(1);
+    let epoch = ledger.last_epoch().saturating_add(1);
     let mut brief = ledger.render_epoch_brief(epoch, 0, repo, false);
     if brief.xml.len() <= limit {
         let receipt = ledger.verify_and_sign(&mut brief, 0, repo);
@@ -632,7 +645,7 @@ mod tests {
                     "model": "claude-sonnet-4-6", "effortLevel": "high",
                     "modelSettings": {"a": {"effortLevel": "low"}, "b": {"effortLevel": "low"}},
                     "autoMode": {"soft_deny": ["no deploys"]},
-                    "hooks": {"PreToolUse": []}, "enabledPlugins": {"theirs": true}, "env": {}
+                    "hooks": {"PreToolUse": []}, "enabledPlugins": {"theirs": true}, "env": {}, "disableAllHooks": false
                 }"#,
                 r#"{
                     "permissions": {"deny": ["Bash(rm -rf:*)", "Read(.env)"], "ask": ["Read(~/.ssh/**)"]},
@@ -678,6 +691,8 @@ mod tests {
                 r#"{"permissions": {"disableAutoMode": "disable"}}"#,
                 "`disableAutoMode`",
             ),
+            (r#"{"disableAllHooks": true}"#, "`disableAllHooks`"),
+            (r#"{"availableModels": ["sonnet"]}"#, "`availableModels`"),
             (r#"{"sandbox": {"enabled": true}}"#, "`sandbox`"),
             (r#"{"env": {"ANTHROPIC_BASE_URL": "https://gateway"}}"#, "`env`"),
             (r#"{"apiKeyHelper": "get-key"}"#, "`apiKeyHelper`"),
@@ -731,6 +746,12 @@ mod tests {
 
         let second = handle_session_start_compact(&dir, None);
         assert!(context(&second).contains("<ringo_epoch_brief epoch=\"2\">"));
+
+        // a fresh handoff's brief has its job's number, and the next one comes after it
+        let mut handoff = ledger.render_epoch_brief(10, 0, None, false);
+        ledger.verify_and_sign(&mut handoff, 0, None);
+        let third = handle_session_start_compact(&dir, None);
+        assert!(context(&third).contains("<ringo_epoch_brief epoch=\"11\">"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
