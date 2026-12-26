@@ -52,9 +52,9 @@ def runs_root():
 def vendor_of(backend):
     """The company behind a review backend, as far as its name says: presets and the claude:/codex: forms."""
     name = backend.split('@', 1)[0]
-    if name == 'claude' or name.startswith('claude:'):
+    if name in ('claude', 'claude-api') or name.startswith('claude:'):
         return 'claude'
-    if name in ('codex', 'codex-chatgpt', 'codex-search', 'openai-plan') or name.startswith(('codex:', 'openai-plan:')):
+    if name in ('codex', 'codex-chatgpt', 'codex-search', 'codex-api', 'openai-plan') or name.startswith(('codex:', 'openai-plan:')):
         return 'codex'
     if name.startswith('ollama:'):
         return 'local'
@@ -64,9 +64,9 @@ def vendor_of(backend):
 def program_of(backend):
     """The program a backend runs, for the preflight check that it is installed."""
     name = backend.split('@', 1)[0]
-    if name == 'claude':
+    if name in ('claude', 'claude-api'):
         return 'claude'
-    if name in ('codex', 'codex-chatgpt', 'codex-search'):
+    if name in ('codex', 'codex-chatgpt', 'codex-search', 'codex-api'):
         return 'codex'
     if name == 'openai-plan' or name.startswith('openai-plan:'):
         return 'openai-plan'
@@ -246,8 +246,13 @@ def resolve_context_mode(cli_mode=None, env=None):
     return resolve_context_mode_detail(cli_mode, env)[0]
 
 
-def run_review(repo, base, head, reviewer, folder, timeout, max_cost, context_mode=None):
-    """Run Ringo's review pipeline as its own process; return the review part of the receipt."""
+# The variable that each backend that bills an API key takes it from.
+KEY_VARIABLE = {'claude-api': 'ANTHROPIC_API_KEY', 'codex-api': 'CODEX_API_KEY'}
+
+
+def run_review(repo, base, head, reviewer, folder, timeout, max_cost, context_mode=None, key=None):
+    """Run Ringo's review pipeline as its own process; return the review part of the receipt. key: the API key the
+    reviewer bills, given to this process alone."""
     trace, out = folder / 'review', folder / 'review.md'
     mode, reason = resolve_context_mode_detail(context_mode)
     argv = [sys.executable, str(ROOT / 'ringo.py'), 'review', '--repo', str(repo), '--base', base, '--head', head,
@@ -257,7 +262,8 @@ def run_review(repo, base, head, reviewer, folder, timeout, max_cost, context_mo
         argv += ['--timeout', str(timeout)]
     if max_cost is not None:
         argv += ['--max-cost', str(max_cost), '--unpriced-call-usd', '0']
-    proc = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    env = {**os.environ, KEY_VARIABLE[reviewer.split('@', 1)[0]]: key} if key else None
+    proc = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env)
     (folder / 'review.stderr').write_text(proc.stderr, encoding='utf-8')
     try:
         state = json.loads((trace / 'state.json').read_text(encoding='utf-8'))
@@ -357,6 +363,9 @@ def main(argv=None):
                         help='optional author turn cost in USD (or RINGO_AUTHOR_COST_USD); distinct from reviewer cost')
     parser.add_argument('--reviewer', help='the review backend (default: an installed one from another vendor than '
                                            'the author); any `ringo review --backend` form')
+    parser.add_argument('--reviewer-key-stdin', action='store_true',
+                        help='read the API key of a claude-api or codex-api reviewer from stdin: the checks, which are '
+                             'the project\'s own commands, never get it')
     parser.add_argument('--no-review', action='store_true', help='run the checks only: no model call')
     parser.add_argument('--trust-checks', action='store_true',
                         help=f'run {CHECKS_FILE} even though it is new or changed in this change (the owner\'s call '
@@ -449,6 +458,13 @@ def main(argv=None):
                 author_cost_usd = parsed_cost
         except ValueError:
             pass
+    key = None
+    if args.reviewer_key_stdin:
+        if (args.reviewer or '').split('@', 1)[0] not in KEY_VARIABLE:
+            return blocked('--reviewer-key-stdin needs --reviewer claude-api or codex-api', folder=folder)
+        key = sys.stdin.readline(4096).strip()
+        if not key:
+            return blocked('no API key came on stdin', folder=folder)
     review_wanted = not args.no_review
     reviewer, why = (args.reviewer, 'chosen with --reviewer') if args.reviewer else (None, None)
     if review_wanted and not reviewer:
@@ -527,7 +543,8 @@ def main(argv=None):
 
     review = None
     if review_wanted and (all(c['passed'] for c in results) or args.review_on_fail):
-        review = run_review(repo, base, head, reviewer, folder, args.timeout, args.max_cost, args.context_mode)
+        review = run_review(repo, base, head, reviewer, folder, args.timeout, args.max_cost, args.context_mode,
+                            **({'key': key} if key else {}))
     elif review_wanted:
         review = {'reviewer': reviewer, 'status': 'skipped', 'reason': 'a check failed (pass --review-on-fail)',
                   'findings': []}

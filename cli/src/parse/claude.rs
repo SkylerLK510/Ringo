@@ -73,13 +73,14 @@ impl Parser {
             ("system", "init") => {
                 let source = s(e, "apiKeySource");
                 match (self.bills_key, source) {
-                    (false, "" | "none") | (true, "ANTHROPIC_API_KEY") => {}
-                    (false, _) => {
+                    (None, "" | "none") => {}
+                    (Some(chosen), source) if source == chosen => {}
+                    (None, _) => {
                         return self.fail(format!(
                             "claude is using an API key ({source}), not the subscription login"
                         ));
                     }
-                    (true, _) => {
+                    (Some(_), _) => {
                         return self.fail("claude is not using the API key that /billing chose".into());
                     }
                 }

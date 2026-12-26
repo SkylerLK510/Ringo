@@ -53,7 +53,10 @@ the network, and one hidden box.
 
 `op://vault/item/field` through 1Password's `op read`, and `keychain:SERVICE/ACCOUNT` through macOS `security`. Ringo calls
 the tool after the owner's yes, and the tool asks for its own unlock. Ringo keeps the reference, never the value. MCP
-servers from [4.3](4-MORE-AGENTS-AND-MCP.md#pull-request-43-one-mcp-list) can name such a reference in place of a variable.
+servers from [4.3](4-MORE-AGENTS-AND-MCP.md#pull-request-43-one-mcp-list) can name such a reference in place of a variable:
+`--env LINEAR_TOKEN=op://VAULT/ITEM/FIELD`. The agent then starts `ringo mcp-start`, which reads the value and becomes the
+server, so the agent's own environment does not hold it. `security` is asked with `-g`, since `-w` prints a password that
+is not plain ASCII as bare hex.
 `op` is not installed on the machine this was written on, so it needs a real try.
 
 ## Schedules
@@ -89,7 +92,9 @@ hours and before its next time. Else show it as missed. Several missed times are
 - Runs do not pile up. When one is still going, the next is skipped and counted as skipped.
 - Skip while the plan's limit is used up, and say so. Stop after 3 failures in a row.
 - The list shows the tokens each one has used. Unknown stays unknown.
-- An agent may *suggest* a schedule. It becomes one when the owner says yes to its text, time and end.
+- An agent may *suggest* a schedule, with the step `schedule WHEN TEXT` of Ringo's own tool. It becomes one when the owner
+  says yes to its text, time, end, agent and mode, in auto and full mode too, and never "for this session". Only a turn the
+  owner asked for can suggest one: no helper, peer, schedule or read mode.
 - `AGENTS.md` asks that every new way to make calls has a bound, and a test that pins the count.
 
 ### Pull request 5.5: with Ringo closed
@@ -109,8 +114,8 @@ Ringo is in memory between runs, and there is no port to secure.
 - The terminal bell cannot ring here. Use `osascript` or `notify-send`, with the same rule on what the text may say as in
   [2.1](2-ALERTS-AND-MENTIONS.md#pull-request-21-alerts).
 - A timer gives a bare environment. Keep the full paths of the agents and the `PATH` from when it was made, and no other
-  variable. An API key is not in it. So a schedule on an agent that bills a key (4.4) runs only while a shell is open, until
-  a password manager's reference (5.2) can be read without a prompt.
+  variable. An API key is not in it. So a schedule on an agent that bills a key (4.4) runs only while a shell is open. That
+  holds for a key in a password manager too, which could ask to be unlocked with nobody there.
 - The lock from 5.3 decides between the timer and an open shell. An open shell on that folder goes first.
 - 30 minutes for one run unless the owner says otherwise, and then its whole process group is stopped.
 - Refuse to make, change or run a schedule under `RINGO_CHILD` and `RINGO_PIPELINE_CHILD`. An agent must not plant one.
@@ -135,12 +140,14 @@ Not here: a web address that others call to start work. It would open a port and
 
 - With Ringo closed on Windows: Task Scheduler was not tried, so `/schedule closed on` says that Ringo has to be open.
   `run --secret` needs a Unix socket, so it is not there either.
-- An agent cannot suggest a schedule. The owner makes each one.
-- MCP servers cannot name a password manager's reference yet; they name variables.
+- An agent can suggest a schedule only where Ringo's own tool asks the owner. In any other turn the step gives back the
+  line for the owner to type.
+- With Ringo closed, a server whose secret a password manager holds starts only if that gives it without a question.
 - A closed run knows that a plan is used up from the usage log. When the log has nothing about it, the run finds out
   itself and is then counted as skipped.
 - The macOS timer was tried for real, with a stand-in agent: it set itself again between two runs and was gone after the
-  last. Sleep past a due time, the Linux timer, `op` and a live keychain were not.
+  last. Sleep past a due time, the Linux timer and `op` were not. How macOS `security` answers was read from a real keychain,
+  made for that and deleted.
 
 ## Tests
 

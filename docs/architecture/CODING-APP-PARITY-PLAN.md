@@ -1,6 +1,6 @@
 # Coding app parity plan
 
-**Status:** 24 December 2026. Files 1, 2 and 5 are built, the rest is a plan. Every claim about Ringo was checked against
+**Status:** 24 December 2026. Files 1, 2, 4 and 5 are built, each with a list of what is not; the rest is a plan. Every claim about Ringo was checked against
 `main` at `a669e01`, before either was built. What other coding apps offer comes from the earlier draft and was not checked again.
 
 The aim is for Ringo to cover the whole of a coding day, as T3 Code, Cursor, the Codex app and Claude Code Desktop do,
@@ -28,11 +28,11 @@ at, agreeing on a plan) and after it (reviewing part of a change, getting it to 
 | **Finding an old conversation** | `ringo --resume` lists the newest ten for this folder | **Built** (file 2): search, names, and a view over all projects |
 | **Pasting a picture** | macOS only | **Built** (file 2): Linux and Windows. `/attach PATH` worked there |
 | **`/env` does not run anything remotely** | It saves SSH, Docker and cloud targets and tells the agent about them | Running a turn there |
-| **Only Claude, Codex and agy have real adapters** | Grok and added agents give plain text, with no usage and no permission prompts | An [Agent Client Protocol](https://agentclientprotocol.com/) adapter |
-| **MCP servers are managed elsewhere** | `/connect` pauses known services and the web | Adding or removing a server once for every agent |
+| **Only Claude, Codex and agy have real adapters** | Grok and added agents give plain text, with no usage and no permission prompts | **Built** (file 4): an [Agent Client Protocol](https://agentclientprotocol.com/) adapter, which works in copies only |
+| **MCP servers are managed elsewhere** | `/connect` pauses known services and the web | **Built** (file 4): one list, for Claude, Codex and ACP agents |
 | **An agent cannot use a password safely** | API keys are taken out of every agent's environment | **Built** (file 5): a way for Ringo to run a command with a secret that the agent never sees |
 | **No timed work** | Vendors' scheduling tools are turned off | **Built** (file 5): a schedule Ringo owns, which also runs with Ringo closed |
-| **Someone with only an API key cannot use the shell** | Keys are removed, and an agent signed in with one is turned away | A choice for each agent to bill an API key, off until the owner turns it on |
+| **Someone with only an API key cannot use the shell** | Keys are removed, and an agent signed in with one is turned away | **Built** (file 4): a choice for Claude and Codex to bill an API key, off until the owner turns it on |
 | **No other program can join a conversation** | One shell, in one terminal | A protocol for other clients |
 
 ## What the draft had wrong
@@ -115,7 +115,7 @@ The owner asked for T3 Code's way. Its source and docs were read at `4f83dee4`, 
 | --- | --- |
 | Runs the Claude Code that the user installed, unmodified | The same today |
 | Sign-in is Claude Code's own, in the browser. It never asks for the password | The same today |
-| Offers both a Claude subscription and Anthropic Console, and takes API keys | The subscription, and an API key when the owner chooses it (4.4). Not a Console login |
+| Offers both a Claude subscription and Anthropic Console, and takes API keys | The subscription, and an API key or a Console login when the owner chooses it (4.4) |
 | Resells nothing. Each person pays their own provider | The same today |
 
 The third row matters beyond convenience: Anthropic says a product that runs Claude Code may not "remove, disable, or

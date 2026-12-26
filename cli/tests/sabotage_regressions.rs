@@ -98,6 +98,7 @@ fn harness_max_tokens_skips_probe() {
         argv: vec!["x".into()],
         style: "plain".into(),
         subscription_auth: None,
+        api_key: None,
         lean: None,
         tools: None,
         uncached: false,

@@ -1748,6 +1748,7 @@ fn rust_watch(case: &Value, sink: &Arc<Mutex<String>>) -> String {
         argv: vec![],
         style: "plain".into(),
         subscription_auth: None,
+        api_key: None,
         lean: None,
         tools: None,
         uncached: false,
@@ -1889,6 +1890,7 @@ fn leash_and_watch_serve_the_call_watch_interface() {
         argv: vec![],
         style: "plain".into(),
         subscription_auth: None,
+        api_key: None,
         lean: None,
         tools: None,
         uncached: false,
@@ -1939,6 +1941,7 @@ fn rust_pure(fn_name: &str, a: &Value, roots: &[PathBuf]) -> Value {
                 argv: vec![],
                 style: "plain".into(),
                 subscription_auth: None,
+                api_key: None,
                 lean: None,
                 tools: None,
                 uncached: false,
@@ -2076,6 +2079,10 @@ fn small_helpers_match_python() {
         "codex-search@/low",
         "codex:x@m",
         "x@codex-chatgpt",
+        "claude-api",
+        "codex-api",
+        "codex-api@m/low",
+        "claude-api:x",
     ] {
         cases.push(json!(["tool_access", [name]]));
     }
@@ -2106,6 +2113,13 @@ fn small_helpers_match_python() {
         "ollama:q@x",
         "@m",
         "claude:x@m",
+        "claude-api",
+        "claude-api@opus",
+        "claude-api@opus/high",
+        "claude-api@",
+        "codex-api",
+        "codex-api@m/high",
+        "codex-api@m/huge",
     ] {
         cases.push(json!(["backend", [spec]]));
     }
@@ -2195,6 +2209,11 @@ fn small_helpers_match_python() {
         "codex:codex exec --json",
         "codex@gpt-6-luna/low",
         "mytool",
+        "claude-api",
+        "claude-api@opus",
+        "codex-api",
+        "codex-api@/low",
+        "codex-api:x",
     ] {
         cases.push(json!(["surface", [name]]));
         cases.push(json!(["billing", [name]]));
@@ -2620,6 +2639,7 @@ fn backend_of(v: &Value) -> Backend {
         subscription_auth: v.get("subscription_auth").and_then(Value::as_bool),
         lean: v.get("lean").and_then(Value::as_bool),
         tools: strs("tools"),
+        api_key: v.get("api_key").and_then(Value::as_str).map(str::to_string),
         uncached: v.get("uncached").and_then(Value::as_bool).unwrap_or(false),
     }
 }

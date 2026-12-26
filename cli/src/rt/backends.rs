@@ -21,13 +21,11 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+const CLAUDE: &str = "claude -p --setting-sources project --strict-mcp-config --disable-slash-commands --tools \"\" \
+                      --no-session-persistence --model sonnet";
 /// `JUDGE_PRESETS`: preset name and command line, in the Python dict's order.
-pub const JUDGE_PRESETS: [(&str, &str); 4] = [
-    (
-        "claude",
-        "claude -p --setting-sources project --strict-mcp-config --disable-slash-commands --tools \"\" \
-         --no-session-persistence --model sonnet",
-    ),
+pub const JUDGE_PRESETS: [(&str, &str); 6] = [
+    ("claude", CLAUDE),
     (
         "codex",
         "codex exec --ignore-user-config --ignore-rules --disable apps --disable plugins \
@@ -64,6 +62,24 @@ pub const JUDGE_PRESETS: [(&str, &str); 4] = [
          -c include_collaboration_mode_instructions=false -c analytics.enabled=false \
          -c 'project_doc_max_bytes=0' -c 'forced_login_method=\"chatgpt\"' \
          -c 'model_provider=\"openai\"' -c 'web_search=\"live\"' \
+         --skip-git-repo-check --ephemeral -s read-only --color never --json -",
+    ),
+    // The same calls billed to an API key the person chose for them (the shell's /billing): never a default, and never
+    // what another preset falls back to. Without the key they fail; they do not use the plan's login.
+    ("claude-api", CLAUDE),
+    (
+        "codex-api",
+        "codex exec --ignore-user-config --ignore-rules --disable apps --disable plugins \
+         --disable hooks --disable shell_tool --disable unified_exec --disable skill_search \
+         --enable skip_host_skill_discovery --disable unbounded_connection_retries \
+         --disable sleep_tool --disable goals --disable view_image --disable image_generation \
+         --disable default_mode_request_user_input --disable multi_agent \
+         -c agents.enabled=false -c tools.experimental_request_user_input.enabled=false \
+         -c include_environment_context=false \
+         -c include_permissions_instructions=false -c skills.include_instructions=false \
+         -c include_collaboration_mode_instructions=false -c analytics.enabled=false \
+         -c 'project_doc_max_bytes=0' -c 'forced_login_method=\"api\"' \
+         -c 'model_provider=\"openai\"' -c 'web_search=\"disabled\"' \
          --skip-git-repo-check --ephemeral -s read-only --color never --json -",
     ),
 ];
@@ -513,12 +529,12 @@ pub(crate) fn env_set(env: &mut Env, key: &str, value: OsString) {
 /// Flags such as --ignore-user-config do not stop the CLI from loading the global $CODEX_HOME/AGENTS.md,
 /// ~/.codex/skills, its memories or ~/.agents/skills; a fresh home does.
 #[cfg(unix)]
-fn codex_home(root: &Path, env: &mut Env) -> Result<Login> {
+fn codex_home(root: &Path, env: &mut Env, login: bool) -> Result<Option<Login>> {
     let (home_dir, private) = (root.join("home"), root.join("codex"));
     py::mkdir(&home_dir, 0o700, false, false)?;
     py::mkdir(&private, 0o700, false, false)?;
     let owner = owner_auth()?;
-    let snapshot = std::fs::read(&owner).ok(); // no login to copy: the call runs without one and fails the normal way
+    let snapshot = login.then(|| std::fs::read(&owner).ok()).flatten(); // no login to copy: the call runs without one and fails the normal way
     let copy = private.join("auth.json");
     if let Some(bytes) = &snapshot {
         create_private(&copy, bytes)?;
@@ -531,7 +547,8 @@ fn codex_home(root: &Path, env: &mut Env) -> Result<Login> {
     }
     env_set(env, "HOME", home_dir.into_os_string());
     env_set(env, "CODEX_HOME", private.into_os_string());
-    Ok(Login { owner, snapshot, copy })
+    // a call that bills an API key gets no copy of the login, and there is none to write back
+    Ok(login.then_some(Login { owner, snapshot, copy }))
 }
 
 /// `_lean_codex(argv, private, env, timeout_s)`: argv with Codex's agent prompt replaced by CODEX_INSTRUCTIONS and,
@@ -1062,6 +1079,8 @@ pub struct Isolated {
     pub lean: bool,
     /// Claude Code does not write this prompt to its cache, unless the caller's environment already says either way.
     pub uncached: bool,
+    /// The one key variable the command gets back, because the person chose to bill it; without it there is no call.
+    pub api_key: Option<String>,
     /// timeout_s becomes a soft limit (see Watch and wait); the call is never killed at it.
     pub watch: Option<Arc<dyn Watch>>,
 }
@@ -1118,6 +1137,17 @@ pub fn run_isolated(argv: &[String], prompt: &str, timeout_s: f64, kw: Isolated)
         }
         if kw.subscription_auth {
             env.retain(|(k, _)| !scrubbed(k));
+        }
+        if let Some(name) = &kw.api_key {
+            let codex = (name == "CODEX_API_KEY").then_some("OPENAI_API_KEY");
+            let held = |var: &str| std::env::var(var).ok().filter(|v| !v.trim().is_empty());
+            let Some(value) = held(name).or_else(|| codex.and_then(held)) else {
+                return Err(judge_error(
+                    format!("{name} is not set, and this backend bills an API key, never the plan"),
+                    true,
+                ));
+            };
+            env_set(&mut env, name, value.into());
         }
         let tmp = py::mkdtemp("council-judge-")?;
         let inside = isolated_call(&tmp, argv, prompt, timeout_s, &kw, env);
@@ -1193,7 +1223,7 @@ fn isolated_call(
     let (mut ended, mut returncode, mut threads) = (None, None, Vec::new());
     let limit = kw.watch.as_ref().map_or(timeout_s, |w| w.limit_s());
     let login = if kw.codex_home {
-        Some(codex_home(tmp, &mut env)?)
+        codex_home(tmp, &mut env, kw.api_key.is_none())?
     } else {
         None
     };

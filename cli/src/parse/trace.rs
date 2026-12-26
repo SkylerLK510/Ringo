@@ -28,11 +28,19 @@ impl Parser {
                     cache_read: u(usage, "cache_read"),
                     output: u(usage, "output"),
                 };
-                vec![
+                let mut notes = vec![
                     Note::Call,
                     Note::Tokens(tokens),
                     Note::Log(format!("{step}: {status}, {} tokens", tokens.total())),
-                ]
+                ];
+                // on the plan the price is only what the call would have cost, so it is kept for a call that bills a key
+                if s(e, "backend").split('@').next() == Some("claude-api") {
+                    notes.push(match usage.get("cost_usd").and_then(Value::as_f64) {
+                        Some(cost) => Note::CostUsd(cost),
+                        None => Note::Uncounted,
+                    });
+                }
+                notes
             }
             _ => Vec::new(),
         }

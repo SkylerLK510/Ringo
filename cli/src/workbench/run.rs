@@ -237,6 +237,23 @@ impl Workbench {
         (Ok(out), res.ok)
     }
 
+    /// What became of `schedule WHEN TEXT`. Ringo's shell has made the schedule by now if the owner said yes, and only then
+    /// was this call allowed; the tool itself can make none.
+    pub(super) fn scheduled(&self, asked: &str, total_steps: usize) -> Result<String, String> {
+        if total_steps != 1 {
+            return Err("refused: a `schedule` step must be the only step in its `do` call".into());
+        }
+        if !(self.cfg.asked && self.cfg.schedules) {
+            return Err(format!(
+                "not scheduled: this turn cannot ask the owner. Tell them the line that does it: /schedule {asked}"
+            ));
+        }
+        if !self.granted {
+            return Err("not scheduled: the owner did not say yes".into());
+        }
+        Ok(format!("== schedule {asked} \u{b7} the owner said yes\n"))
+    }
+
     /// Runs a command and waits for it, or with `start` only until it is under way. One that takes longer than a call
     /// waits goes on in the background, where there is something to keep it.
     pub(super) fn command(

@@ -3,7 +3,8 @@
 Before: [plan, build and fork](3-PLAN-BUILD-AND-FORK.md) · [Back to the plan](../CODING-APP-PARITY-PLAN.md) ·
 Next: [secrets and schedules](5-SECRETS-AND-SCHEDULES.md)
 
-**Status:** 4.1, 4.3 and 4.4 are built, except the parts under [Not built yet](#not-built-yet). **Needs:** 3.1 (an answer
+**Status:** 4.1, 4.3, 4.4 and 4.5 are built, except the parts under [Not built yet](#not-built-yet). 4.2 waits for a real
+turn. **Needs:** 3.1 (an answer
 names its question).
 
 **Goal:** a new agent joins with an entry in `agents.json` and no new parser, an MCP server is set up once for all, and
@@ -109,9 +110,11 @@ but claude.ai and ChatGPT. The parser fails a Claude turn whose `apiKeySource` i
 | Codex with `-c cli_auth_credentials_store="ephemeral"` | The key stays in memory, and the saved login is neither used nor changed | Start Codex this way when it bills a key |
 | `agy`, Grok, added agents | Not tried | Plan only, and `/billing` says so |
 
-- **Ringo keeps the name of the variable, never the key.** It is read from the environment Ringo was started in. When 5.2
-  is built, a password manager's reference can take its place. A key typed into the message box is refused.
-- An agent signed in to Anthropic Console in its own way counts as `api` too, and needs no variable.
+- **Ringo keeps where the key is, never the key.** It is read from the environment Ringo was started in, or from the
+  password manager that a reference names (`/billing claude api 5 from op://VAULT/ITEM/FIELD`), again for each turn. A key
+  typed into the message box is refused.
+- Claude Code signed in to the Claude Console bills API credits, so that is a choice too: `/billing claude api 5 from
+  login`. Until it is made such a login is turned away, as before.
 - `agent_env` still removes everything and then adds back the one variable. The other vendor's key, the endpoint
   overrides and the cloud switches stay out. For Codex nothing is added back: the key goes over its input.
 - **Check it both ways.** A turn that should use the plan and reports a key fails, as now. A turn that should use the key
@@ -132,10 +135,19 @@ Change with it: "never API keys" in the [user guide](../../guides/USER-GUIDE.md)
 
 ## Pull request 4.5: the same choice for `ringo check` and reviews
 
-These run through other code, in Rust and Python (`run_isolated`). A key can be used there already, with a `claude:COMMAND`
-backend or the `codex` one. This pull request makes the shell's `/check` and reviews follow `/billing` without that. The
-`claude` and `codex-chatgpt` presets keep their promise and stay on the plan. The receipt names what was billed. Both
-languages change together, and the parity gates pass.
+The shell's `/review`, its automatic review and the review of `/check auto review` follow `/billing`. The `claude` and
+`codex-chatgpt` presets keep their promise and stay on the plan. Beside them, in Rust and in Python, are `claude-api` and
+`codex-api`: the same calls with the same restrictions, billed to one key.
+
+- Such a call gets one variable back, `ANTHROPIC_API_KEY` or `CODEX_API_KEY`, after every other one is taken out. Without it
+  the call fails and does not go to the plan. A Codex call has no copy of the ChatGPT login, so it could not. Tried with
+  codex-cli 0.180.0 and a false key: OpenAI refused that key, and it was in no file.
+- **The project's own tests do not get the key.** `ringo check` runs them, so the shell hands it the key over its input
+  (`--reviewer-key-stdin`), and only the review's process has it.
+- A review counts toward the day's limit. At the limit, or when the key cannot be read, there is no review and the reason is
+  said; the project's tests still run. One with a call that did not say its cost is shown as not known.
+- The receipt and the trace name the backend (`claude-api`), and its `billing` is `api`.
+- A Console login is refused for a review: a call cannot tell it from the plan's before it is made.
 
 ## Tests
 
@@ -150,15 +162,18 @@ languages change together, and the parity gates pass.
   started exactly as before.
 - No secret's value is in `ps`, the state folder, the log or `events.jsonl`.
 
+- A stand-in for `op` holds a key and a server's token: each is in the environment of the one program it is for, and in no
+  argument, file or log. The project's tests write down their environment while a review bills a key, and it is not there.
+
 ## Not built yet
 
 - 4.2: no ACP agent works in the owner's folder. `agy acp` 1.5.27 was started and asked for a session here, with no
-  prompt sent, so no ACP agent has taken a real turn yet.
-- 4.5: `ringo check` and reviews stay on the plan. A first version was taken out again: it did not count toward the day's
-  limit, and it wrote `api` on Codex reviews that had stayed on the plan.
-- A login of Anthropic Console does not count as `api`: Ringo turns it away as before.
-- A server or a key cannot come from a password manager's reference (5.2). Both name a variable.
-- No turn was billed to a real key. How Claude and Codex take one was tried with false keys, and the rest with stand-ins.
+  prompt sent, so no ACP agent has taken a real turn yet. That turn uses the owner's plan, so it needs their word.
+- A review cannot bill a Console login. Outside the shell, `ringo review --backend claude` with such a login bills API
+  credits while its record says `subscription`: the preset removes keys, and does not look at how Claude Code is signed in.
+- `/ask`, `/design`, `/research` and `/work` stay on the plan, as does what is started outside the shell.
+- No turn or review was billed to a real key. How Claude and Codex take one was tried with false keys, and the rest with
+  stand-ins. 1Password's `op` is not installed here, so its references were tried with a stand-in too.
 - An agent whose Codex turn cannot ask uses only the tools that a server calls read-only (seen with codex-cli 0.179.0 and
   a stand-in for the model).
 

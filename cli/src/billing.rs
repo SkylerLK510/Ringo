@@ -1,26 +1,38 @@
 //! Which agents bill an API key in place of the owner's plan. None, until the owner says so for one of them; a plan that is
 //! used up never leads here. Ringo keeps the choice, a daily limit and what was spent, and never the key: it is read from
-//! the environment Ringo was started in, for one launch at a time.
+//! the environment Ringo was started in, or from the password manager that holds it, for one launch at a time. Claude Code
+//! can also be signed in to the Claude Console, whose API credits its turns then bill: that is a key too, one that Claude
+//! Code keeps itself.
 
 use crate::registry::{Adapter, Agent};
 use crate::schedules::{SystemTz, WallTz, now_unix};
+use crate::secrets::{self, SecretRef, SecretValue};
 use crate::state_file;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 const FILE: &str = "billing.json";
 /// The agents a key was tried with.
 const ACCOUNTS: [&str; 2] = ["claude", "codex"];
 pub const NOT_SENT: &str = "not sent: that looks like an API key, and an agent would keep it in its conversation. /billing \
-                            takes a key from the environment Ringo is started in";
+                            takes a key from the environment Ringo is started in, or from a password manager";
+/// What `from` holds for Claude Code's own Console login. Anything else there is a reference to a password manager.
+const LOGIN: &str = "login";
+/// How long the owner has to unlock the password manager. The shell waits for it.
+const UNLOCK: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 struct Account {
     /// The most for one day, in dollars (Claude) or tokens (Codex). With none, the agent is on its plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     daily_limit: Option<f64>,
+    /// Where the key is, when it is not in the environment: `login`, or a reference such as `op://vault/item/field`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from: Option<String>,
     #[serde(default)]
     spent: f64,
     /// The day `spent` is of, by the clock on the wall (`YYYY-MM-DD`).
@@ -37,12 +49,56 @@ struct Store {
     agents: BTreeMap<String, Account>,
 }
 
+/// Where the key of a billed agent is.
+#[derive(Clone, Debug, PartialEq)]
+enum Source {
+    Environment,
+    /// Claude Code is signed in to the Claude Console.
+    Login,
+    Ref(SecretRef),
+}
+
+impl Source {
+    /// Fails on what this Ringo does not know: another one may have written it.
+    fn of(account: &str, kept: Option<&str>) -> Result<Source, String> {
+        match kept {
+            None => Ok(Source::Environment),
+            Some(LOGIN) if account == ACCOUNTS[0] => Ok(Source::Login),
+            Some(LOGIN) => Err(format!(
+                "only claude can bill its own Console login: name the key of {account} by a variable or a reference"
+            )),
+            // never said again: it may be the key itself
+            Some(other) => secrets::parse_ref(other).unwrap_or_else(|| {
+                Err("after `from` goes `login` for a Claude Console login, or where a password manager holds the key: \
+                     op://VAULT/ITEM/FIELD or keychain:SERVICE/ACCOUNT. Ringo does not take the key itself"
+                    .into())
+            }).map(Source::Ref),
+        }
+    }
+
+    fn kept(&self) -> Option<String> {
+        match self {
+            Source::Environment => None,
+            Source::Login => Some(LOGIN.into()),
+            Source::Ref(reference) => Some(reference.display_ref()),
+        }
+    }
+
+    fn said(&self, account: &str) -> String {
+        match self {
+            Source::Environment => format!("the key in {}", vars(account)[0]),
+            Source::Login => "Claude Code's Console login".into(),
+            Source::Ref(reference) => format!("the key at {}", reference.display_ref()),
+        }
+    }
+}
+
 /// A key for one launch, and where it came from.
 pub struct Key {
     /// Whose account it bills: `claude` or `codex`.
     pub account: &'static str,
-    var: &'static str,
-    value: String,
+    /// None for a Console login, which Claude Code reads itself.
+    value: Option<SecretValue>,
     /// What is left of the day's limit.
     pub left: f64,
 }
@@ -51,17 +107,47 @@ impl Key {
     /// Gives it to Claude Code, which takes a key from its environment. Claude Code then keeps it, and whatever else looks
     /// like a key, from the commands and MCP servers it starts.
     pub fn give(&self, cmd: &mut Command) {
-        cmd.env(self.var, &self.value)
-            .env("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1");
+        if let Some(value) = &self.value {
+            cmd.env(vars(self.account)[0], value.as_str());
+        }
+        cmd.env("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1");
+    }
+
+    /// What Claude Code names as the source of its key when it bills this one. With any other name the turn bills something
+    /// the owner did not choose.
+    pub fn claude_source(&self) -> &'static str {
+        match self.value {
+            Some(_) => "ANTHROPIC_API_KEY",
+            None => CONSOLE,
+        }
     }
 
     /// The request that signs a Codex app server in with it. Codex ignores a key in its environment, and would write this one
     /// to its login file without `cli_auth_credentials_store="ephemeral"`.
     pub fn codex_login(&self) -> String {
+        let key = self.value.as_ref().map_or("", SecretValue::as_str);
         serde_json::json!({"id": crate::parse::CODEX_LOGIN_ID, "method": "account/login/start",
-                           "params": {"type": "apiKey", "apiKey": self.value}})
+                           "params": {"type": "apiKey", "apiKey": key}})
         .to_string()
     }
+}
+
+/// How Claude Code names the key of a Console login, in `claude auth status` and at the start of a turn (2.1.357).
+const CONSOLE: &str = "/login managed key";
+
+/// Whether what `claude auth status` says is a Console login, whose turns bill API credits.
+pub fn is_console_login(status: &serde_json::Value) -> bool {
+    status["loggedIn"] == true && status["authMethod"] == "api_key" && status["apiKeySource"] == CONSOLE
+}
+
+/// Reads a key from the password manager that holds it.
+fn look_up(reference: &SecretRef) -> Result<SecretValue, String> {
+    let value = secrets::resolve_ref(reference, &AtomicBool::new(false), UNLOCK)?;
+    // one line of printable ASCII, as every provider's key is: another entry of the owner's is not sent to a provider
+    if !value.as_bytes().iter().all(u8::is_ascii_graphic) {
+        return Err("what is kept there is not an API key".into());
+    }
+    Ok(value)
 }
 
 fn today() -> String {
@@ -89,16 +175,9 @@ fn vars(account: &str) -> &'static [&'static str] {
     }
 }
 
-fn from_environment(account: &'static str) -> Option<Key> {
-    vars(account).iter().find_map(|var| {
-        let value = std::env::var(var).ok().filter(|v| !v.trim().is_empty())?;
-        Some(Key {
-            account,
-            var,
-            value,
-            left: 0.0,
-        })
-    })
+fn from_environment(account: &str) -> Option<SecretValue> {
+    let mut held = vars(account).iter().filter_map(|var| std::env::var(var).ok());
+    held.find_map(|value| SecretValue::new(&value).ok().filter(|_| !value.trim().is_empty()))
 }
 
 fn no_key(account: &str) -> String {
@@ -197,24 +276,48 @@ pub fn for_turn(root: &Path, agent: Agent) -> Result<Option<Key>, String> {
             amount(name, limit)
         ));
     }
-    let key = from_environment(name).ok_or_else(|| no_key(name))?;
+    let value = match Source::of(name, account.from.as_deref())? {
+        Source::Environment => Some(from_environment(name).ok_or_else(|| no_key(name))?),
+        Source::Login => None,
+        Source::Ref(reference) => Some(look_up(&reference).map_err(|why| {
+            format!(
+                "{name} is to bill the key at {}, and Ringo did not get it: {why}. /billing {name} plan goes back to the plan",
+                reference.display_ref()
+            )
+        })?),
+    };
     Ok(Some(Key {
+        account: name,
+        value,
         left: limit - spent,
-        ..key
     }))
 }
 
-/// Whether the key of an agent that bills one is there; None for an agent on its plan.
-pub fn signed_in(root: &Path, agent: Agent) -> Option<Result<(), String>> {
+/// How an agent that bills a key is signed in.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SignedIn {
+    /// With a key that Ringo gives it. One in a password manager is not read for this: that could ask the owner to unlock.
+    Key(String),
+    /// With a Console login, which is Claude Code's to confirm (`is_console_login`).
+    Login,
+}
+
+/// How an agent that bills a key is signed in; None for an agent on its plan.
+pub fn signed_in(root: &Path, agent: Agent) -> Option<Result<SignedIn, String>> {
     let account = account_of(agent)?;
-    match load(root) {
-        Err(why) => Some(Err(why)),
-        Ok(store) => store
-            .agents
-            .get(account)?
-            .daily_limit
-            .map(|_| from_environment(account).map(drop).ok_or_else(|| no_key(account))),
-    }
+    let store = match load(root) {
+        Err(why) => return Some(Err(why)),
+        Ok(store) => store,
+    };
+    let kept = store.agents.get(account).filter(|a| a.daily_limit.is_some())?;
+    Some(
+        Source::of(account, kept.from.as_deref()).and_then(|source| match source {
+            Source::Environment if from_environment(account).is_none() => Err(no_key(account)),
+            Source::Environment => Ok(SignedIn::Key("your API key".into())),
+            Source::Login => Ok(SignedIn::Login),
+            Source::Ref(reference) => Ok(SignedIn::Key(format!("your API key at {}", reference.display_ref()))),
+        }),
+    )
 }
 
 /// Counts a turn that has started on a key as one whose cost is not known, until `turn_cost` takes it off: so one that is
@@ -227,13 +330,87 @@ pub fn turn_started(root: &Path, account: &str, turn: &str) -> Result<(), String
 
 /// Adds what a turn cost to its account's day.
 pub fn turn_cost(root: &Path, account: &str, turn: &str, cost: f64) -> Result<(), String> {
+    add_cost(root, account, turn, cost, true)
+}
+
+/// Adds what is known of a turn's cost. One with a call that did not say its own stays in sight as unknown.
+pub fn add_cost(root: &Path, account: &str, turn: &str, cost: f64, whole: bool) -> Result<(), String> {
     if !cost.is_finite() || cost < 0.0 {
         return Err(format!("{cost} is no cost"));
     }
     update(root, account, |a| {
         a.spent += cost;
-        a.open.remove(turn);
+        if whole {
+            a.open.remove(turn);
+        }
     })
+}
+
+/// What a review runs on: the backend that was asked for, or the same one billed to the key that the owner chose.
+pub struct Review {
+    pub backend: String,
+    pub key: Option<Key>,
+}
+
+/// The backend a review of the shell's is to run on. `claude` and `codex-chatgpt` follow `/billing`; any other is the
+/// owner's own, and stays as it is. An error where the turn of that agent would be one: a review does not go to the plan
+/// instead.
+pub fn for_review(root: &Path, backend: &str) -> Result<Review, String> {
+    let (preset, options) = backend
+        .find('@')
+        .map_or((backend, ""), |at| (&backend[..at], &backend[at..]));
+    let of = match preset {
+        "claude" => ("claude", "claude-api"),
+        "codex-chatgpt" => ("codex", "codex-api"),
+        _ => ("", backend),
+    };
+    let key = match Agent::from_name(of.0) {
+        Some(agent) => for_turn(root, agent)?,
+        None => None,
+    };
+    if key.as_ref().is_some_and(|k| k.value.is_none()) {
+        return Err(
+            "claude bills its Console login, and a review cannot tell that login from the plan's: give it a key instead \
+             (/billing claude api DOLLARS), or choose another reviewer with /backend"
+                .into(),
+        );
+    }
+    Ok(Review {
+        backend: match key {
+            Some(_) => format!("{}{options}", of.1),
+            None => backend.into(),
+        },
+        key,
+    })
+}
+
+impl Key {
+    /// Gives it to `ringo review` or `ringo check`, which hands it on to the one backend that bills it.
+    pub fn give_review(&self) -> Option<(&'static str, &str)> {
+        let var = match self.account {
+            "claude" => "ANTHROPIC_API_KEY",
+            _ => "CODEX_API_KEY",
+        };
+        Some((var, self.value.as_ref()?.as_str()))
+    }
+
+    /// What a finished check says its review cost, in this account's unit, and whether that is all of it.
+    pub fn check_cost(&self, receipt: &serde_json::Value) -> Option<(f64, bool)> {
+        let cost = &receipt["cost"];
+        let unpriced = cost["unpriced_calls"].as_u64().unwrap_or(0);
+        if cost["model_calls"].as_u64()? == 0 {
+            return Some((0.0, true));
+        }
+        match self.account {
+            "claude" => Some((cost["cost_usd"].as_f64()?, unpriced == 0)),
+            _ => {
+                let tokens = &cost["tokens"];
+                let kinds = ["input", "cache_write", "cache_read", "output"].map(|k| tokens[k].as_f64());
+                let known: f64 = kinds.iter().flatten().sum();
+                (known > 0.0).then_some((known, kinds.iter().all(Option::is_some)))
+            }
+        }
+    }
 }
 
 fn show(root: &Path) -> Result<String, String> {
@@ -252,8 +429,11 @@ fn show(root: &Path) -> Result<String, String> {
                         if n == 1 { "" } else { "s" }
                     ),
                 };
+                // one that Ringo does not know is told of when a turn is to start, and not said here
+                let source = Source::of(name, account.from.as_deref());
+                let source = source.map_or("an API key from a place Ringo does not know".into(), |s| s.said(name));
                 format!(
-                    "  {name}: an API key, {} of {} used today{unknown}",
+                    "  {name}: {source}, {} of {} used today{unknown}",
                     amount(name, spent),
                     amount(name, limit)
                 )
@@ -262,67 +442,113 @@ fn show(root: &Path) -> Result<String, String> {
     }
     lines.push("  every other agent: its own login (a key was not tried with them)".into());
     lines.push("  /billing claude api DOLLARS · /billing codex api TOKENS · /billing AGENT plan".into());
+    lines.push("  the key of a password manager: /billing AGENT api LIMIT from op://VAULT/ITEM/FIELD".into());
     Ok(lines.join("\n"))
 }
 
-/// `/billing` and `ringo billing`.
-pub fn handle(root: &Path, words: &[String]) -> Result<String, String> {
-    const USAGE: &str = "/billing · /billing claude api DOLLARS · /billing codex api TOKENS · /billing AGENT plan";
+/// `/billing` and `ringo billing`. `claude` is the program that says how it is signed in.
+pub fn handle(root: &Path, claude: &Path, words: &[String]) -> Result<String, String> {
+    const USAGE: &str = "/billing · /billing claude api DOLLARS · /billing codex api TOKENS · /billing AGENT api LIMIT from \
+                         op://VAULT/ITEM/FIELD · /billing claude api DOLLARS from login · /billing AGENT plan";
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let [name, rest @ ..] = words.as_slice() else {
         return show(root);
     };
     let Some(name) = ACCOUNTS.into_iter().find(|a| a == name) else {
         return Err(format!(
-            "{name} keeps its own login: a key was only tried with claude and codex"
+            "{} keeps its own login: a key was only tried with claude and codex",
+            crate::parse::short(name, 40)
         ));
     };
-    match rest {
+    let (limit, from, yes) = match rest {
         ["plan"] => {
-            update(root, name, |a| a.daily_limit = None)?;
-            Ok(format!("{name} is on your plan"))
+            update(root, name, |a| (a.daily_limit, a.from) = (None, None))?;
+            return Ok(format!("{name} is on your plan"));
         }
-        ["api"] => Err(format!(
-            "say the most for one day too: /billing {name} api {}",
-            if name == "claude" { "DOLLARS" } else { "TOKENS" }
-        )),
-        ["api", limit, yes @ ..] if matches!(yes, [] | ["yes"]) => {
-            let limit = match name {
-                "claude" => limit.trim_start_matches('$').parse().ok(),
-                _ => limit.replace(['_', ','], "").parse::<u64>().ok().map(|n| n as f64),
-            }
-            .filter(|n| n.is_finite() && *n >= 0.01)
-            .ok_or("the limit is a number above zero: dollars for claude, whole tokens for codex")?;
-            if from_environment(name).is_none() {
-                return Err(format!(
-                    "{} is not set where Ringo was started. Set it there and start Ringo again; Ringo keeps no key itself",
-                    vars(name)[0]
-                ));
-            }
-            if yes.is_empty() {
-                return Ok(format!(
-                    "Each {name} turn then costs money, billed to the key in {}. No turn starts after {} in a day, but one \
-                     that has started goes on: a long one can go past it. Several turns at once each start with all that \
-                     is left, so together they can pass it.{} Agents you make from {name} with /agent add bill the key too, \
-                     and the choice holds in every shell and project. Reviews and checks with their usual backends stay on \
-                     the plan.\nTo turn it on: /billing {name} api {} yes",
-                    vars(name)[0],
-                    amount(name, limit),
-                    match name {
-                        "claude" => " The cost is Claude Code's own estimate.",
-                        _ => " Codex does not say what a turn costs, so the limit is in tokens, cached ones included.",
-                    },
-                    rest[1]
-                ));
-            }
-            update(root, name, |a| a.daily_limit = Some(limit))?;
-            Ok(format!(
-                "{name} bills your API key, up to {} a day",
-                amount(name, limit)
-            ))
+        ["api"] => {
+            return Err(format!(
+                "say the most for one day too: /billing {name} api {}",
+                if name == "claude" { "DOLLARS" } else { "TOKENS" }
+            ));
         }
-        _ => Err(USAGE.into()),
+        ["api", limit] => (limit, None, false),
+        ["api", limit, "yes"] => (limit, None, true),
+        ["api", limit, "from", from] => (limit, Some(*from), false),
+        ["api", limit, "from", from, "yes"] => (limit, Some(*from), true),
+        _ => return Err(USAGE.into()),
+    };
+    let max = match name {
+        "claude" => limit.trim_start_matches('$').parse().ok(),
+        _ => limit.replace(['_', ','], "").parse::<u64>().ok().map(|n| n as f64),
     }
+    .filter(|n| n.is_finite() && *n >= 0.01)
+    .ok_or("the limit is a number above zero: dollars for claude, whole tokens for codex")?;
+    let source = Source::of(name, from)?;
+    match &source {
+        Source::Environment if from_environment(name).is_none() => {
+            let login = match name {
+                "claude" => {
+                    " To bill a Claude Console login that Claude Code has: /billing claude api DOLLARS from login."
+                }
+                _ => "",
+            };
+            return Err(format!(
+                "{} is not set where Ringo was started. Set it there and start Ringo again, or say where a password manager \
+                 holds it: /billing {name} api LIMIT from op://VAULT/ITEM/FIELD, or keychain:SERVICE/ACCOUNT.{login} Ringo \
+                 keeps no key itself",
+                vars(name)[0]
+            ));
+        }
+        Source::Environment => {}
+        Source::Login => {
+            match crate::claude_status(claude) {
+                Ok(status) if is_console_login(&status) => {}
+                Ok(_) => {
+                    return Err("Claude Code is not signed in to the Claude Console: `claude auth login --console` does that, in \
+                            place of the plan's login"
+                    .into());
+                }
+                Err(why) => return Err(format!("Ringo could not see how Claude Code is signed in: {why}")),
+            }
+        }
+        Source::Ref(reference) => {
+            look_up(reference).map_err(|why| format!("nothing changed: {}: {why}", reference.display_ref()))?;
+        }
+    }
+    let billed = source.said(name);
+    if !yes {
+        let again = match source.kept() {
+            None => String::new(),
+            Some(from) if from.contains(char::is_whitespace) => format!(" from \"{from}\""),
+            Some(from) => format!(" from {from}"),
+        };
+        let waits = match source {
+            Source::Ref(_) => format!(
+                " Each turn reads the key again, and the shell waits up to {} s for you to unlock it.",
+                UNLOCK.as_secs()
+            ),
+            _ => String::new(),
+        };
+        return Ok(format!(
+            "Each {name} turn then costs money, billed to {billed}. No turn starts after {} in a day, but one \
+             that has started goes on: a long one can go past it. Several turns at once each start with all that \
+             is left, so together they can pass it.{}{waits} Agents you make from {name} with /agent add bill the key too, \
+             and the choice holds in every shell and project. {} /ask, /design, /research and /work stay on the plan, as \
+             does a review or check you start outside the shell.\nTo turn it on: /billing {name} api {limit}{again} yes",
+            amount(name, max),
+            match name {
+                "claude" => " The cost is Claude Code's own estimate.",
+                _ => " Codex does not say what a turn costs, so the limit is in tokens, cached ones included.",
+            },
+            match source {
+                Source::Login =>
+                    "A review by claude does not start, as it cannot tell this login from the plan's.".into(),
+                _ => format!("The shell's reviews and checks by {name} bill it as well."),
+            },
+        ));
+    }
+    update(root, name, |a| (a.daily_limit, a.from) = (Some(max), source.kept()))?;
+    Ok(format!("{name} bills {billed}, up to {} a day", amount(name, max)))
 }
 
 /// Whether a message holds what looks like a model provider's key.
@@ -343,7 +569,11 @@ mod tests {
     use super::*;
 
     fn say(root: &Path, line: &str) -> Result<String, String> {
-        handle(root, &line.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+        handle(
+            root,
+            Path::new("/nonexistent/claude"),
+            &line.split_whitespace().map(str::to_string).collect::<Vec<_>>(),
+        )
     }
 
     #[test]
@@ -442,6 +672,68 @@ mod tests {
         std::fs::create_dir(root.join(FILE)).unwrap();
         assert!(for_turn(&root, claude).is_err() && bills_key(&root, claude));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_choice_is_read_only_as_what_it_was_written_for() {
+        let root = billed("source");
+        let claude = Agent::from_name("claude").unwrap();
+        let codex = Agent::from_name("codex").unwrap();
+        let from = |account: &str, from: &str| {
+            update(&root, account, |a| {
+                (a.daily_limit, a.from) = (Some(5.0), Some(from.into()))
+            })
+            .unwrap();
+        };
+        from("claude", "login");
+        let key = for_turn(&root, claude).unwrap().unwrap();
+        assert_eq!((key.claude_source(), key.left), (CONSOLE, 5.0));
+        let mut cmd = Command::new("x");
+        key.give(&mut cmd);
+        let vars: Vec<_> = cmd.get_envs().map(|(name, _)| name).collect();
+        assert_eq!(vars, ["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"]);
+        assert_eq!(signed_in(&root, claude), Some(Ok(SignedIn::Login)));
+        // a reference is shown and not looked up
+        from("claude", "op://v/i/f");
+        let shown = Some(Ok(SignedIn::Key("your API key at op://v/i/f".into())));
+        assert_eq!(signed_in(&root, claude), shown);
+        assert!(
+            say(&root, "")
+                .unwrap()
+                .contains("the key at op://v/i/f, $0.00 of $5.00")
+        );
+        // what this Ringo cannot read stops the agent, and is not said: it may be a key
+        from("codex", "login");
+        from("claude", "sk-typed-into-the-file");
+        for agent in [claude, codex] {
+            assert!(bills_key(&root, agent));
+            let why = for_turn(&root, agent).err().unwrap();
+            assert!(
+                !why.contains("sk-typed") && signed_in(&root, agent).unwrap().is_err(),
+                "{why}"
+            );
+        }
+        assert!(!say(&root, "").unwrap().contains("sk-typed"));
+        let why = say(&root, "claude api 5 from sk-typed-here yes").unwrap_err();
+        assert!(!why.contains("sk-typed") && why.contains("op://"), "{why}");
+        // back on the plan nothing of it is left
+        say(&root, "claude plan").unwrap();
+        assert!(!std::fs::read_to_string(root.join(FILE)).unwrap().contains("sk-typed"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_a_console_login_is_one_that_bills_credits() {
+        let status = |method: &str, source: &str| serde_json::json!({"loggedIn": true, "authMethod": method, "apiKeySource": source});
+        assert!(is_console_login(&status("api_key", CONSOLE)));
+        for (method, source) in [
+            ("claude.ai", ""),
+            ("api_key", "ANTHROPIC_API_KEY"),
+            ("api_key", "apiKeyHelper"),
+        ] {
+            assert!(!is_console_login(&status(method, source)), "{method} {source}");
+        }
+        assert!(!is_console_login(&serde_json::Value::Null));
     }
 
     #[test]

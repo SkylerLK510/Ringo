@@ -43,15 +43,20 @@ _CHATGPT_FLAGS = ('--ignore-user-config --ignore-rules --disable apps --disable 
                   '''-c 'project_doc_max_bytes=0' -c 'forced_login_method="chatgpt"' '''
                   '''-c 'model_provider="openai"' ''')
 _CHATGPT_TAIL = '--skip-git-repo-check --ephemeral -s read-only --color never --json -'
+_CLAUDE = ('claude -p --setting-sources project --strict-mcp-config --disable-slash-commands --tools "" '
+           '--no-session-persistence --model sonnet')
 JUDGE_PRESETS = {
-    'claude': ('claude -p --setting-sources project --strict-mcp-config --disable-slash-commands --tools "" '
-               '--no-session-persistence --model sonnet'),
+    'claude': _CLAUDE,
     'codex': ('codex exec --ignore-user-config --ignore-rules --disable apps --disable plugins '
               '''-c 'web_search="disabled"' -c 'model_reasoning_effort="high"' --skip-git-repo-check --ephemeral '''
               '-s read-only --color never --json -'),
     'codex-chatgpt': 'codex exec ' + _CHATGPT_FLAGS + '''-c 'web_search="disabled"' ''' + _CHATGPT_TAIL,
     # research's gather call: the same restrictions with live web search on (`--search` is a top-level option)
     'codex-search': 'codex --search exec ' + _CHATGPT_FLAGS + '''-c 'web_search="live"' ''' + _CHATGPT_TAIL,
+    # The same calls billed to an API key the person chose for them (the shell's /billing): never a default, and never
+    # what another preset falls back to. Without the key they fail; they do not use the plan's login.
+    'claude-api': _CLAUDE,
+    'codex-api': 'codex exec ' + _CHATGPT_FLAGS.replace('"chatgpt"', '"api"') + '''-c 'web_search="disabled"' ''' + _CHATGPT_TAIL,
 }
 RAW_PEEK = 1_000_000  # bytes of a running call's output read for its soft-limit checks
 # Replaces Codex's agent prompt (about 22 KB) for lean calls; Ringo's own instructions travel in the message.
@@ -478,18 +483,19 @@ def _owner_auth():
     return Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex') / 'auth.json'
 
 
-def _codex_home(root, env):
+def _codex_home(root, env, login=True):
     """Give a Codex child a private CODEX_HOME holding only a copy of the owner's login, and an empty HOME, both
     inside the call's temporary folder. Flags such as --ignore-user-config do not stop the CLI from loading the
     global $CODEX_HOME/AGENTS.md, ~/.codex/skills, its memories or ~/.agents/skills; a fresh home does. Returns
-    (owner path, snapshot bytes or None, private copy path) for the write-back after the call."""
+    (owner path, snapshot bytes or None, private copy path) for the write-back after the call. login=False: the call
+    bills an API key, so it gets no copy of the login, and there is none to write back (None)."""
     home, private = root / 'home', root / 'codex'
     # Callers can supply the root; protect both homes before copying credentials.
     private_directory(home, create=True, mode=0o700)
     private_directory(private, create=True, mode=0o700)
     owner = _owner_auth()
     try:
-        snapshot = owner.read_bytes()
+        snapshot = owner.read_bytes() if login else None
     except OSError:  # no login to copy: the call runs without one and fails the normal way
         snapshot = None
     copy = private / 'auth.json'
@@ -510,7 +516,7 @@ def _codex_home(root, env):
     env.update(HOME=str(home), CODEX_HOME=str(private))
     if os.name == 'nt':  # Windows programs find the home folder in USERPROFILE, not HOME
         env['USERPROFILE'] = str(home)
-    return owner, snapshot, copy
+    return (owner, snapshot, copy) if login else None
 
 
 def _lean_codex(argv, private, env, timeout_s=15):
@@ -662,10 +668,11 @@ def _peek(f):
         return own.read(RAW_PEEK)
 
 
-def child_env(subscription_auth=False, uncached=False):
+def child_env(subscription_auth=False, uncached=False, api_key=None):
     """The environment a backend command gets: the caller's without the TypeSafe key; with subscription_auth also
     without every *API_KEY variable and the endpoint and token overrides, so the CLI's own login is used. uncached:
-    Claude Code does not write the prompt to its cache, unless the caller's environment already says either way."""
+    Claude Code does not write the prompt to its cache, unless the caller's environment already says either way. api_key: the one key
+    variable the command gets back, because the person chose to bill it; without it there is no call."""
     env = {k: v for k, v in os.environ.items() if k != 'TYPESAFE_API_KEY'}
     env.update(RINGO_CHILD='1', RINGO_PIPELINE_CHILD='1')
     if uncached:
@@ -676,21 +683,28 @@ def child_env(subscription_auth=False, uncached=False):
             'OPENAI_IDENTITY_TOKEN_FILE', 'OPENAI_WORKLOAD_IDENTITY_PROVIDER_ID',
             # Claude's endpoint override and its cloud-provider switches would also move a call off the login
             'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX'}}
+    if api_key:
+        names = [api_key, *(['OPENAI_API_KEY'] if api_key == 'CODEX_API_KEY' else [])]
+        value = next((v for v in map(os.environ.get, names) if v and v.strip()), None)
+        if value is None:
+            raise JudgeError(f'{api_key} is not set, and this backend bills an API key, never the plan', fatal=True)
+        env[api_key] = value
     return env
 
 
-def run_isolated(argv, prompt, timeout_s, *, subscription_auth=False, codex_home=False, lean=False, uncached=False, watch=None):
+def run_isolated(argv, prompt, timeout_s, *, subscription_auth=False, codex_home=False, lean=False, uncached=False,
+                 api_key=None, watch=None):
     """stdout of one run. The working folder is empty, so no project instructions or files
     load from it; it is not a file-system boundary. The command gets the caller's
     environment without the TypeSafe key, in a process tree of its own (see spawn), so a timeout kills
     it and everything it started, not only the direct child. codex_home: the command is a Codex CLI, so it
     gets a private CODEX_HOME and HOME (see _codex_home); a refreshed login is written back even
     when the call fails or times out. lean (with codex_home): the call is a single tool-free Codex turn, so
-    Codex's agent prompt and tool modes are replaced (see _lean_codex). uncached: see child_env. watch: timeout_s becomes a soft limit
+    Codex's agent prompt and tool modes are replaced (see _lean_codex). uncached, api_key: see child_env. watch: timeout_s becomes a soft limit
     (see _wait); the call is never killed at it. A failure (JudgeError), a stop (Stopped) or a timeout
     (TimeoutExpired, .limit True) carries the stdout written so far as .stdout."""
     # ceiling: stdout is read whole; a command that floods it fills disk and memory
-    env = child_env(subscription_auth, uncached)
+    env = child_env(subscription_auth, uncached, api_key)
     # Output goes to files, not pipes, so the wait ends when the command exits, even if something it
     # started still holds stdout open; whatever it started is then killed with its session.
     # stdin is a file too, so a long wait is plain slices of proc.wait() with nothing left to write.
@@ -702,7 +716,7 @@ def run_isolated(argv, prompt, timeout_s, *, subscription_auth=False, codex_home
         cwd.mkdir()
         started, ended, threads = time.monotonic(), None, []  # the limit counts setup too
         limit = watch.limit_s if watch else timeout_s
-        login = _codex_home(Path(tmp), env) if codex_home else None
+        login = _codex_home(Path(tmp), env, login=not api_key) if codex_home else None
         snapshot = lambda: tuple(_peek(f).decode('utf-8', 'replace') for f in (out, err))
         try:
             if codex_home and lean:

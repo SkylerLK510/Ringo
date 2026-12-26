@@ -2018,6 +2018,7 @@ fn backend_of(v: &Value) -> Backend {
         subscription_auth: v.get("subscription_auth").and_then(Value::as_bool),
         lean: v.get("lean").and_then(Value::as_bool),
         tools: v.get("tools").map(strings),
+        api_key: v.get("api_key").and_then(Value::as_str).map(str::to_string),
         uncached: v.get("uncached").and_then(Value::as_bool).unwrap_or(false),
     }
 }

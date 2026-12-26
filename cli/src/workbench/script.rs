@@ -76,6 +76,8 @@ pub enum Step {
     Run(String),
     /// `run --secret NAME [--why TEXT]: COMMAND`: Ringo runs the command itself and never hands the value to the agent.
     Secret(crate::secrets::SecretAsk),
+    /// `schedule WHEN TEXT`, as `/schedule` takes it: a turn at a set time, which the owner has to agree to.
+    Schedule(String),
     /// A command that goes on while the work does.
     Start(String),
     /// `run!` and `start!`: the same outside Ringo's sandbox, which the owner has to allow.
@@ -180,6 +182,7 @@ impl Step {
             Self::Move { from, to } => format!("move {from} {to}"),
             Self::Run(command) => format!("run {command}"),
             Self::Secret(ask) => format!("run --secret {}: {}", ask.name, ask.command),
+            Self::Schedule(asked) => format!("schedule {asked}"),
             Self::Start(command) => format!("start {command}"),
             Self::Free { command, start: true } => format!("start! {command}"),
             Self::Free { command, start: false } => format!("run! {command}"),
@@ -355,6 +358,7 @@ const VERBS: &[(&str, &[&str])] = &[
     ("diff", &[]),
     ("more", &["help"]),
     ("undo", &["revert"]),
+    ("schedule", &[]),
 ];
 
 fn verb(word: &str) -> Option<&'static str> {
@@ -494,6 +498,7 @@ pub fn parse(script: &str) -> Vec<Step> {
                 Step::Run(command) => Step::Start(command),
                 other => other,
             },
+            Some("schedule") if !rest.is_empty() => Step::Schedule(rest.into()),
             Some("wait") => wait(rest),
             Some("stop") => match ids(rest) {
                 Some(ids) => Step::Stop(ids),

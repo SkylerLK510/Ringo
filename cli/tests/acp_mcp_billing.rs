@@ -1,6 +1,7 @@
 //! ACP adapter, MCP list, and billing against stand-in agents.
 #![cfg(unix)]
 
+use ringo_cli::verify_gate::{GateRequest, GateVerdict, VerificationGate, evaluate_and_bill};
 use ringo_cli::{Agent, Decision, Mode, Session, Status, billing, mcp_list};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -12,6 +13,19 @@ use std::time::{Duration, Instant};
 const KEY_A: &str = "sk-ant-test-0123456789abcdefghijklmnop";
 const KEY_O: &str = "sk-proj-test-0123456789abcdefghijklmno";
 const SEARCH_KEY: &str = "brave-0123456789abcdefghijklmnop";
+/// What the stand-in for 1Password's `op` holds.
+const KEPT_KEY: &str = "sk-ant-kept-0123456789abcdefghijklmnop";
+const KEPT_TOKEN: &str = "lin-kept-0123456789abcdefghijklmnop";
+const OP: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$0.argv"
+for ref in "$@"; do :; done
+case "$ref" in
+op://v/claude/key) printf 'sk-ant-kept-0123456789abcdefghijklmnop' ;;
+op://v/linear/token) printf 'lin-kept-0123456789abcdefghijklmnop' ;;
+op://v/note/text) printf 'a private note' ;;
+*) echo "[ERROR] it is locked" >&2; exit 1 ;;
+esac
+"#;
 
 fn root() -> PathBuf {
     static ONCE: Once = Once::new();
@@ -19,11 +33,19 @@ fn root() -> PathBuf {
     ONCE.call_once(|| {
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(root.join("home")).unwrap();
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("op"), OP).unwrap();
+        fs::set_permissions(bin.join("op"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(bin.join("claude"), REVIEWER).unwrap();
+        fs::set_permissions(bin.join("claude"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
         // SAFETY: before any thread of these tests reads the environment, each of which calls this first
         unsafe {
             std::env::set_var("RINGO_RELEASE_HOME", root.join("state"));
             std::env::set_var("HOME", root.join("home"));
             std::env::set_var("RINGO_WARM", "0");
+            std::env::set_var("PATH", path);
             std::env::set_var("ANTHROPIC_API_KEY", KEY_A);
             std::env::set_var("OPENAI_API_KEY", KEY_O);
             std::env::set_var("BRAVE_API_KEY", SEARCH_KEY);
@@ -79,9 +101,17 @@ env >> "$0.env"
 "#;
 
 const CLAUDE: &str = r#"
+console=$(cat "$0.console" 2>/dev/null)
+if [ "$1" = auth ]; then
+  case "$console" in
+  '') echo '{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":null}' ;;
+  *) echo '{"loggedIn":true,"authMethod":"api_key","apiKeySource":"/login managed key"}' ;;
+  esac
+  exit 0
+fi
 read -r line
 [ -n "$line" ] || exit 0
-case "$ANTHROPIC_API_KEY" in '') source=none ;; *) source=ANTHROPIC_API_KEY ;; esac
+case "$ANTHROPIC_API_KEY" in '') source=${console:-none} ;; *) source=ANTHROPIC_API_KEY ;; esac
 echo '{"type":"system","subtype":"init","session_id":"s-1","apiKeySource":"'$source'"}'
 case "$line" in *DIE*) exit 1 ;; esac
 echo '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":10,"output_tokens":5}},"parent_tool_use_id":null}'
@@ -140,7 +170,9 @@ impl Bench {
         let mut programs = Vec::new();
         for (agent, script) in agents {
             let program = fake(&format!("{name}-{}", agent.name()), &format!("{NOTES}{script}"));
-            for old in ["argv", "env", "login", "session", "answers", "after", "hangs", "total"] {
+            for old in [
+                "argv", "env", "login", "session", "answers", "after", "hangs", "total", "console",
+            ] {
                 let _ = fs::remove_file(format!("{}.{old}", program.display()));
             }
             s.programs.insert(*agent, program.clone());
@@ -150,7 +182,11 @@ impl Bench {
     }
 
     fn bill(&self, line: &str) -> String {
-        billing::handle(&self.state, &words(line)).unwrap()
+        self.try_bill(line).unwrap()
+    }
+
+    fn try_bill(&self, line: &str) -> Result<String, String> {
+        billing::handle(&self.state, &self.s.program(agent("claude")), &words(line))
     }
 
     fn mcp(&self, line: &str) -> String {
@@ -419,6 +455,317 @@ fn a_named_server_reaches_each_agent_in_its_own_way_and_its_secret_no_file() {
     let id = b.s.launch_agent(claude, false, "search again").unwrap();
     assert_eq!(wait(&mut b.s, id), Status::Done);
     assert_eq!(had(&b), before);
+}
+
+#[test]
+fn a_console_login_is_billed_only_when_it_was_chosen_and_only_while_it_is_there() {
+    root();
+    let claude = agent("claude");
+    let mut b = Bench::new("console", &[(claude, CLAUDE)]);
+    let console = format!("{}.console", b.programs[0].1.display());
+    // on the plan's login it cannot be chosen
+    let why = b.try_bill("claude api 5 from login yes").unwrap_err();
+    assert!(why.contains("claude auth login --console"), "{why}");
+    assert!(!billing::bills_key(&b.state, claude));
+
+    // a login that changed by itself is not billed: the turn stops at its first line
+    fs::write(&console, "/login managed key").unwrap();
+    let id = b.s.launch_agent(claude, false, "hi").unwrap();
+    let Status::Failed(why) = wait(&mut b.s, id) else {
+        panic!("a Console login was billed without a yes")
+    };
+    assert!(why.contains("not the subscription login"), "{why}");
+
+    // asked, then chosen; the key of the environment is then not used
+    let asked = b.bill("claude api 5 from login");
+    assert!(asked.contains("/billing claude api 5 from login yes"), "{asked}");
+    assert!(!billing::bills_key(&b.state, claude));
+    b.bill("claude api 5 from login yes");
+    let before = b.noted(claude, "env").len();
+    let id = b.turn(claude, false, "hi");
+    assert_eq!(b.s.job(id).unwrap().billed, Some("claude"));
+    assert!(!b.noted(claude, "env").split_off(before).contains("ANTHROPIC_API_KEY"));
+    assert!(b.bill("").contains("$0.75 of $5.00"), "{}", b.bill(""));
+
+    // a review cannot tell this login from the plan's, so there is none
+    b.s.backend = "claude".into();
+    let why = b.s.review_repo("HEAD", "HEAD").unwrap_err();
+    assert!(why.contains("Console login"), "{why}");
+
+    // back on the plan's login while the Console was chosen: not billed to the plan either
+    fs::remove_file(&console).unwrap();
+    let id = b.s.launch_agent(claude, false, "hi").unwrap();
+    assert!(matches!(wait(&mut b.s, id), Status::Failed(why) if why.contains("/billing chose")));
+}
+
+#[test]
+fn a_key_in_a_password_manager_is_read_for_each_turn_and_kept_nowhere() {
+    root();
+    let claude = agent("claude");
+    let mut b = Bench::new("kept", &[(claude, CLAUDE)]);
+    // what is no key, or cannot be read, is not chosen, and neither is said
+    for from in ["op://v/note/text", "op://v/locked/key", KEY_A] {
+        let why = b.try_bill(&format!("claude api 5 from {from} yes")).unwrap_err();
+        assert!(!why.contains("private note") && !why.contains(KEY_A), "{why}");
+    }
+    assert!(!billing::bills_key(&b.state, claude));
+
+    b.bill("claude api 5 from op://v/claude/key yes");
+    b.turn(claude, false, "hi");
+    let env = b.noted(claude, "env");
+    assert!(env.contains(KEPT_KEY) && !env.contains(KEY_A), "{env}");
+    assert!(!b.noted(claude, "argv").contains(KEPT_KEY));
+    assert_eq!(holding(&b.state, KEPT_KEY), Vec::<PathBuf>::new());
+    assert!(b.bill("").contains("op://v/claude/key"), "{}", b.bill(""));
+
+    // the entry is gone: the turn does not start, on another key or on the plan
+    let file = b.state.join("billing.json");
+    let kept = fs::read_to_string(&file).unwrap();
+    fs::write(&file, kept.replace("op://v/claude/key", "op://v/locked/key")).unwrap();
+    let runs = b.noted(claude, "env").len();
+    let why = b.s.launch_agent(claude, false, "hi").unwrap_err();
+    assert!(
+        why.contains("op://v/locked/key") && why.contains("claude plan"),
+        "{why}"
+    );
+    assert_eq!(b.noted(claude, "env").len(), runs);
+}
+
+/// The `claude` that `ringo check` finds on PATH, as a reviewer.
+const REVIEWER: &str = r#"#!/bin/sh
+[ "$1" = --version ] && { echo '2.1.358 (Claude Code)'; exit 0; }
+cat > /dev/null
+env > "$0.env"
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"What this change does: x.\n\nNo defects found.","total_cost_usd":0.25,"usage":{"input_tokens":3,"output_tokens":4}}'
+"#;
+
+#[test]
+fn the_automatic_check_bills_its_review_and_shows_no_key_to_the_projects_tests() {
+    root();
+    let (claude, codex) = (agent("claude"), agent("codex"));
+    let b = Bench::new("gate", &[(claude, CLAUDE)]);
+    b.bill("claude api 0.3 from op://v/claude/key yes");
+    fs::write(b.s.repo.join("a.txt"), "changed\n").unwrap();
+    let (told, seen) = (root().join("gate-told"), root().join("bin/claude.env"));
+    let changed = vec!["a.txt".to_string()];
+    let mut gate = VerificationGate::default();
+    (gate.enabled, gate.review) = (true, true);
+    gate.custom_command = Some(format!("env > {}; cat >> {0}", told.display()));
+    let mut check = |author: Agent| {
+        let _ = (fs::remove_file(&told), fs::remove_file(&seen));
+        let req = GateRequest {
+            root_turn_id: 1,
+            author,
+            author_model: None,
+            author_cost_usd: None,
+            repo: &b.s.repo,
+            files_changed: &changed,
+            review_allowed: true,
+            reviewer: None,
+        };
+        evaluate_and_bill(&mut gate, &b.state, req)
+    };
+    // `ringo check` itself, up to the reviewer: one call, on the key, and the tests saw none of it
+    let record = check(codex);
+    assert_eq!(record.verdict, GateVerdict::Passed, "{record:?}");
+    assert_eq!((record.review_model_calls, record.review_cost_usd), (1, Some(0.25)));
+    assert_eq!(record.cross_vendor_reviewer.as_deref(), Some("claude-api"));
+    let tests_env = fs::read_to_string(&told).unwrap();
+    assert!(tests_env.contains("PATH=") && !tests_env.contains(KEPT_KEY) && !tests_env.contains(KEY_A));
+    assert!(
+        fs::read_to_string(&seen)
+            .unwrap()
+            .contains(&format!("ANTHROPIC_API_KEY={KEPT_KEY}"))
+    );
+    assert!(
+        b.bill("").contains("$0.25 of $0.30") && !b.bill("").contains("not known"),
+        "{}",
+        b.bill("")
+    );
+    for dir in [&b.state, &root().join("state")] {
+        assert_eq!(holding(dir, KEPT_KEY), Vec::<PathBuf>::new());
+    }
+
+    // past the limit the tests still run, there is no review, and the record says why
+    check(codex);
+    let record = check(codex);
+    assert!(told.exists() && !seen.exists(), "{record:?}");
+    assert_eq!(record.review_model_calls, 0);
+    assert!(
+        record.check_summary.contains("no review: claude has used $0.50"),
+        "{record:?}"
+    );
+}
+
+/// Stands in for `ringo review`: says what its calls cost, as a pipeline's trace does.
+const REVIEW: &str = r#"
+while [ $# -gt 0 ]; do case "$1" in --out) out=$2 ;; --trace) trace=$2 ;; esac; shift; done
+mkdir -p "$trace"
+cat "$0.calls" > "$trace/trace.jsonl"
+echo 'No defects found.' > "$out"
+"#;
+
+#[test]
+fn a_review_bills_the_key_of_its_reviewer_and_counts_toward_the_day() {
+    root();
+    let claude = agent("claude");
+    let mut b = Bench::new("review", &[(claude, CLAUDE)]);
+    let ringo = fake("review-ringo", &format!("{NOTES}{REVIEW}"));
+    let noted = |kind: &str| fs::read_to_string(format!("{}.{kind}", ringo.display())).unwrap_or_default();
+    let calls = |lines: &str| fs::write(format!("{}.calls", ringo.display()), lines).unwrap();
+    ["argv", "env"].iter().for_each(|k| {
+        let _ = fs::remove_file(format!("{}.{k}", ringo.display()));
+    });
+    b.s.pipeline = Some(vec![ringo.clone().into()]);
+    let call = |backend: &str, cost: &str| {
+        format!(
+            "{{\"step\":\"r\",\"backend\":\"{backend}\",\"status\":\"ok\",\"usage\":{{\"input\":3,\"cache_write\":0,\
+             \"cache_read\":0,\"output\":4{cost}}}}}\n"
+        )
+    };
+    let review = |b: &mut Bench, backend: &str| {
+        b.s.backend = backend.into();
+        let id = b.s.review_repo("HEAD", "HEAD").unwrap();
+        assert_eq!(wait(&mut b.s, id), Status::Done, "{:?}", b.s.job(id).unwrap().log);
+        id
+    };
+
+    // on the plan the same price is no bill, and the review has no key
+    calls(&call("claude", ",\"cost_usd\":0.5"));
+    let id = review(&mut b, "claude");
+    assert_eq!(
+        (b.s.job(id).unwrap().billed, b.s.job(id).unwrap().cost_usd),
+        (None, None)
+    );
+    assert!(noted("argv").contains("--backend\nclaude\n") && !noted("argv").contains("claude-api"));
+
+    // on the key: both of its calls
+    b.bill("claude api 2 from op://v/claude/key yes");
+    calls(&format!(
+        "{}{}",
+        call("claude-api", ",\"cost_usd\":0.5"),
+        call("claude-api", ",\"cost_usd\":0.25")
+    ));
+    let id = review(&mut b, "claude@opus");
+    assert_eq!(b.s.job(id).unwrap().billed, Some("claude"));
+    assert!(noted("argv").contains("--backend\nclaude-api@opus\n") && !noted("argv").contains(KEPT_KEY));
+    assert!(noted("env").contains(&format!("ANTHROPIC_API_KEY={KEPT_KEY}")));
+    assert!(
+        b.bill("").contains("$0.75 of $2.00") && !b.bill("").contains("not known"),
+        "{}",
+        b.bill("")
+    );
+    assert_eq!(holding(&b.state, KEPT_KEY), Vec::<PathBuf>::new());
+
+    // a call that does not say its cost leaves the review in sight
+    calls(&format!(
+        "{}{}",
+        call("claude-api", ",\"cost_usd\":1.5"),
+        call("claude-api", "")
+    ));
+    review(&mut b, "claude");
+    assert!(b.bill("").contains("$2.25 of $2.00"), "{}", b.bill(""));
+    assert!(b.bill("").contains("1 turn whose cost is not known"), "{}", b.bill(""));
+
+    // the day's limit is reached: no review by claude, on the key or on the plan; another reviewer is not concerned
+    let runs = noted("argv").len();
+    let why = b.s.review_repo("HEAD", "HEAD").unwrap_err();
+    assert!(why.contains("its limit is $2.00"), "{why}");
+    assert_eq!(noted("argv").len(), runs);
+    calls("");
+    let id = review(&mut b, "codex-chatgpt");
+    assert_eq!(b.s.job(id).unwrap().billed, None);
+}
+
+#[test]
+fn a_servers_kept_secret_reaches_the_server_and_nothing_else() {
+    root();
+    let (claude, codex, bot) = (agent("claude"), agent("codex"), acp_agent("acpkept"));
+    let mut b = Bench::new("mcpkept", &[(claude, CLAUDE), (codex, CODEX), (bot, ACP)]);
+    b.s.asker = env!("CARGO_BIN_EXE_ringo").into();
+    let server = fake(
+        "linear-server",
+        "#!/bin/sh\nenv > \"$0.env\"; printf '%s\\n' \"$@\" > \"$0.argv\"\n",
+    );
+    let saw = |kind: &str| fs::read_to_string(format!("{}.{kind}", server.display()));
+    b.mcp(&format!(
+        "add linear --env LINEAR_TOKEN=op://v/linear/token {} serve --all",
+        server.display()
+    ));
+    assert!(
+        b.mcp("").contains("LINEAR_TOKEN from op://v/linear/token"),
+        "{}",
+        b.mcp("")
+    );
+
+    for a in [claude, codex, bot] {
+        let id = b.turn(a, a == bot, "look at linear");
+        let log = format!("{:?}", b.s.job(id).unwrap().log);
+        assert!(
+            log.contains("LINEAR_TOKEN from op://v/linear/token"),
+            "{}: {log}",
+            a.name()
+        );
+        let all = format!("{}{}{}", b.noted(a, "argv"), b.noted(a, "env"), b.noted(a, "session"));
+        assert!(
+            all.contains("mcp-start") && !all.contains(KEPT_TOKEN),
+            "{}: {all}",
+            a.name()
+        );
+    }
+    assert!(b.noted(claude, "env").contains("MCP_TIMEOUT=60000"));
+    assert!(
+        b.noted(codex, "argv")
+            .contains("mcp_servers.ringo_x_linear.startup_timeout_sec=60")
+    );
+
+    // the agent's program starts it, as a child of a turn
+    let start = |paused: &str, name: &str| {
+        let home = root().join(format!("home-{paused}"));
+        fs::create_dir_all(&home).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ringo"));
+        cmd.arg("mcp-start").arg(&b.state).arg(name);
+        cmd.env("RINGO_CHILD", "1")
+            .env("RINGO_RELEASE_HOME", &home)
+            .output()
+            .unwrap()
+    };
+    let _ = fs::remove_file(format!("{}.env", server.display()));
+    let out = start("none", "linear");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let env = saw("env").unwrap();
+    assert!(
+        env.contains(&format!("LINEAR_TOKEN={KEPT_TOKEN}")) && env.contains("RINGO_CHILD=1"),
+        "{env}"
+    );
+    assert_eq!(saw("argv").unwrap(), "serve\n--all\n");
+    assert_eq!(holding(&b.state, KEPT_TOKEN), Vec::<PathBuf>::new());
+
+    // one that is off or not there does not start
+    let _ = fs::remove_file(format!("{}.env", server.display()));
+    let refused = |name: &str, said: &str| {
+        let out = start("none", name);
+        let why = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success() && why.contains(said), "{why}");
+        assert!(saw("env").is_err(), "{name} started");
+    };
+    refused("nothing", "no server nothing");
+    b.mcp("off linear");
+    refused("linear", "no server linear that is on");
+    // nor one that /connect has paused since the turn began
+    b.mcp("on linear");
+    let home = root().join("home-paused");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("shell-settings.json"), r#"{"paused_connectors":["linear"]}"#).unwrap();
+    let out = start("paused", "linear");
+    let why = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !out.status.success() && why.contains("paused linear") && saw("env").is_err(),
+        "{why}"
+    );
+    // nor one whose secret cannot be read
+    b.mcp("add shut --env TOKEN=op://v/locked/key sh -c true");
+    refused("shut", "did not get TOKEN from op://v/locked/key");
 }
 
 #[test]

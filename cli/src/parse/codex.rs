@@ -176,7 +176,7 @@ impl Parser {
                     turn: turn.to_string(),
                 }];
             }
-            if id.as_u64() == Some(super::CODEX_LOGIN_ID) && self.bills_key {
+            if id.as_u64() == Some(super::CODEX_LOGIN_ID) && self.bills_key.is_some() {
                 return match m.pointer("/result/type").and_then(Value::as_str) {
                     Some("apiKey") => Vec::new(),
                     _ => self.fail("codex did not sign in with the API key that /billing chose".into()),

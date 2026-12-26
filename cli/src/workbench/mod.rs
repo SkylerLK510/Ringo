@@ -107,6 +107,8 @@ pub struct Config {
     pub kept: Option<Arc<Kept>>,
     /// Private socket served by `Session`'s `SecretBroker` for `run --secret NAME: COMMAND` (never holds a secret value).
     pub secret_socket: Option<PathBuf>,
+    /// Whether the agent may suggest a turn at a set time (`schedule WHEN TEXT`), which Ringo's shell puts to the owner.
+    pub schedules: bool,
     /// Paths no step may read, list or change.
     pub hidden: Option<Arc<tree::Hidden>>,
 }
@@ -119,6 +121,7 @@ impl Config {
             keep: self.run && self.keeper.is_some(),
             leave: self.sandbox && self.asked,
             secret: self.run && self.asked && self.secret_socket.is_some(),
+            schedule: self.asked && self.schedules,
             helpers: if self.keeper.is_some() { &self.helpers } else { &[] },
             beside: self.beside,
             note: &self.note,
@@ -150,6 +153,7 @@ impl Config {
             budget: DEFAULT_BUDGET,
             kept: None,
             secret_socket: None,
+            schedules: false,
             hidden: None,
         }
     }
@@ -387,6 +391,7 @@ impl Workbench {
                 }
                 Step::Run(_)
                 | Step::Secret(_)
+                | Step::Schedule(_)
                 | Step::Start(_)
                 | Step::Free { .. }
                 | Step::Term { .. }
@@ -401,6 +406,7 @@ impl Workbench {
                     reply.failed |= !ok;
                     text
                 }
+                Step::Schedule(asked) => self.scheduled(asked, steps.len()),
                 Step::Run(command) | Step::Start(command) | Step::Free { command, .. } | Step::Term { command, .. } => {
                     let how = run::How {
                         start: matches!(steps[i], Step::Start(_) | Step::Free { start: true, .. }),

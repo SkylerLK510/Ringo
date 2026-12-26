@@ -778,6 +778,7 @@ fn describe(write: bool, run: bool, note: &str) -> String {
         leave,
         note,
         secret: false,
+        schedule: false,
         helpers: &[],
         beside: false,
     })
@@ -825,6 +826,38 @@ fn the_tool_says_only_what_a_turn_can_do_and_stays_short() {
 }
 
 #[test]
+fn a_schedule_is_only_a_suggestion_to_the_owner() {
+    let line = "schedule every weekday 09:00 for 5 runs look at the build";
+    let steps = script::parse(line);
+    assert!(
+        matches!(steps.as_slice(), [Step::Schedule(asked)] if line.ends_with(asked.as_str()) && asked.starts_with("every")),
+        "{steps:?}"
+    );
+    assert!(matches!(script::parse("schedule").as_slice(), [Step::Bad(_)]));
+    // a turn that cannot ask is not told of it, and the owner's own line is handed back
+    let told = |schedule| {
+        mcp::describe(mcp::Offer {
+            schedule,
+            ..Default::default()
+        })
+    };
+    assert!(told(true).contains("\nschedule WHEN TEXT") && !told(false).contains("schedule"));
+    let mut p = Place::new("suggested");
+    let text = p.bench.call(line).text;
+    assert!(
+        text.contains("cannot ask the owner") && text.contains("/schedule every weekday"),
+        "{text}"
+    );
+    // one that can still needs the yes to this very call, and the yes is used up by it
+    (p.bench.cfg.asked, p.bench.cfg.schedules) = (true, true);
+    assert!(p.bench.call(line).text.contains("did not say yes"));
+    gate::allow(p.bench.state.dir(), line).unwrap();
+    assert!(p.bench.call("schedule in 1h x").text.contains("did not say yes"));
+    assert!(p.bench.call(line).text.contains("the owner said yes"));
+    assert!(p.bench.call(line).text.contains("did not say yes"));
+}
+
+#[test]
 fn beside_other_tools_the_steps_are_few_and_the_rest_is_there_for_the_asking() {
     let names = ["claude".to_string(), "codex".to_string()];
     let offer = |beside| mcp::Offer {
@@ -833,6 +866,7 @@ fn beside_other_tools_the_steps_are_few_and_the_rest_is_there_for_the_asking() {
         keep: true,
         leave: true,
         secret: false,
+        schedule: false,
         helpers: &names,
         beside,
         note: "",

@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 const FILE: &str = "mcp.json";
 /// What Codex knows a server as. It adds a `-c` setting to the owner's server of the same name, so under the plain name
@@ -24,6 +27,10 @@ pub struct Server {
     /// The names of the variables it needs, never their values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>,
+    /// Variables it needs that a password manager holds, each with the reference to it. Only the owner's own servers have
+    /// them, and only the server gets the values: `ringo mcp-start` reads them and becomes the server.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, String>,
 }
 
 /// A server and who may use it.
@@ -81,7 +88,7 @@ fn disguises(c: char) -> bool {
 }
 
 /// Text from a project or a line as it is shown: such a character is written out.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let shown = |c: char| match disguises(c) {
         true => c.escape_unicode().to_string(),
         false => c.to_string(),
@@ -111,8 +118,13 @@ impl Server {
                 .collect::<Vec<_>>()
                 .join(" "),
         };
-        if !self.env.is_empty() {
-            text.push_str(&format!("  (gets {})", self.env.join(", ")));
+        let held = self
+            .secrets
+            .iter()
+            .map(|(var, from)| format!("{var} from {}", plain(from)));
+        let gets: Vec<String> = self.env.iter().cloned().chain(held).collect();
+        if !gets.is_empty() {
+            text.push_str(&format!("  (gets {})", gets.join(", ")));
         }
         text
     }
@@ -179,7 +191,7 @@ impl Server {
                 if !(url.starts_with("https://") || url.starts_with("http://")) {
                     return Err("a server's address starts with https://".into());
                 }
-                if !self.env.is_empty() {
+                if !self.env.is_empty() || !self.secrets.is_empty() {
                     return Err("--env is for a server that is a command: Ringo sends nothing with an address".into());
                 }
             }
@@ -205,15 +217,21 @@ impl Server {
                     .into(),
             );
         }
-        for var in &self.env {
+        for var in self.env.iter().chain(self.secrets.keys()) {
             if !crate::secrets::valid_secret_name(var) {
-                return Err("--env takes the name of a variable, not its value".into());
+                return Err(TAKES.into());
             }
             if of_a_provider(var) {
                 return Err(format!(
                     "{var} belongs to a model provider, so no server gets it: a key for a model would bill you"
                 ));
             }
+        }
+        for (var, from) in &self.secrets {
+            if self.env.contains(var) {
+                return Err(format!("{var} is named twice"));
+            }
+            crate::secrets::parse_ref(from).ok_or(TAKES)??;
         }
         Ok(())
     }
@@ -258,6 +276,10 @@ impl Server {
         })
     }
 }
+
+/// Said without what was typed: it may be the secret.
+const TAKES: &str = "--env takes the name of a variable, not its value, or the name and where a password manager holds the \
+                     value: --env TOKEN=op://VAULT/ITEM/FIELD, or TOKEN=keychain:SERVICE/ACCOUNT";
 
 /// The variables of a model's provider: with one, a server's calls to a model are on the owner's bill. Others that agents
 /// do not get by themselves (`BRAVE_API_KEY`, `GOOGLE_MAPS_API_KEY`) are the server's own, and it gets them when the
@@ -436,6 +458,7 @@ fn suggested(repo: &Path) -> BTreeMap<String, Result<Server, String>> {
             args,
             url: text("url"),
             env,
+            secrets: BTreeMap::new(),
         };
         server.check(name).map(|()| server)
     };
@@ -505,14 +528,22 @@ fn list(root: &Path, repo: &Path, paused: &[String], theirs: &[String]) -> Resul
 }
 
 fn add(root: &Path, words: &[&str]) -> Result<String, String> {
-    const USAGE: &str = "/mcp add NAME [--env VARIABLE]... COMMAND..., or /mcp add NAME https://...";
+    const USAGE: &str = "/mcp add NAME [--env VARIABLE]... [--env VARIABLE=op://VAULT/ITEM/FIELD]... COMMAND..., or /mcp add \
+                         NAME https://...";
     let [name, rest @ ..] = words else {
         return Err(USAGE.into());
     };
     let mut server = Server::default();
     let mut rest = rest;
     while let ["--env", var, more @ ..] = rest {
-        server.env.push((*var).into());
+        match var.split_once('=') {
+            None => server.env.push((*var).into()),
+            Some((name, from)) => {
+                if server.secrets.insert(name.into(), from.into()).is_some() {
+                    return Err(format!("{} is named twice", plain(name)));
+                }
+            }
+        }
         rest = more;
     }
     match rest {
@@ -540,6 +571,12 @@ fn add(root: &Path, words: &[&str]) -> Result<String, String> {
         "added {name}: {}\nName it in a line and that turn gets it.",
         server.shown()
     );
+    if !server.secrets.is_empty() {
+        said.push_str(
+            "\nEach time it starts, Ringo asks the password manager and gives the value to this server alone. You have 30 s \
+             to unlock it, and the turn may go on without the server until then.",
+        );
+    }
     if !unset.is_empty() {
         said.push_str(&format!(
             "\nNot set where Ringo was started, so the server will not get it: {}",
@@ -677,6 +714,41 @@ pub fn for_turn(root: &Path, repo: &Path, paused: &[String], agent: Agent, line:
     all
 }
 
+/// The same servers, where one that needs a secret of the password manager's is started through this Ringo: the agent
+/// that starts it never holds the value.
+pub fn through_ringo(servers: &mut [(String, Server)], ringo: &Path, root: &Path) {
+    for (name, server) in servers.iter_mut().filter(|(_, s)| !s.secrets.is_empty()) {
+        server.command = Some(ringo.to_string_lossy().into_owned());
+        server.args = vec!["mcp-start".into(), root.to_string_lossy().into_owned(), name.clone()];
+    }
+}
+
+/// How long the owner has to unlock the password manager, for all of a server's secrets.
+const UNLOCK: Duration = Duration::from_secs(30);
+/// How long an agent waits for a server that has to be unlocked first.
+pub const START: Duration = Duration::from_secs(60);
+
+/// `ringo mcp-start STATE NAME`: the command of one of the owner's servers, with its secrets. An error never holds one.
+pub fn start(root: &Path, paused: &[String], name: &str) -> Result<Command, String> {
+    let entry = load(root)?.servers.remove(name).filter(|e| e.on);
+    let server = entry.ok_or(format!("no server {} that is on", plain(name)))?.server;
+    if is_paused(paused, name) {
+        return Err(format!("/connect has paused {name}"));
+    }
+    server.check(name)?;
+    let mut cmd = Command::new(server.command.as_deref().ok_or("it has no command")?);
+    cmd.args(&server.args).env("RINGO_CHILD", "1");
+    let until = Instant::now() + UNLOCK;
+    for (var, from) in &server.secrets {
+        let reference = crate::secrets::parse_ref(from).ok_or(TAKES)??;
+        let left = until.saturating_duration_since(Instant::now());
+        let value = crate::secrets::resolve_ref(&reference, &AtomicBool::new(false), left)
+            .map_err(|why| format!("{name} did not get {var} from {}: {why}", plain(from)))?;
+        cmd.env(var, value.as_str());
+    }
+    Ok(cmd)
+}
+
 fn names(line: &str, name: &str) -> bool {
     line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
         .any(|w| w.eq_ignore_ascii_case(name))
@@ -770,6 +842,9 @@ pub fn codex_args(servers: &[(String, Server)]) -> Vec<String> {
                 // Codex passes on only what is named, and a server that starts ringo is refused by this one
                 let vars: Vec<&str> = s.env.iter().map(String::as_str).chain(["RINGO_CHILD"]).collect();
                 set("env_vars", json!(vars));
+                if !s.secrets.is_empty() {
+                    set("startup_timeout_sec", json!(START.as_secs()));
+                }
             }
         }
     }
