@@ -5,7 +5,7 @@ Code references are to `main` at `78649cd`.
 
 Ringo gets a native Mac window that starts fast, stays quiet when nothing runs, and holds the same conversations as
 the terminal. This page covers what the window does, how it is built and in what order. The
-[visual page](desktop-app/index.html) shows all 17 screens in both coats, day and night, with Ringo's animations. It
+[visual page](desktop-app/index.html) shows all 18 screens in both coats, day and night, with Ringo's animations. It
 is one HTML file: download it and open it in a browser.
 
 | | Day | Night |
@@ -29,6 +29,16 @@ is one HTML file: download it and open it in a browser.
 ![Two threads side by side: Claude's thread on the left, and the thread where Codex and the subagents talk on the right](desktop-app/side-by-side.png)
 
 ![A check-in: both threads are paused after 10 messages, with three ways on](desktop-app/check-in.png)
+
+### Normal and Experimental
+
+A thread uses Normal features unless the owner picks Experimental: in Settings for new threads, or in the model menu for
+one thread. An Experimental thread says so at the top, where the same choice opens, and has a flask in the bar. Nothing
+else in the window changes. A change starts with the next message, so a turn that is running keeps what it began with.
+[GUI modes](GUI-MODES-ARCHITECTURE.md) says what belongs in each. The choice stays hidden until there is something
+experimental to try, which is step 4 there.
+
+![An Experimental thread, with its label open: Normal, or Experimental, which can use more of the plan](desktop-app/experimental.png)
 
 ### When a model runs out
 
@@ -54,7 +64,7 @@ is working now.
 - The words on screen say "computer" and not "Mac", so the same screens fit Windows and Linux later.
 - Every setting has an answer from the start, so the first launch asks only for a folder.
 
-![Settings: coat, day or night, how models talk, permissions and providers](desktop-app/settings.png)
+![Settings: coat, day or night, how models talk, permissions, features and providers](desktop-app/settings.png)
 
 ### Ringo
 
@@ -83,7 +93,8 @@ An artist is drawing the app icon, so there is none here. It needs:
 | Everything else | The same commands, typed |
 
 Not drawn yet: a sign-in or an install while it runs, taking back a waiting line, applying or dropping a work copy,
-undoing a single turn, the question before a sign-out, and the held lines after a crash.
+undoing a single turn, copying a Normal thread into an Experimental one, the question before a sign-out, and the held
+lines after a crash.
 
 ### What this changes further down
 
@@ -95,6 +106,7 @@ parts no longer fit. They have to be settled before the build plan's phase 1 mov
 | `Seen::to`, `State::addressee`: any agent, changing as they speak | The thread's main model or one of its subagents. A line for another model goes to another thread |
 | `State::talk`: a talk inside one conversation | A link between two conversations. It counts the messages and knows whether to check in. A pause stops both sides, and a crash may not deliver a message twice |
 | `Offer`: a handover inside one conversation | Another model of the same plan stays in the thread. Another vendor gets a new thread with the request and the changed files |
+| `OpenSpec`: what a thread is opened with | Its features (`ExecutionProfile`), and a change to them that waits for the next turn |
 | `Holds`: why lines wait | Two more reasons: a check-in, and a set time |
 | [Two threads in one folder](#several-projects) never run at the same time | Threads that talk usually share a project. The second one works in its own copy, and its files have to join the first one's changes. When that happens, and what a conflict looks like, is open |
 | `State::running` | Subagents as rows of their own, with a name, a state and a time |
