@@ -114,6 +114,8 @@ included) reads old and new lines alike.
 | `limit` | the turn ran into a usage or rate limit, or a busy provider | `{"kind": "usage" \| "rate" \| "overloaded", "resets_at": unix seconds or null}`; the row exists even when nothing was counted (its counts are then 0) |
 | `cli_version` | the CLI named its version | Codex: from the `initialize` answer's `userAgent` (`codex_cli_rs/0.170.0 ...`); Claude: `claude_code_version` of `system/init`; agy's stream names none, so absent |
 | `ctx_first_base` | the turn began a new conversation | what its first call read beyond the text Ringo sent (input side less sent bytes / 4): this turn's own measure of the fixed base |
+| `first_call_input`, `first_call_cache_read`, `first_call_cache_write`, `first_call_hit_pct` | the turn's first model call reported cache counts | Call #1 input total, cache read, cache write, and cache-hit percentage (`0.0`–`100.0`, rounded to 1 decimal) |
+| `first_call_idle_s` | the turn resumed an existing conversation and reported Call #1 cache counts | wall-clock seconds idle since the previous turn ended |
 | `host_slept_s` | the computer slept more than 60 s during the turn | wall-clock seconds beyond the monotonic clock |
 
 The context split is over each call's input side (what it read, cached or not: Codex `last.inputTokens`; Claude input
@@ -361,8 +363,9 @@ under its own control.
 Whether a cache is still warm is measured by the wall clock from the end of the agent's last turn, so time the computer
 slept and time across a `/restart` or `ringo --resume` count. Claude's cache is taken to last an hour, as Claude Code
 asks for on a subscription, or five minutes (with a cache write at 1.25 instead of 2.0) when `FORCE_PROMPT_CACHING_5M`
-or `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` is set. Ringo does not read `promptCacheTtl` from Claude's settings, and cannot see
-Claude Code drop to five minutes once a plan's limit is used up.
+or `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` is set. Codex's is taken to last 20 minutes (`CODEX_TTL_S`), because
+some turns resumed after 20 to 30 idle minutes missed it. Ringo does not read `promptCacheTtl` from Claude's
+settings, and cannot see Claude Code drop to five minutes once a plan's limit is used up.
 
 That life is an assumption, so Ringo corrects it from what Claude and Codex report for the first call of each resumed
 turn (the conversation's part only: the fixed base can be in the cache for other reasons). Two early misses, with no
