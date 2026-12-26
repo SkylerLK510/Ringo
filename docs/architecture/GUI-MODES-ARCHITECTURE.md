@@ -165,7 +165,7 @@ Synthesizing recurring complaints across Hacker News, Reddit (`r/ClaudeAI`, `r/c
 | **P0** | **Actionable `QuotaState` + Cache-Cliff Guardrails** (5h/weekly burn bar, warm/cold cache TTL countdown, warning before cache-breaking switches) | Surprise 4×–12.5× cold-input burns and blind 5h limit hits ([r/ClaudeAI](https://www.reddit.com/r/ClaudeAI/comments/1y3jfet/i_ran_the_token_math_on_why_5hour_claude_code/), [MindStudio](https://www.mindstudio.ai/blog/why-not-switch-models-mid-conversation-ai-coding-agents)) | Direct UI over `limits.rs`, `usage_ledger.rs`, and `#246`/`#251` | **Normal** |
 | **P0** | **Inline Diff Comment-to-Agent Batcher** (select hunks/lines, stage notes, submit once with strict GPUI focus/IME isolation) | Eliminates manual `path:line` pasting and avoids focus-stealing regressions like [openai/codex#48836](https://github.com/openai/codex/issues/48836) (fixed) | Native GPUI focus/IME tree + `#241` structured diff notes | **Normal** |
 | **P0** | **Near-Zero Idle Footprint as a Product Feature** (`< 1%` focused CPU, `< 0.2%` occluded, `0%` idle GPU delta, `< 250 ms` launch) | Electron CPU spikes (`130–150%` CPU, `1–3.5 GB` RSS OOM in [openai/codex#20547](https://github.com/openai/codex/issues/20547)), progressive Electron lag ([claude-code#48299](https://github.com/anthropics/claude-code/issues/48299)), and Chromium `SIGTRAP` crashes ([t3code#64396](https://github.com/pingdotgg/t3code/issues/64396)) | Native GPUI on Metal + `scripts/bench_idle.py` CI gate ([IDLE-EFFICIENCY.md](IDLE-EFFICIENCY.md)) | **Normal** |
-| **P1** | **Local-First Worktree Lifecycle + Safe Cleanup** (branch from local checkout without GitHub re-clone; dirty/ahead/behind badges; local merge OR PR; stale-worktree prune + disk-size readout) | Fixes Conductor's GitHub clone/reinstall tax and multi-GB stale worktree sprawl ([Useful AI](https://usefulai.com/tools/conductor/reviews)) | Builds on `cli/src/worktree.rs` and `#241` | **Normal** |
+| **P1** | **Local-First Worktree Lifecycle + Safe Cleanup** (branch from local checkout without GitHub re-clone; dirty/ahead/behind badges; local merge OR PR; stale copies cleaned up one by one, [never by a bare `git worktree prune`](#keeping-worktree-records-alive), + disk-size readout) | Fixes Conductor's GitHub clone/reinstall tax and multi-GB stale worktree sprawl ([Useful AI](https://usefulai.com/tools/conductor/reviews)) | Builds on `cli/src/worktree.rs` and `#241` | **Normal** |
 | **P1** | **Zero-Friction Worktree PTY & Editor Escape Hatch** (instant toggleable native shell bound to the active worktree + "Open in Editor" shortcut) | Stops users bouncing back to Ghostty/tmux for REPLs, SSH, TUIs, or go-to-definition ([AgentsRoom](https://agentsroom.dev/blog/best-terminal-for-agentic-coding)) | Fast native GPUI pane alongside structured chat | **Normal** |
 | **P1** | **Cross-Worktree File Overlap & Port-Collision Warnings** (real-time badge when parallel agents edit the same file/lockfile; optional per-worktree `PORT` env) | Prevents parallel merge collisions and `EADDRINUSE` dev-server crashes ([Real Python](https://realpython.com/git-worktree-ai-agents/)) | Lightweight diff aggregation across open worktrees | **Normal** (badge) / **Experimental** (port injection) |
 | **P2** | **Verification-Evidence Header on Diffs** (status pills for `ringo check`, lint, typecheck, test pass/fail + one-click re-run) | Catches AI-weakened tests and behavioral bugs missed by text-only diff skimming | Direct UI over `verify_gate.rs` and `EvidenceStore` | **Normal** |
@@ -196,6 +196,48 @@ Adversarial review of the in-process Rust + GPUI design surfaced 10 structural h
    - **Fix:** Use `GIT_OPTIONAL_LOCKS=0` on passive reads; for hidden-ref checkpoints, copy the index to a temp `GIT_INDEX_FILE` before `write-tree` / `commit-tree` / `update-ref` under `refs/ringo/checkpoints/<thread>/<seq>`. Make worktree creation synchronous and fail-closed (`git worktree list --porcelain` verification + `cwd` containment assertion before every mutating op).
 6. **[HIGH] Worktree scale, LFS, `.env` leaks & CWD-scoped resume:** Per-worktree `git worktree list` storms timed out 16,000+ times at 240 worktrees ([codex#67594](https://github.com/openai/codex/issues/67594)); Git LFS broke snapshot verifiers ([codex#70591](https://github.com/openai/codex/issues/70591)); APFS `clonefile` copies `.env` so parallel agents share live DBs; and `claude --resume` fails silently if `cwd != vendor_cwd` ([claude-code#48835](https://github.com/anthropics/claude-code/issues/48835)).
    - **Fix:** Single-flight cached `git worktree list --porcelain -z`; pass `--lock --reason "ringo:<thread>"`; opt-in APFS `clonefile` with `.ringoignore` default-excluding `.env*`/`*.sqlite*` and stripping nested `.git` files; `GIT_LFS_SKIP_SMUDGE=1` for LFS snapshot checks; record `{worktree_path, vendor_session_id, vendor_cwd}` and always resume in `vendor_cwd`.
+
+### Keeping Worktree Records Alive
+
+**What happened (25 December 2026).** A T3 Code thread was working in a copy of this repository when Git's records of three T3 copies vanished at once. A linked worktree is two things: its folder, and a record in the main repository under `.git/worktrees/<name>`. The folders and their edits were untouched, but without the record Git no longer accepts them. The turn that was running went on for more than an hour. Then all seven later turns failed with "Couldn't recreate thread workspace", and the replies the agent still wrote were never shown.
+
+**Cause.** `git worktree prune` deletes the record of every copy whose folder it cannot see. Run inside a sandbox that hides those folders, it takes healthy copies for deleted ones. This was reproduced with Git 2.54 in a scratch repository: a `prune` under `sandbox-exec`, denied access to one folder, removed exactly the unlocked record in it, and kept the locked one beside it. In the real case only copies outside the project folder lost their records, which fits. No log of the command was found, so which program ran it is not proven.
+
+**Rules for Ringo's own copies**
+
+1. **Locked from the first moment.** Create with `git worktree add --lock --reason "ringo:<thread>"`, in that one command, and keep the lock for the life of the copy. `prune` skips a locked record, whoever runs it. This is the only defence that also holds against programs Ringo does not control. `gc.worktreePruneExpire` is not enough: it covers only the `prune` that `git gc` runs.
+2. **Never a bare `git worktree prune` in a repository the owner works in.** Clean up one named copy at a time: check that Ringo made it and that no work would be lost, note the removal in the `Journal`, `git worktree unlock`, then `git worktree remove`. `remove --force` refuses a locked copy, so every removal path has to unlock first. A removal cut short by a crash is finished, or the copy locked again, at the next start.
+3. **A second record outside Git.** The `Journal` keeps `{repo, worktree_path, branch, head, lock_reason}`, with `head` updated at the end of each turn. It is what a repair starts from.
+4. **Checked before each turn, and when Git says "not a git repository".** The check compares the folder, its `.git` file and the record it points to, so a loss shows within one command, not an hour later.
+5. **A lost record never silences a thread.** Its transcript, running turn and replies stay on screen, and new lines wait in the queue instead of failing one by one. The thread shows as `BLOCKED` with one action, **Repair copy**. A folder that holds something else, such as a separate clone, is never moved or overwritten by itself.
+6. **Agents cannot delete each other's records.** Ringo's sandbox denies an agent's commands deletion under `.git/worktrees/`, apart from what Git needs in its own copy's record.
+
+**Repair, keeping every file.** `git worktree repair` alone cannot help, because the record it would fix is gone. This sequence was tested in the scratch repository and then used on two of the three real copies:
+
+```bash
+# COPY: the folder that lost its record. HEAD_REF: its branch, or --detach and the saved commit.
+[ -f "$COPY/.git" ] && [ ! -e "$(sed 's/^gitdir: //' "$COPY/.git")" ] || exit 1   # only when the record is gone
+cp "$COPY/.git" "$COPY.gitfile.bak"
+git -C "$REPO" worktree add --no-checkout --lock --reason "ringo:<thread>" "$COPY.new" $HEAD_REF
+mv "$COPY.new/.git" "$COPY/.git" && rmdir "$COPY.new"
+git -C "$REPO" worktree repair "$COPY"
+git -C "$COPY" reset -q        # rebuilds the index only; no file changes
+```
+
+Files, edits and untracked files come back as they were. What was staged and a merge that was under way do not: they lived in the lost record. When another copy has the branch checked out, attach with `--detach` at the saved `head`.
+
+**What today's code needs first.** Neither place that makes a copy locks it (`launch` in `cli/src/lib.rs`, `WorktreeManager::create` in `cli/src/worktree.rs`), and neither place that removes one unlocks it (`drop_worktree`, `WorktreeManager::prune_orphans`). `run_git` in `cli/src/snapshot.rs` finds the path to convert on Windows by its place after `worktree add --detach`, so new flags must go behind it or that rule must change. `build` in `cli/src/updates.rs` runs a bare `prune`, but only in Ringo's private clone, not in the owner's repository.
+
+**Until T3 Code keeps its own copies locked.** The T3 Code build looked at (nightly of 20 December 2026) locks a copy only while it creates it. Lock the finished ones by hand, once for each repository, and again after new threads:
+
+```bash
+git worktree list --porcelain | sed -n 's/^worktree //p' | grep '/\.t3/worktrees/' |
+  while IFS= read -r copy; do git worktree lock --reason "T3 Code thread: do not prune" "$copy"; done
+```
+
+An "already locked" message is harmless. The cost: T3 Code refuses to delete a locked copy until `git worktree unlock` is run on it.
+
+**Tests to pin it:** a sandboxed `prune` that cannot see the copies leaves every record in place; a removal cut at each step is finished or locked again after a restart; a repair keeps edited, untracked and ignored files byte for byte; a thread whose record is deleted during a turn still shows that turn's reply; a separate clone in the copy's place is left alone.
 
 ### GPUI Rendering, macOS Platform & 10K-Session Scale
 
@@ -265,7 +307,7 @@ Adversarial review of the in-process Rust + GPUI design surfaced 10 structural h
 Wire the mode abstraction and safety foundations into the shared Rust engine first so both TUI and GPUI consume the exact same contract:
 
 1. **Step 1 — Engine `ExecutionProfile`, Epoch Safety & Process/Lock Hardening:**
-   - Introduce `ExecutionProfile` (`Normal` / `Experimental(ExperimentalFlags)`), `ProviderCapabilities`, `(turn_id, profile_epoch)`, `flock` per-thread leases, PGID journaling/reaping, temp `GIT_INDEX_FILE` checkpoints, hardened `GitCommand`, and `WarmPool` RSS/cap watchdogs in `cli/src/`.
+   - Introduce `ExecutionProfile` (`Normal` / `Experimental(ExperimentalFlags)`), `ProviderCapabilities`, `(turn_id, profile_epoch)`, `flock` per-thread leases, PGID journaling/reaping, temp `GIT_INDEX_FILE` checkpoints, [locked worktrees with a repair path](#keeping-worktree-records-alive), hardened `GitCommand`, and `WarmPool` RSS/cap watchdogs in `cli/src/`.
    - **Gate:** DST crash-recovery suite passes across 1,000+ seeded fault runs; all `gate_*` and LSP adapter contract tests pass; `Normal` and `Experimental` emit byte-identical `Journal`/`usage.jsonl` schemas.
 2. **Step 2 — Normal-Mode Low-Risk Savings Refinements:**
    - Ship `D1` warm-then-fan-out for `work` candidates/builders, `D2`/`D6` prefix-stability CI check, `ledger.py base --max-rise` monitor, pre-launch MCP/built-in trimming, smart 1h/5m TTL env policy, and retry/compaction circuit breaker.
