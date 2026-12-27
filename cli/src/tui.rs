@@ -2297,6 +2297,56 @@ impl App {
         self.last = 0;
     }
 
+    /// Only an actionable update belongs in the persistent header. A failed check
+    /// leaves a previously verified download available for restart.
+    fn report_update(&mut self, news: crate::updates::Outcome, asked: bool) {
+        use crate::updates::Outcome;
+        let (line, bin) = match news {
+            Outcome::Staged(line, bin) if bin.is_file() => (line, Some(bin)),
+            Outcome::Staged(..) => {
+                self.record_failure("update-ringo", "the staged binary disappeared");
+                if asked {
+                    self.say("  Ringo update missing. Run /update again.");
+                }
+                return;
+            }
+            // A manual update of a custom build can already be waiting for restart.
+            Outcome::Available(_) if self.staged.as_ref().is_some_and(|bin| bin.is_file()) => {
+                if asked {
+                    self.say("  Ringo update ready. Use /restart to apply it.");
+                }
+                return;
+            }
+            Outcome::Available(line) => (line, None),
+            Outcome::Unavailable => {
+                if asked {
+                    self.say("  Automatic Ringo checks are disabled. Use /update to install explicitly.");
+                }
+                return;
+            }
+            Outcome::Failed(line) => {
+                self.record_failure("update-ringo", line.trim().to_string());
+                if asked {
+                    self.say(line);
+                }
+                return;
+            }
+            Outcome::Current => {
+                if asked {
+                    self.say("  Ringo is up to date.");
+                }
+                self.updated = None;
+                self.staged = None;
+                return;
+            }
+        };
+        if asked || self.updated.as_ref() != Some(&line) {
+            self.say(&line);
+        }
+        self.staged = bin;
+        self.updated = Some(line);
+    }
+
     /// Records an internal or background failure so nothing fails silently; when `/dev` mode is on, prints it live.
     fn record_failure(&mut self, source: &str, detail: impl Into<String>) {
         self.s.record_diagnostic(source, detail);
@@ -8787,7 +8837,9 @@ pub fn run(start: Start) -> ExitCode {
         });
         let _ = check.send((false, result));
     });
-    // Ringo's own update: when the shell opens, then hourly, one at a time
+    // The release feed is cheap to check. Source builds may need to fetch Git history.
+    let update_interval = Duration::from_secs(if ringo_cli::is_release_build() { 5 * 60 } else { 3600 });
+    let mut check_requested = false;
     let (updated, update_news) = std::sync::mpsc::channel();
     // (the outcome, and whether the owner asked for it: a background failure is recorded for /dev)
     let update_ringo = |tx: std::sync::mpsc::Sender<(crate::updates::Outcome, bool)>, exe: PathBuf| {
@@ -8849,7 +8901,7 @@ pub fn run(start: Start) -> ExitCode {
                 app.s.next_idle_deadline(),
                 app.next_schedule_deadline(),
                 app.next_watch_deadline(),
-                (!updating).then(|| updated_at + Duration::from_secs(3600)),
+                (!updating).then(|| updated_at + update_interval),
             ],
         );
         if event::poll(wait).unwrap_or(false) {
@@ -9041,6 +9093,7 @@ pub fn run(start: Start) -> ExitCode {
         }
         if app.recheck {
             app.recheck = false;
+            check_requested = true;
             let (check, check_agents, check_state) = (notes.clone(), app.agents.clone(), state.clone());
             std::thread::spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -9080,37 +9133,13 @@ pub fn run(start: Start) -> ExitCode {
             });
         }
         if let Ok((news, asked)) = update_news.try_recv() {
-            use crate::updates::Outcome;
             updating = false;
-            let (line, bin) = match news {
-                Outcome::Staged(line, bin) => (Some(line), Some(bin).filter(|b| b.is_file())),
-                Outcome::Available(line) => (Some(line), None),
-                Outcome::Unavailable => {
-                    app.record_failure(
-                        "update-ringo",
-                        "update check unavailable (offline or release manifest unreachable)",
-                    );
-                    dirty = true;
-                    (None, None)
-                }
-                Outcome::Failed(line) => {
-                    app.record_failure("update-ringo", line.trim().to_string());
-                    dirty = true;
-                    (asked.then_some(line), None)
-                }
-                Outcome::Current => (asked.then(|| "  Ringo is up to date.".to_string()), None),
-            };
-            // the shell shows a line once, unless the owner asked again
-            if let Some(line) = line.filter(|l| asked || app.updated.as_ref() != Some(l)) {
-                app.say(&line);
-                if bin.is_some() || app.staged.is_none() {
-                    app.staged = bin;
-                }
-                app.updated = Some(line);
-                dirty = true;
-            }
+            updated_at = Instant::now();
+            app.report_update(news, asked || check_requested);
+            check_requested = false;
+            dirty = true;
         }
-        if !updating && updated_at.elapsed() >= Duration::from_secs(3600) {
+        if !updating && updated_at.elapsed() >= update_interval {
             (updating, updated_at) = (true, Instant::now());
             update_ringo(updated.clone(), exe.clone());
         }
@@ -11392,6 +11421,29 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         assert!(a.s.models.is_empty() && crate::theme::settings_all()["models"].get("claude").is_none());
         assert!(a.settings().contains("models each agent's own (/model)"));
         a.s.shutdown();
+    }
+
+    #[test]
+    fn update_check_messages_only_advertise_actionable_updates() {
+        use crate::updates::Outcome;
+        let mut a = app(&["claude"]);
+        a.report_update(Outcome::Current, true);
+        a.report_update(Outcome::Failed("offline".into()), true);
+        assert!(a.updated.is_none() && a.staged.is_none());
+        let binary = std::env::current_exe().unwrap();
+        a.report_update(Outcome::Staged("ready".into(), binary.clone()), false);
+        let shown = a.out.len();
+        for _ in 0..2 {
+            a.report_update(Outcome::Available("run /update".into()), false);
+        }
+        assert_eq!(a.out.len(), shown);
+        a.report_update(Outcome::Available("run /update".into()), true);
+        assert_eq!(a.out.len(), shown + 1);
+        a.report_update(Outcome::Failed("offline".into()), true);
+        assert_eq!(a.staged, Some(binary));
+        assert_eq!(a.updated.as_deref(), Some("ready"));
+        a.report_update(Outcome::Current, false);
+        assert!(a.updated.is_none() && a.staged.is_none());
     }
 
     #[test]

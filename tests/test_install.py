@@ -107,6 +107,22 @@ class InstallScriptTest(unittest.TestCase):
         (self.dest / "src" / "backend.py").unlink()
         self.assert_installed(self.install())
 
+    def test_printed_path_command_selects_this_install_with_shell_metacharacters(self):
+        self.bin = self.root / "user's bin $(exit 1)"
+        result = self.install()
+        self.assert_installed(result)
+        command = next(line for line in result.stdout.splitlines() if "export PATH=" in line)
+        active = subprocess.check_output(["sh", "-c", command + "\ncommand -v ringo"], text=True)
+        self.assertEqual(active.strip(), str(self.bin / "ringo"))
+
+    def test_failed_download_keeps_the_working_install(self):
+        self.assert_installed(self.install())
+        next(self.feed.glob("*.tar.gz")).unlink()
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not download", result.stderr)
+        self.assertEqual((self.bin / "ringo").read_text(), BINARY)
+
     def test_github_cli_fallback_replaces_a_partial_curl_download(self):
         tools = self.root / "tools"
         tools.mkdir()
@@ -217,6 +233,7 @@ cp "$FIXTURE_RELEASE/$7" "$9"
         self.assertEqual((self.bin / "ringo").read_text(), BINARY)
         self.assertIn("shadow", result.stderr)
         self.assertIn(str(shadow_bin), result.stderr)
+        self.assertIn("export PATH=", result.stdout)
 
 
 @unittest.skipUnless(TARGET and shutil.which("sh") and shutil.which("git"), "install_local.sh is for macOS and Linux")

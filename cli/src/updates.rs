@@ -522,6 +522,27 @@ pub struct ReleaseManifest {
     pub tag: String,
     pub commit: String,
     pub assets: HashMap<String, ReleaseAsset>,
+    /// Old feeds omit these. Newest first, excluding the release itself.
+    #[serde(default)]
+    first_parents: Vec<String>,
+    #[serde(default)]
+    recent_changes: Vec<String>,
+}
+
+impl ReleaseManifest {
+    /// Only a known forward step from a packaged runtime can skip the Git comparison.
+    /// A source build, branch, or older release outside this window uses the full history.
+    fn prebuilt_distance(&self, commit: &str, home: &Path, target: Option<&str>) -> Option<usize> {
+        if commit.len() != 40
+            || !commit.bytes().all(|b| b.is_ascii_hexdigit())
+            || !self.assets.contains_key(target?)
+            || home.join(".git").exists()
+            || fs::read_to_string(home.join(".ringo-commit")).ok()?.trim() != commit
+        {
+            return None;
+        }
+        self.first_parents.iter().position(|id| id == commit).map(|i| i + 1)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -600,14 +621,6 @@ fn files_equal(a: &Path, b: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// Cryptographic verification of downloaded release bytes against an expected 64-char hex SHA-256.
-pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> bool {
-    let expected = expected_hex.trim();
-    expected.len() == 64
-        && expected.bytes().all(|b| b.is_ascii_hexdigit())
-        && sha256_hex(bytes).eq_ignore_ascii_case(expected)
-}
-
 fn verify_file_sha256(path: &Path, expected_hex: &str) -> bool {
     let expected = expected_hex.trim();
     expected.len() == 64
@@ -675,11 +688,13 @@ fn curl_token_config(token: &str) -> String {
     format!("header = \"Authorization: Bearer {quoted}\"\n")
 }
 
-/// Reads raw bytes from a `file://` URL (for hermetic offline tests) or an HTTPS URL via `curl`, which is held to
-/// HTTPS through every redirect.
-fn fetch_url_bytes(url: &str, timeout_secs: u64) -> Option<Vec<u8>> {
+/// Keep only the manifest in memory. curl can rewind its own output file on a retry, unlike stdout.
+fn fetch_url(url: &str, timeout_secs: u64, dest: Option<&Path>) -> Option<Vec<u8>> {
     if let Some(path) = url.strip_prefix("file://") {
-        return fs::read(path).ok();
+        return match dest {
+            Some(file) => fs::copy(path, file).ok().map(|_| Vec::new()),
+            None => fs::read(path).ok(),
+        };
     }
     if !url.starts_with("https://") {
         return None;
@@ -695,6 +710,18 @@ fn fetch_url_bytes(url: &str, timeout_secs: u64) -> Option<Vec<u8>> {
         "-m",
         &timeout_secs.to_string(),
     ]);
+    if let Some(file) = dest {
+        cmd.args([
+            "--retry",
+            "2",
+            "--retry-max-time",
+            "30",
+            "--connect-timeout",
+            "10",
+            "-o",
+        ])
+        .arg(file);
+    }
     let token = token_for(url);
     if token.is_some() {
         cmd.args(["--config", "-"]);
@@ -734,19 +761,24 @@ fn fetch_release_manifest(base_url: &str) -> Result<ReleaseManifest, String> {
             .map_err(|e| format!("its manifest.json could not be read ({e})"))
             .and_then(valid_manifest)
     };
-    let bytes = fetch_release_file(base_url, "manifest.json", 10)
+    let bytes = fetch_release_file(base_url, "manifest.json", 10, None)
         .ok_or_else(|| format!("the release at {base_url} could not be reached"))?;
     parse(&bytes)
 }
 
-fn fetch_release_file(base_url: &str, name: &str, timeout: u64) -> Option<Vec<u8>> {
-    fetch_url_bytes(&format!("{base_url}/{name}"), timeout).or_else(|| {
+fn fetch_release_file(base_url: &str, name: &str, timeout: u64, dest: Option<&Path>) -> Option<Vec<u8>> {
+    fetch_url(&format!("{base_url}/{name}"), timeout, dest).or_else(|| {
         let repo = release_repo();
         if base_url != github_release_url(&repo) {
             return None;
         }
+        let stdout = match dest {
+            Some(file) => Stdio::from(fs::File::create(file).ok()?), // discard a partial curl download
+            None => Stdio::piped(),
+        };
         let out = Command::new("gh")
             .args(["release", "download", "latest", "-R", &repo, "-p", name, "-O", "-"])
+            .stdout(stdout)
             .env("GH_PROMPT_DISABLED", "1")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -754,13 +786,6 @@ fn fetch_release_file(base_url: &str, name: &str, timeout: u64) -> Option<Vec<u8
             .ok()?;
         out.status.success().then_some(out.stdout)
     })
-}
-
-fn fetch_release_asset(base_url: &str, asset_name: &str, dest: &Path) -> Result<Vec<u8>, String> {
-    let bytes = fetch_release_file(base_url, asset_name, 120)
-        .ok_or_else(|| format!("could not download {asset_name} from {base_url}"))?;
-    fs::write(dest, &bytes).map_err(|e| format!("{}: {e}", dest.display()))?;
-    Ok(bytes)
 }
 
 /// What one check of Ringo's own update found.
@@ -929,14 +954,11 @@ fn stage_prebuilt(
         let _ = fs::remove_file(&archive);
         let _ = fs::remove_dir_all(&unpack);
     };
-    let bytes = match fetch_release_asset(base_url, &asset.name, &archive) {
-        Ok(b) => b,
-        Err(why) => {
-            cleanup();
-            return failed(format!("the download failed: {why}"));
-        }
-    };
-    if !verify_sha256(&bytes, &asset.sha256) {
+    if fetch_release_file(base_url, &asset.name, 120, Some(&archive)).is_none() {
+        cleanup();
+        return failed(format!("could not download {} from {base_url}", asset.name));
+    }
+    if !verify_file_sha256(&archive, &asset.sha256) {
         cleanup();
         return Outcome::Failed(format!(
             "  Ringo {short} update rejected: SHA-256 checksum mismatch for {}",
@@ -1153,8 +1175,15 @@ fn update_to_release(
         return Outcome::Current;
     }
     let short = &new[..7];
-    let repo = history(home, install, new);
-    let rel = if commit.is_empty() {
+    let distance = manifest.prebuilt_distance(commit, home, target);
+    let repo = if distance.is_some() {
+        None
+    } else {
+        history(home, install, new)
+    };
+    let rel = if distance.is_some() {
+        Relation::Behind
+    } else if commit.is_empty() {
         Relation::Unknown
     } else {
         relation(commit, new, home, repo.as_deref())
@@ -1167,6 +1196,7 @@ fn update_to_release(
         .as_deref()
         .filter(|_| rel == Relation::Behind)
         .and_then(|r| git(r, &["rev-list", "--count", &format!("{commit}..{new}")]))
+        .or_else(|| distance.map(|n| n.to_string()))
         .unwrap_or_default();
     let lacks = match changes.as_str() {
         "" | "0" => String::new(),
@@ -1206,7 +1236,12 @@ fn update_to_release(
         }
     };
     if let Outcome::Staged(..) = &outcome {
-        prune(repo.as_deref(), install); // prebuilt versions go without git too
+        // A previous source install may still have worktrees to prune even if we skipped Git this time.
+        let cached = install.join("repo.git");
+        let history = repo
+            .as_deref()
+            .or_else(|| cached.join("HEAD").is_file().then_some(cached.as_path()));
+        prune(history, install);
     }
     outcome
 }
@@ -1336,7 +1371,7 @@ pub fn install(exe: &Path, new: &Path) -> Result<(), String> {
 }
 
 /// Removes versions past the three newest that no open shell has used for three days: each open shell marks its own
-/// (`.used`) when it opens and at every hourly check. A version built from source is a worktree of `repo`, left alone
+/// (`.used`) when it opens and at every background check. A version built from source is a worktree of `repo`, left alone
 /// when there is none to remove it from. Also sweeps sibling `<commit>.lock` files for removed or orphaned versions
 /// and stale `unpack-*` / `*.old-*` leftovers from interrupted updates.
 fn prune(repo: Option<&Path>, install: &Path) {
@@ -1971,12 +2006,23 @@ pub fn ringo_status(fetch_remote: bool) -> serde_json::Value {
     let (mut release, mut behind_count, mut changes, mut error) = (None, 0u64, Vec::new(), None);
     let mut state = "unchecked";
     if fetch_remote {
-        match release_base_url().and_then(|url| fetch_release_manifest(&url)) {
+        let manifest = release_base_url().and_then(|url| fetch_release_manifest(&url));
+        match manifest.map(|m| (m.prebuilt_distance(commit, &home, current_target()), m)) {
             Err(why) => error = Some(why),
-            Ok(m) if m.commit == compare_from => {
+            Ok((_, m)) if m.commit == compare_from => {
                 (release, state) = (Some(m.commit), "current");
             }
-            Ok(m) => {
+            Ok((Some(distance), m)) => {
+                behind_count = distance as u64;
+                changes = m
+                    .recent_changes
+                    .iter()
+                    .take(distance.min(5))
+                    .map(|line| line.chars().filter(|c| !c.is_control()).take(200).collect())
+                    .collect();
+                (release, state) = (Some(m.commit), "behind");
+            }
+            Ok((None, m)) => {
                 let repo = history(&home, &install, &m.commit);
                 let rel = if compare_from.is_empty() {
                     Relation::Unknown
@@ -2351,6 +2397,7 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> std::process::ExitCode {
                 Ok(manifest)
             })
         } else {
+            println!("  Checking for a Ringo release...");
             update_ringo_explicit(&exe)
         };
         match outcome {
@@ -2819,7 +2866,7 @@ mod tests {
         unsafe { std::env::remove_var("GITHUB_TOKEN") };
         assert_eq!(token_for("https://github.com/o/r"), None, "no token set");
         assert_eq!(
-            fetch_url_bytes("http://127.0.0.1:9/manifest.json", 1),
+            fetch_url("http://127.0.0.1:9/manifest.json", 1, None),
             None,
             "plain http is never fetched"
         );
@@ -2830,10 +2877,14 @@ mod tests {
         let data = b"ringo-release-binary-payload";
         let hash = sha256_hex(data);
         assert_eq!(hash.len(), 64);
-        assert!(verify_sha256(data, &hash));
-        assert!(verify_sha256(data, &hash.to_uppercase()));
-        assert!(!verify_sha256(b"tampered", &hash));
-        assert!(!verify_sha256(data, "not-a-valid-sha256"));
+        let file = std::env::temp_dir().join(format!("ringo-sha256-{}", ringo_cli::task::request_id()));
+        fs::write(&file, data).unwrap();
+        assert!(verify_file_sha256(&file, &hash));
+        assert!(verify_file_sha256(&file, &hash.to_uppercase()));
+        assert!(!verify_file_sha256(&file, "not-a-valid-sha256"));
+        fs::write(&file, b"tampered").unwrap();
+        assert!(!verify_file_sha256(&file, &hash));
+        fs::remove_file(file).unwrap();
     }
 
     #[cfg(unix)]
@@ -2906,6 +2957,8 @@ mod tests {
             let manifest = ReleaseManifest {
                 tag: "latest".into(),
                 commit: new_commit.into(),
+                first_parents: vec!["a".repeat(40)],
+                recent_changes: vec![],
                 assets,
             };
             fs::write(
@@ -2968,6 +3021,39 @@ mod tests {
             panic!("not available")
         };
         assert!(dev_line.contains("run /update to switch to it"), "{dev_line}");
+
+        // A packaged build on the published first-parent chain needs neither a clone nor Cargo.
+        let previous = "a".repeat(40);
+        let managed = install.join(&previous);
+        fs::create_dir_all(&managed).unwrap();
+        fs::write(managed.join(".ringo-commit"), format!("{previous}\n")).unwrap();
+        let fast_install = dir.join("fast-install");
+        let background = |yours| {
+            update_to_release(
+                &previous,
+                &managed,
+                &fast_install,
+                &base_url,
+                Some(target),
+                OsStr::new("no-cargo"),
+                false,
+                yours,
+                fetch_release_manifest,
+            )
+        };
+        assert!(matches!(background(Some("RINGO_HOME is set")), Outcome::Available(_)));
+        assert!(matches!(background(None), Outcome::Staged(line, _) if line.contains("1 new change")));
+        assert!(!fast_install.join("update.log").exists());
+        assert!(!fast_install.join("repo.git").exists());
+        let published = fetch_release_manifest(&base_url).unwrap();
+        assert_eq!(published.prebuilt_distance(&previous, &managed, None), None);
+        assert_eq!(published.prebuilt_distance(&previous, &dir, Some(target)), None);
+        fs::write(managed.join(".ringo-commit"), "b".repeat(40)).unwrap();
+        assert_eq!(published.prebuilt_distance(&previous, &managed, Some(target)), None);
+        assert_eq!(
+            published.prebuilt_distance(&"b".repeat(40), &managed, Some(target)),
+            None
+        );
 
         // 3. Explicit /update downloads, verifies SHA-256, extracts, and stages the binary.
         let Outcome::Staged(ok_line, staged) = update_to_release(
@@ -3073,6 +3159,8 @@ mod tests {
         let empty_assets_manifest = ReleaseManifest {
             tag: "latest".into(),
             commit: new_commit.into(),
+            first_parents: vec![],
+            recent_changes: vec![],
             assets: HashMap::new(),
         };
         fs::write(

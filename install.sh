@@ -59,6 +59,14 @@ fetch_https() {
   url="$1"
   dest="$2"
   asset_name="${url##*/}"
+  # Retry short-lived network/server failures. -o lets curl restart a partial download cleanly.
+  set -- -q -fSL --proto '=https' --proto-redir '=https' --connect-timeout 10 \
+    --max-time 120 --retry 2 --retry-max-time 30
+  if [ -t 2 ] && [ "$asset_name" != manifest.json ]; then
+    set -- "$@" --progress-bar
+  else
+    set -- "$@" --silent
+  fi
   token=""
   case "$url" in
     https://github.com/*|https://api.github.com/*)
@@ -68,11 +76,11 @@ fetch_https() {
   if [ -n "$token" ]; then
     escaped="$(printf '%s' "$token" | tr -d '\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g')"
     if printf 'header = "Authorization: Bearer %s"\n' "$escaped" \
-      | curl -q -fsSL --proto '=https' --proto-redir '=https' --config - "$url" -o "$dest"; then
+      | curl "$@" --config - "$url" -o "$dest"; then
       return 0
     fi
   else
-    if curl -q -fsSL --proto '=https' --proto-redir '=https' "$url" -o "$dest"; then
+    if curl "$@" "$url" -o "$dest"; then
       return 0
     fi
   fi
@@ -101,7 +109,11 @@ if sys.version_info < (3, 11):
     sys.exit("ringo install: Ringo needs Python 3.11 or newer, and python3 here is %d.%d; "
              "install a newer python3 first" % sys.version_info[:2])
 PYINSTALL
-fetch "${BASE_URL}/manifest.json" "$SCRATCH/manifest.json"
+echo "Checking for Ringo (${TARGET})..."
+fetch "${BASE_URL}/manifest.json" "$SCRATCH/manifest.json" || {
+  echo "ringo install: could not download the release manifest from ${BASE_URL}. Check your connection and retry." >&2
+  exit 1
+}
 manifest_entry="$(python3 - "$SCRATCH/manifest.json" "$TARGET" <<'PYINSTALL'
 import json
 import pathlib
@@ -132,7 +144,10 @@ COMMIT="$1"
 ASSET="$2"
 EXPECTED="$3"
 echo "Downloading Ringo (${TARGET}) from ${BASE_URL}..."
-fetch "${BASE_URL}/${ASSET}" "$SCRATCH/$ASSET"
+fetch "${BASE_URL}/${ASSET}" "$SCRATCH/$ASSET" || {
+  echo "ringo install: could not download ${ASSET}. Run the installer again to retry." >&2
+  exit 1
+}
 
 python3 - "$SCRATCH/$ASSET" "$EXPECTED" "$STATE/install" "$COMMIT" "$INSTALL_DIR" <<'PYINSTALL'
 import fcntl
@@ -243,17 +258,25 @@ else
   echo "Installed ringo (${COMMIT%%${COMMIT#???????}}) to ${INSTALLED_BIN} (SHA-256 verified)."
 fi
 
+NEEDS_PATH=0
 ACTIVE_BIN="$(command -v ringo 2>/dev/null || true)"
 if [ -n "$ACTIVE_BIN" ]; then
   ACTIVE_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$ACTIVE_BIN" 2>/dev/null || printf '%s' "$ACTIVE_BIN")"
   INSTALLED_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$INSTALLED_BIN" 2>/dev/null || printf '%s' "$INSTALLED_BIN")"
   if [ "$ACTIVE_REAL" != "$INSTALLED_REAL" ]; then
     echo "Warning: '${ACTIVE_BIN}' appears earlier on PATH and will shadow '${INSTALLED_BIN}'." >&2
-    echo "Remove '${ACTIVE_BIN}' or put '${INSTALL_DIR}' earlier on PATH." >&2
+    NEEDS_PATH=1
   fi
 fi
 
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
-  *) echo "Add ${INSTALL_DIR} to your PATH to run 'ringo' from anywhere." ;;
+  *) NEEDS_PATH=1 ;;
 esac
+
+if [ "$NEEDS_PATH" = 1 ]; then
+  quoted_dir="$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$INSTALL_DIR")"
+  printf 'To use this install in your current shell, run:\n  export PATH=%s:"$PATH"\n' "$quoted_dir"
+  echo "Add the same line to your shell profile to keep it for new terminals."
+fi
+echo "Run ringo to get started. Future releases download in the background."

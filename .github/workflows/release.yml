@@ -45,6 +45,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          # One builder supplies the recent mainline for all three targets.
+          fetch-depth: ${{ matrix.os == 'ubuntu-latest' && 129 || 1 }}
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
@@ -123,13 +125,33 @@ jobs:
                   env.pop("RINGO_HOME", None)
                   with open("install.sh") as installer:
                       subprocess.run(["sh"], stdin=installer, cwd=root, env=env, check=True)
-                  subprocess.run([root / "bin" / bin_name, "release", "--help"], cwd=root, env=env, check=True)
+                  installed = root / "bin" / bin_name
+                  subprocess.run([installed, "release", "--help"], cwd=root, env=env, check=True)
+
+                  # Check a simulated next release without Git or Cargo on PATH, without installing it.
+                  manifest = json.loads((feed / "manifest.json").read_text())
+                  manifest.update(tag="latest", first_parents=[manifest["commit"]], commit="a" * 40,
+                                  recent_changes=["aaaaaaa next release", "older change"])
+                  (feed / "manifest.json").write_text(json.dumps(manifest))
+                  status = subprocess.check_output([installed, "update", "--ringo-only", "--json"],
+                                                   cwd=root, env=dict(env, PATH=str(root / "bin")), text=True)
+                  info = json.loads(status)["ringo"]
+                  assert info["relation"] == "behind" and info["behind_commits"] == 1, info
+                  assert info["recent_changes"] == ["aaaaaaa next release"], info
 
           marker.unlink()
           # Include the archive digest so retries leave any archive referenced by the live feed intact.
           named = dist / f"ringo-{target}-{os.environ['GITHUB_SHA'][:7]}-{digest[:12]}.{ext}"
           asset.rename(named)
           meta = {"target": target, "name": named.name, "sha256": digest}
+          if target == "x86_64-unknown-linux-gnu":
+              def history(*args):
+                  return subprocess.check_output(
+                      ["git", "log", "--first-parent", *args, os.environ["GITHUB_SHA"]],
+                      encoding="utf-8", errors="replace").split("\n")[:-1]
+
+              meta["first_parents"] = history("--skip=1", "-128", "--format=%H")
+              meta["recent_changes"] = [line[:200] for line in history("-5", "--format=%h %s")]
           (dist / f"{target}.json").write_text(json.dumps(meta) + "\n")
           print(json.dumps(meta))
           PY
@@ -169,18 +191,26 @@ jobs:
           dist = pathlib.Path("dist")
           assets = {}
           sums = []
+          first_parents = recent_changes = None
           for path in sorted(dist.glob("*.json")):
               if path.name == "manifest.json":
                   continue
               entry = json.loads(path.read_text())
               assets[entry["target"]] = {"name": entry["name"], "sha256": entry["sha256"]}
+              if entry["target"] == "x86_64-unknown-linux-gnu":
+                  first_parents = entry["first_parents"]
+                  recent_changes = entry["recent_changes"]
               sums.append(f"{entry['sha256']}  {entry['name']}\n")
               path.unlink()
 
+          if first_parents is None or recent_changes is None:
+              raise SystemExit("Missing release history from the Linux build")
           tag = os.environ["GITHUB_REF_NAME"] if os.environ["GITHUB_REF_TYPE"] == "tag" else "latest"
           manifest = {
               "tag": tag,
               "commit": os.environ["GITHUB_SHA"],
+              "first_parents": first_parents,
+              "recent_changes": recent_changes,
               "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "assets": assets,
           }

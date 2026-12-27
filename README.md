@@ -20,10 +20,14 @@ Then, on macOS (Apple silicon) or Linux (x86-64):
 curl -fsSL https://raw.githubusercontent.com/SkylerLK510/Ringo/main/install.sh | sh
 ```
 
-This installs the latest release's prebuilt `ringo` in `~/.local/bin` (SHA-256 verified)
-and its runtime in `~/.local/share/ringo`. That copy keeps itself up to date: an open
-shell fetches each new release in the background and says `↑ update ready · /restart`,
-and quitting applies it too.
+The installer verifies the download with SHA-256 and puts `ringo` in `~/.local/bin`
+or updates your existing Ringo binary in place. If needed, it prints a command to
+add the directory to your `PATH`. Run `ringo` to get started.
+
+**Updates download automatically.** The prebuilt shell checks at startup and every
+five minutes. When you see `↑ update ready · /restart`, type `/restart` to continue
+your conversation on the new version, or quit to apply it for next time.
+To update just Ringo from your terminal, run `ringo update --ringo-only`.
 
 To build from source instead, also install [stable Rust](https://www.rust-lang.org/tools/install):
 

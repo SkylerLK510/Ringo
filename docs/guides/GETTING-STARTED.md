@@ -8,18 +8,16 @@ those files from the checkout, so keep it available after installing with Cargo.
 
 ## Install the terminal shell
 
-You need git, a current stable [Rust toolchain](https://www.rust-lang.org/tools/install),
-and at least one supported agent CLI. Install Python 3.11+ too for research, Python task
-checks, and the Python fallback runtime. Rust 2024 edition support is required by `cli/Cargo.toml`.
+On Apple silicon Macs and x86-64 Linux, install Python 3.11+, git, curl and at
+least one supported agent CLI. Then download the latest prebuilt release.
 
 ```sh
-git clone https://github.com/SkylerLK510/Ringo.git
-cd Ringo
-cargo install --locked --path cli
+curl -fsSL https://raw.githubusercontent.com/SkylerLK510/Ringo/main/install.sh | sh
 ```
 
-Cargo installs `ringo` into `~/.cargo/bin` (or the corresponding Cargo bin folder on
-Windows). Make sure that folder is on your `PATH`.
+The installer checks the archive's SHA-256, installs `ringo` in `~/.local/bin` or updates
+an existing user-owned Ringo in place, and puts the runtime in `~/.local/share/ringo`.
+If it prints an `export PATH` command, run that line in your terminal.
 
 Open a terminal in the project you want to work on and type:
 
@@ -36,6 +34,39 @@ its name first: `@codex explain the test suite` or `@claude review the changes`.
 The [user guide](USER-GUIDE.md) covers permissions, input editing, images, undo,
 agent handoffs and restarting a session.
 
+### Get updates
+
+Prebuilt shells check when they open and every five minutes while running. When the
+download is ready, finish any running jobs and type `/restart` to continue in the
+same terminal. Quitting also applies the update. To check right away, use
+`/update check`. From outside Ringo, `ringo update --ringo-only` installs the latest
+release without updating your agents. See [Ringo's own updates](../reference/SHELL.md#ringos-own-updates).
+
+## Use a prebuilt binary
+
+To install by hand (for example on Windows), download your platform's archive from
+the [latest GitHub release](https://github.com/SkylerLK510/Ringo/releases/tag/latest)
+and verify its SHA-256 against the release's `SHA256SUMS.txt`. Extract the whole
+archive, not just the binary: it also holds the prompts, plans and Python runtime,
+and a prebuilt `ringo` finds them beside itself, so no source checkout or `RINGO_HOME`
+is needed. Install Python and sign in to an agent as described above. This route
+skips the Rust build. `ringo --version` shows which release commit you have.
+
+## Build from source
+
+You need git, a current stable [Rust toolchain](https://www.rust-lang.org/tools/install),
+and at least one supported agent CLI. Install Python 3.11+ too for research, Python task
+checks, and the Python fallback runtime. Rust 2024 edition support is required by `cli/Cargo.toml`.
+
+```sh
+git clone https://github.com/SkylerLK510/Ringo.git
+cd Ringo
+cargo install --locked --path cli
+```
+
+Cargo installs `ringo` into `~/.cargo/bin` (or the corresponding Cargo bin folder on
+Windows). Make sure that folder is on your `PATH`.
+
 The binary finds its runtime at the checkout it was built from. If you move the
 checkout, set `RINGO_HOME` to its new absolute path.
 
@@ -46,21 +77,6 @@ checkout, set `RINGO_HOME` to its new absolute path.
   Windows provider calls still need live verification. WSL 2 is another option.
 - **Build failure:** update to stable Rust, check that Cargo and git are on your
   `PATH`, and include the compiler error when [reporting a problem](https://github.com/SkylerLK510/Ringo/issues/new/choose).
-
-## Use a prebuilt binary
-
-On macOS (Apple silicon) or Linux (x86-64), the installer in the
-[project README](../../README.md#quick-start) is the simplest route. It downloads the
-latest release, verifies its SHA-256, puts `ringo` in `~/.local/bin` and its runtime
-in `~/.local/share/ringo`, and that copy keeps itself up to date.
-
-To install by hand (for example on Windows), download your platform's archive from
-the [latest GitHub release](https://github.com/SkylerLK510/Ringo/releases/tag/latest)
-and verify its SHA-256 against the release's `SHA256SUMS.txt`. Extract the whole
-archive, not just the binary: it also holds the prompts, plans and Python runtime,
-and a prebuilt `ringo` finds them beside itself, so no source checkout or `RINGO_HOME`
-is needed. Install Python and sign in to an agent as described above. This route
-skips the Rust build. `ringo --version` shows which release commit you have.
 
 ## Use the Python CLI
 

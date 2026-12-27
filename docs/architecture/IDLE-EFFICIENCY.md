@@ -19,7 +19,7 @@ The native Rust shell enforces four idle invariants:
    - The `== idle` mascot has a single static frame, and spinner ticks (`SPIN_MS`) only run while `app.s.running() > 0`.
 2. **Deadline-driven event loop (`cli/src/tui.rs`)**:
    - Active streaming polls at `16 ms`; active jobs and in-flight background workers poll at `25 ms`. The agents' update check that runs when the shell opens is not counted as active: its result is shown at the next wake, at most 2 s later.
-   - When idle, `next_poll_wait` sleeps until the earliest pending deadline (toast expiry, 4s post-turn mood expiry, sleep-inhibitor grace release, warm-pool idle TTL, or hourly update check), capped at `IDLE_POLL_MAX = 2 s` (0.5 Hz vs. the previous 4 Hz).
+   - When idle, `next_poll_wait` sleeps until the earliest pending deadline (toast expiry, 4s post-turn mood expiry, sleep-inhibitor grace release, warm-pool idle TTL, or next update check), capped at `IDLE_POLL_MAX = 2 s` (0.5 Hz vs. the previous 4 Hz).
    - Terminal input (keys, mouse, paste, resize) still wakes `event::poll` immediately with zero added latency, and `SIGTERM`/`SIGHUP` exit remains well within `END_WITHIN`.
 3. **Proactive warm-subprocess reaping (`cli/src/warm.rs`, `cli/src/lib.rs`)**:
    - Warm persistent `claude` and `codex app-server` subprocesses cut turn 2+ TTFT, but are proactively retired by `WarmPool::reap_idle()` once their idle TTL elapses (`WARM_IDLE_LIMIT = 30 min`, overridable via `RINGO_WARM_IDLE_SECS`) or after host sleep, without waiting for the next turn. Each retirement is logged for `/dev` with its reason, and a process retired after host sleep still tells the owner so with that agent's next turn.
