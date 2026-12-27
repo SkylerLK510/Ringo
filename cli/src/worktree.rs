@@ -112,7 +112,14 @@ impl WorktreeManager {
             let changed = s.spawn(|| {
                 git_bytes(
                     &record.path,
-                    &["diff", "--name-only", &record.base_sha, "--", ".ringo/checks.json"],
+                    &[
+                        "--no-optional-locks",
+                        "diff",
+                        "--name-only",
+                        &record.base_sha,
+                        "--",
+                        ".ringo/checks.json",
+                    ],
                 )
             });
             let added = s.spawn(|| git_bytes(&record.path, &["ls-files", "--others", "--", ".ringo/checks.json"]));

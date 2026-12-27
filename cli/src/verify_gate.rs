@@ -495,6 +495,10 @@ pub fn run_bounded(
             }
             Ok(None) => {
                 let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    kill_process_tree(&mut child);
+                    return Err(format!("timed out after {}s", timeout.as_secs()));
+                }
                 std::thread::sleep(pause.min(left));
                 pause = (pause * 2).min(Duration::from_millis(25));
             }

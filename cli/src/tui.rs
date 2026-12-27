@@ -6509,6 +6509,7 @@ impl App {
     /// The entry a row of the fitted conversation is in, and which of its rows it is (a row past the end: past the
     /// last entry).
     fn place(&self, row: usize) -> (usize, usize) {
+        debug_assert_eq!(self.fitted_ends.len(), self.fitted.len());
         let i = self.fitted_ends.partition_point(|&end| end <= row);
         if i < self.fitted.len() {
             let start = if i == 0 { 0 } else { self.fitted_ends[i - 1] };
@@ -6522,6 +6523,7 @@ impl App {
     /// The row of the fitted conversation that a row of an entry is now; a row its entry no longer has (fitted
     /// again, it came out shorter) is its last.
     fn row_of(&self, (entry, row): (usize, usize)) -> usize {
+        debug_assert_eq!(self.fitted_ends.len(), self.fitted.len());
         let before = if entry == 0 {
             0
         } else {
@@ -6615,20 +6617,27 @@ impl App {
         let Some((a, b)) = self.selection() else {
             return String::new();
         };
-        self.fitted
-            .iter()
-            .flat_map(FittedLines::iter)
-            .enumerate()
-            .skip(a.0)
-            .take(b.0 - a.0 + 1)
-            .map(|(r, line)| {
+        let (start_entry, start_offset) = self.place(a.0);
+        if start_entry >= self.fitted.len() {
+            return String::new();
+        }
+        let count = b.0.saturating_sub(a.0) + 1;
+        let mut out = Vec::with_capacity(count.min(64));
+        let mut r = a.0;
+        for (i, entry) in self.fitted[start_entry..].iter().enumerate() {
+            let skip = if i == 0 { start_offset } else { 0 };
+            for line in entry.iter().skip(skip) {
                 let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
                 let from = if r == a.0 { a.1 } else { 0 };
                 let to = if r == b.0 { b.1 + 1 } else { usize::MAX };
-                slice_cols(&text, from, to).trim_end().to_string()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+                out.push(slice_cols(&text, from, to).trim_end().to_string());
+                if r == b.0 {
+                    return out.join("\n");
+                }
+                r += 1;
+            }
+        }
+        out.join("\n")
     }
 
     /// Fits the entries not yet fitted to `width` (every entry after the width changed); the conversation's rows.
@@ -6677,7 +6686,7 @@ impl App {
             let len = rows.len();
             self.fitted.push(rows);
             if dirty_from.is_none() {
-                let end = self.fitted_ends.last().copied().unwrap_or(0) + len;
+                let end = self.fitted_ends.last().copied().unwrap_or(0).saturating_add(len);
                 self.fitted_ends.push(end);
             }
         }
@@ -6685,7 +6694,7 @@ impl App {
             self.fitted_ends.truncate(from);
             let mut sum = if from == 0 { 0 } else { self.fitted_ends[from - 1] };
             for rows in &self.fitted[from..] {
-                sum += rows.len();
+                sum = sum.saturating_add(rows.len());
                 self.fitted_ends.push(sum);
             }
         }
@@ -7386,8 +7395,8 @@ impl App {
             }
         }
         self.conversation(f, view, live.panel);
-        f.render_widget(Paragraph::new(live.queue.clone()), below);
-        f.render_widget(Paragraph::new(live.menu.clone()), menu);
+        f.render_widget(Paragraph::new(live.queue), below);
+        f.render_widget(Paragraph::new(live.menu), menu);
         if let Some((title, lines)) = &live.ask {
             // The request, wrapped, from its first line, under a rule in the warning colour: a long one shows how
             // much more there is (all of it is in the conversation above), and the answers stay at the end.

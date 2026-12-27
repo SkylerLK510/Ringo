@@ -159,9 +159,9 @@ def branch_point(repo, head=None):
         head = git(repo, 'rev-parse', 'HEAD')
     refs_raw = git(repo, 'show-ref', check=False)
     existing = {parts[1] for line in refs_raw.splitlines() if len(parts := line.split(None, 1)) == 2}
-    for full_ref, short_ref in _DEFAULT_BRANCH_REFS:
+    for full_ref, _short_ref in _DEFAULT_BRANCH_REFS:
         if full_ref in existing:
-            base = git(repo, 'merge-base', 'HEAD', short_ref, check=False)
+            base = git(repo, 'merge-base', 'HEAD', full_ref, check=False)
             if base and base != head:
                 return base
     return None

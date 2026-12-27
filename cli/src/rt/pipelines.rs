@@ -417,6 +417,10 @@ type Span = (usize, usize, usize, usize, bool);
 fn find_closing_fence(value: &str, from: usize, marker: u8, min_len: usize) -> Option<(usize, usize)> {
     let bytes = value.as_bytes();
     let mut pos = from;
+    if pos > 0 && pos <= bytes.len() && bytes[pos - 1] != b'\n' {
+        let rel = bytes[pos..].iter().position(|&b| b == b'\n')?;
+        pos += rel + 1;
+    }
     while pos < bytes.len() {
         let line_end = bytes[pos..]
             .iter()
@@ -970,5 +974,19 @@ mod tests {
         assert_eq!(py::path(Path::new("a//b/./c/")), Path::new("a/b/c"));
         assert_eq!(py::path(Path::new("//a")), Path::new("//a"));
         assert_eq!(py::path(Path::new("")), Path::new("."));
+    }
+
+    #[test]
+    fn find_closing_fence_enforces_line_start_and_crlf_parity() {
+        // Mid-line start must not treat backticks on the same line as a closing fence.
+        let s = "abc```\n   ```  \n";
+        assert_eq!(find_closing_fence(s, 3, b'`', 3), Some((7, 15)));
+        // 4 leading spaces do not close a fence.
+        assert_eq!(find_closing_fence("    ```\n", 0, b'`', 3), None);
+        // CRLF line does not match strict (?m)^[ \t]{0,3}```[ \t]*$ parity.
+        assert_eq!(find_closing_fence("```\r\n", 0, b'`', 3), None);
+        // EOF without trailing newline matches when at line start.
+        assert_eq!(find_closing_fence("```", 0, b'`', 3), Some((0, 3)));
+        assert_eq!(find_closing_fence("```py", 5, b'`', 3), None);
     }
 }

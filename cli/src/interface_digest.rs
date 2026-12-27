@@ -131,6 +131,30 @@ fn change_kind_label(kind: ChangeKind) -> &'static str {
 
 fn pair_symbols(file: &FileDiff) -> Vec<SymbolChange> {
     use std::collections::{HashMap, VecDeque};
+    if file.removed.is_empty() {
+        return file
+            .added
+            .iter()
+            .map(|after| SymbolChange {
+                file: file.path.clone(),
+                change_kind: ChangeKind::Added,
+                before: None,
+                after: Some(after.clone()),
+            })
+            .collect();
+    }
+    if file.added.is_empty() {
+        return file
+            .removed
+            .iter()
+            .map(|before| SymbolChange {
+                file: file.path.clone(),
+                change_kind: ChangeKind::Removed,
+                before: Some(before.clone()),
+                after: None,
+            })
+            .collect();
+    }
     let mut added_by_name: HashMap<String, VecDeque<usize>> = HashMap::with_capacity(file.added.len());
     for (idx, after) in file.added.iter().enumerate() {
         added_by_name.entry(signature_name(after)).or_default().push_back(idx);

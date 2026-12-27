@@ -7,6 +7,7 @@ provider materializes only supplied slices for offline fixtures.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -102,11 +103,17 @@ class SnapshotWorkspace(Workspace):
         self.root = root
         root_resolved = root.resolve()
         try:
+            seen: dict[str, str] = {}
             for item in self.assignment.file_slices:
                 target = _safe_target(root, item.path, root_resolved=root_resolved)
                 encoded = item.content.encode("utf-8")
                 if digest_bytes(encoded) != item.digest:
                     raise WorkspaceError(f"stale preimage for {item.path}")
+                norm_key = os.path.normcase(str(target))
+                prev_digest = seen.get(norm_key)
+                if prev_digest is not None and prev_digest != item.digest:
+                    raise WorkspaceError(f"stale preimage for {item.path}")
+                seen[norm_key] = item.digest
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(encoded)
         except BaseException:

@@ -265,7 +265,14 @@ fn probe_git(repo: &Path) -> (bool, String) {
                 .stdin(Stdio::null())
                 .output()
         });
-        (h_ver.join().unwrap(), h_rem.join().unwrap())
+        (
+            h_ver
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("git version probe panicked"))),
+            h_rem
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("git remote probe panicked"))),
+        )
     });
     let Ok(v) = ver else {
         return (false, "git not installed".into());

@@ -97,3 +97,19 @@ class GitWorktreeWorkspaceTests(unittest.TestCase):
             self.assertEqual(len(self._worktrees()), len(before) + 1)
         self.assertEqual(self._worktrees(), before)
         self.assertFalse(root.exists())
+
+    def test_snapshot_workspace_rejects_duplicate_conflicting_slices(self):
+        import dataclasses
+        from local_worker.schemas import FileSlice
+        from local_worker.workspace import SnapshotWorkspace
+
+        base = self._assignment(content="alpha\n")
+        first = FileSlice(path="notes.txt", content="alpha\n", digest=digest_bytes(b"alpha\n"))
+        second = FileSlice(path="notes.txt", content="beta\n", digest=digest_bytes(b"beta\n"))
+        assignment = dataclasses.replace(base, file_slices=(first, second))
+        workspace = SnapshotWorkspace(assignment, self.config, self.private)
+        with self.assertRaises(WorkspaceError):
+            with workspace:
+                self.fail("conflicting duplicate slices should have been rejected")
+        self.assertIsNone(workspace.root)
+        self.assertEqual(list(self.private.glob("lw-snapshot-*")), [])

@@ -157,12 +157,13 @@ fn bounded(mut cmd: Command, log: &Path, limit: Duration) -> Option<bool> {
         if let Some(status) = child.try_wait().ok()? {
             return Some(status.success());
         }
-        if start.elapsed() > limit {
+        let left = limit.saturating_sub(start.elapsed());
+        if left.is_zero() {
             let _ = child.kill();
             let _ = child.wait();
             return None;
         }
-        std::thread::sleep(pause);
+        std::thread::sleep(pause.min(left));
         pause = (pause * 2).min(Duration::from_millis(50));
     }
 }
@@ -308,6 +309,7 @@ pub fn check(agents: &[Agent], state: &Path) -> (Vec<String>, Vec<Update>) {
 /// Like `check`, but when `force` is true bypasses the 24-hour feed cache so explicit `/update check` or
 /// `ringo update` queries live release feeds immediately.
 pub fn check_fresh(agents: &[Agent], state: &Path, force: bool) -> (Vec<String>, Vec<Update>) {
+    use std::collections::{BTreeSet, HashMap};
     let now = now_s();
     let mut memo = load(state);
     let releases = std::env::var_os("RINGO_NO_UPDATE_CHECK").is_none();
@@ -325,22 +327,45 @@ pub fn check_fresh(agents: &[Agent], state: &Path, force: bool) -> (Vec<String>,
                     let (stamp, have) = probe_version_of(memo_ref, name, &path, state_dir_ref);
                     let have = have?;
                     let src = source(agent, &path).filter(|_| releases);
-                    let fetched = src.as_ref().and_then(|(feed, _)| {
-                        let stale = force
-                            || memo_ref["latest"][feed]["checked"]
-                                .as_u64()
-                                .is_none_or(|t| now.saturating_sub(t) >= DAY_S);
-                        stale.then(|| fetch_version(feed))
-                    });
-                    Some((name, before, stamp, have, src, fetched))
+                    Some((name, before, stamp, have, src))
                 })
             })
             .collect();
         handles.into_iter().map(|h| h.join().ok().flatten()).collect()
     });
+    let stale_feeds: BTreeSet<String> = probed
+        .iter()
+        .flatten()
+        .filter_map(|(_, _, _, _, src)| src.as_ref().map(|(feed, _)| feed))
+        .filter(|feed| {
+            force
+                || memo["latest"][feed.as_str()]["checked"]
+                    .as_u64()
+                    .is_none_or(|t| now.saturating_sub(t) >= DAY_S)
+        })
+        .cloned()
+        .collect();
+    let fetched_feeds: HashMap<String, Option<String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = stale_feeds
+            .iter()
+            .map(|feed| {
+                let feed_ref = feed.as_str();
+                s.spawn(move || (feed_ref.to_string(), fetch_version(feed_ref)))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
+    for (feed, res) in &fetched_feeds {
+        if let Some(out) = res {
+            memo["latest"][feed.as_str()] = serde_json::json!({"version": out, "checked": now});
+        }
+    }
     let (mut lines, mut pending) = (Vec::new(), Vec::new());
     for item in probed.into_iter().flatten() {
-        let (name, before, stamp, have, src, fetched) = item;
+        let (name, before, stamp, have, src) = item;
         apply_version_of(&mut memo, name, stamp, Some(&have));
         if let Some(before) = before.filter(|b| *b != have) {
             lines.push(format!(
@@ -351,11 +376,8 @@ pub fn check_fresh(agents: &[Agent], state: &Path, force: bool) -> (Vec<String>,
         let Some((feed, update)) = src else {
             continue;
         };
-        if let Some(fetched_res) = fetched {
-            match fetched_res {
-                Some(out) => memo["latest"][&feed] = serde_json::json!({"version": out, "checked": now}),
-                None => continue, // offline or the feed moved: say nothing, ask this feed again next time
-            }
+        if let Some(None) = fetched_feeds.get(&feed) {
+            continue; // offline or the feed moved: say nothing, ask this feed again next time
         }
         if let Some(out) = memo["latest"][&feed]["version"]
             .as_str()
@@ -384,6 +406,7 @@ pub fn check_fresh(agents: &[Agent], state: &Path, force: bool) -> (Vec<String>,
 
 /// Detailed per-agent update status for `/update status` and `ringo update --check`.
 pub fn agent_statuses(agents: &[Agent], state: &Path, force: bool) -> Vec<AgentUpdateStatus> {
+    use std::collections::{BTreeSet, HashMap};
     let now = now_s();
     let mut memo = load(state);
     let releases = std::env::var_os("RINGO_NO_UPDATE_CHECK").is_none();
@@ -394,7 +417,7 @@ pub fn agent_statuses(agents: &[Agent], state: &Path, force: bool) -> Vec<AgentU
             .map(|&agent| {
                 let memo_ref = &memo;
                 let state_dir_ref = &state_dir;
-                s.spawn(move || {
+                (agent.name().to_string(), s.spawn(move || {
                     let name = agent.name().to_string();
                     let Some(path) = locate(&agent.spec().program) else {
                         return (name, None);
@@ -402,24 +425,52 @@ pub fn agent_statuses(agents: &[Agent], state: &Path, force: bool) -> Vec<AgentU
                     let (stamp, current) = probe_version_of(memo_ref, &name, &path, state_dir_ref);
                     let method = install_method(agent, &path).to_string();
                     let src = source(agent, &path);
-                    let fetched = src.as_ref().and_then(|(feed, _)| {
-                        let stale = releases
-                            && (force
-                                || memo_ref["latest"][feed]["checked"]
-                                    .as_u64()
-                                    .is_none_or(|t| now.saturating_sub(t) >= DAY_S));
-                        stale.then(|| fetch_version(feed)).flatten()
-                    });
-                    (name, Some((path, stamp, current, method, src, fetched)))
-                })
+                    (name, Some((path, stamp, current, method, src)))
+                }))
             })
             .collect();
-        handles.into_iter().map(|h| h.join().ok()).collect()
+        handles
+            .into_iter()
+            .map(|(name, h)| h.join().unwrap_or_else(|_| (name, None)))
+            .collect()
     });
+    let stale_feeds: BTreeSet<String> = if releases {
+        probed
+            .iter()
+            .filter_map(|(_, details)| details.as_ref().and_then(|(_, _, _, _, src)| src.as_ref()))
+            .map(|(feed, _)| feed)
+            .filter(|feed| {
+                force
+                    || memo["latest"][feed.as_str()]["checked"]
+                        .as_u64()
+                        .is_none_or(|t| now.saturating_sub(t) >= DAY_S)
+            })
+            .cloned()
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let fetched_feeds: HashMap<String, Option<String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = stale_feeds
+            .iter()
+            .map(|feed| {
+                let feed_ref = feed.as_str();
+                s.spawn(move || (feed_ref.to_string(), fetch_version(feed_ref)))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
+    for (feed, res) in &fetched_feeds {
+        if let Some(v) = res {
+            memo["latest"][feed.as_str()] = serde_json::json!({"version": v, "checked": now});
+        }
+    }
     let mut out = Vec::new();
-    for entry in probed.into_iter().flatten() {
-        let (name, details) = entry;
-        let Some((path, stamp, current, method, src, fetched)) = details else {
+    for (name, details) in probed {
+        let Some((path, stamp, current, method, src)) = details else {
             out.push(AgentUpdateStatus {
                 name,
                 installed: false,
@@ -436,9 +487,6 @@ pub fn agent_statuses(agents: &[Agent], state: &Path, force: bool) -> Vec<AgentU
         let (mut latest, mut command) = (None, None);
         if let Some((feed, update)) = src {
             command = Some(update.command);
-            if let Some(v) = fetched {
-                memo["latest"][&feed] = serde_json::json!({"version": v, "checked": now});
-            }
             latest = memo["latest"][&feed]["version"].as_str().map(str::to_string);
         }
         let update_available = match (&latest, &current) {
@@ -910,7 +958,37 @@ fn cached_prebuilt(dir: &Path, asset: &ReleaseAsset) -> bool {
 }
 
 /// Extracts the member path from a `tar -tvf` listing line (supporting both GNU and BSD tar formats).
+fn is_hhmm(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() == 5
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2] == b':'
+        && b[3].is_ascii_digit()
+        && b[4].is_ascii_digit()
+}
+
+fn is_iso_date(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
+fn is_bsd_month(tok: &str) -> bool {
+    matches!(
+        tok,
+        "Jan" | "Feb" | "Mar" | "Apr" | "May" | "Jun" | "Jul" | "Aug" | "Sep" | "Oct" | "Nov" | "Dec"
+    )
+}
+
 fn tar_verbose_member_name(line: &str) -> Option<&str> {
+    if !line.starts_with(['-', 'd']) || line.contains('\r') {
+        return None;
+    }
     // Advance past whitespace-delimited fields while tracking exact byte offsets so spaces in filenames stay intact.
     let bytes = line.as_bytes();
     let mut i = 0;
@@ -932,16 +1010,22 @@ fn tar_verbose_member_name(line: &str) -> Option<&str> {
     }
     // GNU tar: perms owner/group size YYYY-MM-DD HH:MM name (5 fields before name)
     if count >= 5
-        && tokens[3].0.len() == 10
-        && tokens[3].0.as_bytes()[4] == b'-'
-        && tokens[3].0.as_bytes()[7] == b'-'
-        && tokens[4].0.contains(':')
+        && tokens[2].0.bytes().all(|b| b.is_ascii_digit())
+        && is_iso_date(tokens[3].0)
+        && is_hhmm(tokens[4].0)
     {
-        return line[tokens[4].1..].strip_prefix(' ');
+        return line[tokens[4].1..].strip_prefix(' ').filter(|n| !n.is_empty());
     }
     // BSD/macOS tar: perms links owner group size Mon DD (HH:MM|YYYY) name (8 fields before name)
-    if count == 8 && (tokens[7].0.contains(':') || (tokens[7].0.len() == 4 && tokens[7].0.bytes().all(|b| b.is_ascii_digit()))) {
-        return line[tokens[7].1..].strip_prefix(' ');
+    if count == 8
+        && tokens[1].0.bytes().all(|b| b.is_ascii_digit())
+        && tokens[4].0.bytes().all(|b| b.is_ascii_digit())
+        && is_bsd_month(tokens[5].0)
+        && (1..=2).contains(&tokens[6].0.len())
+        && tokens[6].0.bytes().all(|b| b.is_ascii_digit())
+        && (is_hhmm(tokens[7].0) || (tokens[7].0.len() == 4 && tokens[7].0.bytes().all(|b| b.is_ascii_digit())))
+    {
+        return line[tokens[7].1..].strip_prefix(' ').filter(|n| !n.is_empty());
     }
     None
 }
@@ -974,7 +1058,11 @@ fn safe_members(archive: &Path) -> Result<(), String> {
         }
     }
     let bad_name = |n: &str| {
-        n.starts_with('/') || n.contains('\\') || n.contains(':') || n.split('/').any(|part| part == "..")
+        n.starts_with('/')
+            || n.trim_start().starts_with('/')
+            || n.contains('\\')
+            || n.contains(':')
+            || n.split('/').any(|part| part == "..")
     };
     if all_parsed {
         return match parsed_names.into_iter().find(|n| bad_name(n)) {
@@ -3669,5 +3757,37 @@ print(rid)
         drop(_held_orphan_lock);
         drop(_held_old_lock);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tar_verbose_member_name_parses_gnu_bsd_and_rejects_ambiguous() {
+        assert_eq!(
+            tar_verbose_member_name("-rw-r--r-- root/root 123 2026-01-02 03:04 dir/my file.txt"),
+            Some("dir/my file.txt")
+        );
+        assert_eq!(
+            tar_verbose_member_name("-rw-r--r--  1 user staff  42 Jan  5 12:34 dir/bsd file.txt"),
+            Some("dir/bsd file.txt")
+        );
+        assert_eq!(
+            tar_verbose_member_name("drwxr-xr-x  0 user staff   0 Dec 27  2026 dir/"),
+            Some("dir/")
+        );
+        assert_eq!(
+            tar_verbose_member_name("lrwxr-xr-x  0 user staff   0 Dec 27 12:34 a -> b"),
+            None
+        );
+        assert_eq!(
+            tar_verbose_member_name("-rw-r--r--  1 user Domain Users 42 Jan  5 12:34 dir/a.txt"),
+            None
+        );
+        assert_eq!(
+            tar_verbose_member_name("-rw-r--r-- root/root 123 2026-01-02 03:04 "),
+            None
+        );
+        assert_eq!(
+            tar_verbose_member_name("-rw-r--r-- root/root 123 2026-01-02 03:04 a\rb"),
+            None
+        );
     }
 }

@@ -194,39 +194,49 @@ impl SessionEvidenceStore {
 
     /// Lists all indexed evidence entries in insertion order (deduplicated by ID).
     pub fn list_entries(&self) -> Vec<EvidenceEntry> {
-        let Ok(raw) = fs::read_to_string(&self.index_path) else {
+        let Ok(file) = fs::File::open(&self.index_path) else {
             return Vec::new();
         };
+        let mut reader = io::BufReader::new(file);
+        let mut buf = Vec::new();
         let mut seen = HashMap::new();
         let mut out = Vec::new();
-        for line in raw.lines() {
-            if let Ok(entry) = serde_json::from_str::<EvidenceEntry>(line)
-                && seen.insert(entry.id.clone(), ()).is_none()
-            {
-                out.push(entry);
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    let trimmed = line.strip_suffix('\n').unwrap_or(&line);
+                    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+                    if let Ok(entry) = serde_json::from_str::<EvidenceEntry>(trimmed)
+                        && seen.insert(entry.id.clone(), ()).is_none()
+                    {
+                        out.push(entry);
+                    }
+                }
             }
         }
         out
     }
 
-    /// Counts unique indexed evidence entries without deserializing full structs or reading the whole file into memory.
+    /// Counts unique indexed evidence entries while streaming line-by-line (matching `list_entries` schema validation).
     pub fn count_entries(&self) -> usize {
-        #[derive(Deserialize)]
-        struct IdOnly {
-            id: String,
-        }
         let Ok(file) = fs::File::open(&self.index_path) else {
             return 0;
         };
         let mut reader = io::BufReader::new(file);
-        let mut line = String::new();
+        let mut buf = Vec::new();
         let mut seen = std::collections::HashSet::new();
         loop {
-            line.clear();
-            match reader.read_line(&mut line) {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
-                    if let Ok(entry) = serde_json::from_str::<IdOnly>(&line) {
+                    let line = String::from_utf8_lossy(&buf);
+                    let trimmed = line.strip_suffix('\n').unwrap_or(&line);
+                    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+                    if let Ok(entry) = serde_json::from_str::<EvidenceEntry>(trimmed) {
                         seen.insert(entry.id);
                     }
                 }
@@ -805,6 +815,32 @@ mod tests {
             .collect();
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0]["id"], 7);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn count_entries_matches_list_entries_on_malformed_lines_and_hydrate_clamps() {
+        let dir = temp_dir("count-parity");
+        let store = SessionEvidenceStore::open(&dir);
+        let entry = store.ingest("bash", "test", "first\nsecond\nthird\n").unwrap();
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("evidence").join("index.jsonl"))
+            .unwrap();
+        use std::io::Write;
+        f.write_all(b"{\"id\":\"partial-only\"}\n").unwrap();
+        f.write_all(b"\xff\xfeinvalid-utf8\n").unwrap();
+        drop(f);
+
+        assert_eq!(store.count_entries(), 1);
+        assert_eq!(store.list_entries().len(), 1);
+
+        let clamped = store.hydrate_lines(&entry.id, 999, 1005).unwrap();
+        assert_eq!(clamped.start_line, 3);
+        assert_eq!(clamped.end_line, 3);
+        assert_eq!(clamped.total_lines, 3);
+        assert!(clamped.content.contains("third"), "{:?}", clamped.content);
 
         let _ = fs::remove_dir_all(&dir);
     }

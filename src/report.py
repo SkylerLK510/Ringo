@@ -186,7 +186,7 @@ def redact_text(text: str, *, repo: str | None = None, extra_terms: list[str] | 
         if len(val) >= 3 and val not in terms:
             terms.append(val)
     if terms:
-        unique_terms = tuple(sorted(set(terms), key=len, reverse=True))
+        unique_terms = tuple(sorted(set(terms), key=lambda s: (-len(s), s)))
         out, n = _compile_terms_re(unique_terms).subn('<user>', out)
         count += n
 

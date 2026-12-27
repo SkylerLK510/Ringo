@@ -425,9 +425,14 @@ fn fail(msg: &'static str, pos: usize) -> JsonFail {
 }
 
 fn fail_str(text: &str, msg: &'static str, byte_pos: usize) -> JsonFail {
+    debug_assert!(text.is_char_boundary(byte_pos));
+    let mut pos = byte_pos.min(text.len());
+    while pos > 0 && !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
     JsonFail::Decode {
         msg,
-        pos: text[..byte_pos].chars().count(),
+        pos: text[..pos].chars().count(),
     }
 }
 
@@ -1228,5 +1233,22 @@ mod tests {
             ))
         );
         assert_eq!(err(" {} "), None);
+    }
+
+    #[test]
+    fn unicode_errors_and_bom_match_cpython() {
+        let dec = Decoder::default();
+        assert!(loads("\u{feff}{}").is_err());
+        assert_eq!(dec.loads_bytes(b"\xef\xbb\xbf{}").unwrap(), json!({}));
+        assert!(dec.loads_bytes(b"\xef\xbb\xbf\xef\xbb\xbf{}").is_err());
+        for bad in ["1e€", "1e+€", "1e-€"] {
+            let e = loads(bad).unwrap_err();
+            assert_eq!(e.type_name(), "JSONDecodeError");
+            assert!(e.msg.contains("char 1"), "unexpected error for {bad}: {}", e.msg);
+        }
+        assert!(loads("\"\\u+123\"").is_err());
+        let e = loads("\"\\uD800\\uéé\"").unwrap_err();
+        assert_eq!(e.type_name(), "JSONDecodeError");
+        assert!(e.msg.contains("Invalid \\uXXXX escape"), "unexpected: {}", e.msg);
     }
 }

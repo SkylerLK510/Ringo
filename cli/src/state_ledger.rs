@@ -245,7 +245,8 @@ impl StateLedger {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
                     let line = String::from_utf8_lossy(&buf);
-                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    let trimmed = line.strip_suffix('\n').unwrap_or(&line);
+                    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
                     if serde_json::from_str::<LedgerEvent>(trimmed).is_ok() {
                         count += 1;
                     }
