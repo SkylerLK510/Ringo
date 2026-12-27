@@ -893,6 +893,47 @@ pub struct SecretBroker {
 }
 
 #[cfg(unix)]
+fn fits_sun_len(path: &Path) -> bool {
+    std::os::unix::net::SocketAddr::from_pathname(path).is_ok()
+}
+
+#[cfg(unix)]
+fn short_os_temp_dir() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        PathBuf::from("/private/tmp")
+    } else {
+        PathBuf::from("/tmp")
+    }
+}
+
+#[cfg(unix)]
+fn create_private_socket_dir(base: &Path) -> Result<(PathBuf, PathBuf), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::AtomicU64;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+
+    for _ in 0..16 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("rs-{pid:x}-{seq:x}"));
+        let socket = dir.join("s");
+        if !fits_sun_len(&socket) {
+            return Err(format!("secret socket path exceeds SUN_LEN under {}", base.display()));
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok((socket, dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("could not create secret socket dir: {e}")),
+        }
+    }
+    Err(format!(
+        "could not allocate unique secret socket dir under {}",
+        base.display()
+    ))
+}
+
+#[cfg(unix)]
 impl SecretBroker {
     /// Ends it as `drop` does, and waits until a command it was running is gone: a process that exits at once would
     /// leave the command behind with the value.
@@ -906,20 +947,45 @@ impl SecretBroker {
     }
 
     pub fn start(state_dir: &Path) -> Result<Self, String> {
+        let mut bases = vec![std::env::temp_dir()];
+        let short = short_os_temp_dir();
+        if !bases.contains(&short) {
+            bases.push(short);
+        }
+        Self::start_with_temp_bases(state_dir, &bases)
+    }
+
+    fn start_with_temp_bases(state_dir: &Path, temp_bases: &[PathBuf]) -> Result<Self, String> {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
         let candidate = state_dir.join("secret.sock");
-        let (socket, temp_dir) = if candidate.as_os_str().len() < 96 {
+        let (socket, temp_dir) = if fits_sun_len(&candidate) {
             let _ = std::fs::remove_file(&candidate);
             (candidate, None)
         } else {
-            let dir = std::env::temp_dir().join(format!("ringo-sec-{}", crate::task::request_id()));
-            std::fs::create_dir_all(&dir).map_err(|e| format!("could not create secret socket dir: {e}"))?;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-            (dir.join("s"), Some(dir))
+            let mut last_err = String::from("no usable temp directory for secret socket");
+            let mut chosen = None;
+            for base in temp_bases {
+                match create_private_socket_dir(base) {
+                    Ok((sock, dir)) => {
+                        chosen = Some((sock, Some(dir)));
+                        break;
+                    }
+                    Err(err) => last_err = err,
+                }
+            }
+            chosen.ok_or(last_err)?
         };
-        let listener = UnixListener::bind(&socket).map_err(|e| format!("could not bind secret socket: {e}"))?;
+        let listener = match UnixListener::bind(&socket) {
+            Ok(listener) => listener,
+            Err(e) => {
+                if let Some(dir) = &temp_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                return Err(format!("could not bind secret socket: {e}"));
+            }
+        };
         let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
         let approved: Arc<Mutex<Option<ApprovedSecret>>> = Arc::new(Mutex::new(None));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1423,5 +1489,43 @@ mod tests {
         assert!(!second.ok);
         drop(broker);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broker_falls_back_to_short_temp_base_when_state_dir_and_tmpdir_exceed_sun_len() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixStream;
+
+        let short = short_os_temp_dir();
+        let root = short.join(format!("ringo-sec-sunlen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let deep_state = root.join("a".repeat(60)).join("b".repeat(60));
+        let deep_tmp = root.join("c".repeat(60)).join("d".repeat(60));
+        std::fs::create_dir_all(&deep_state).unwrap();
+        std::fs::create_dir_all(&deep_tmp).unwrap();
+
+        assert!(!fits_sun_len(&deep_state.join("secret.sock")));
+        assert!(!fits_sun_len(&deep_tmp.join("rs-0-0").join("s")));
+        assert!(fits_sun_len(&short.join("rs-0-0").join("s")));
+
+        let broker = SecretBroker::start_with_temp_bases(&deep_state, &[deep_tmp.clone(), short.clone()]).unwrap();
+        let sock = broker.socket().to_path_buf();
+        let parent = sock.parent().unwrap().to_path_buf();
+        assert!(
+            sock.starts_with(&short),
+            "expected fallback under {}, got {}",
+            short.display(),
+            sock.display()
+        );
+        assert!(fits_sun_len(&sock));
+        assert_eq!(std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(UnixStream::connect(&sock).is_ok());
+
+        drop(broker);
+        assert!(!sock.exists());
+        assert!(!parent.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
