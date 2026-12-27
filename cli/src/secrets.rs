@@ -19,6 +19,8 @@ pub const MIN_SECRET_CHARS: usize = 6;
 pub const REDACTED: &[u8] = b"[redacted]";
 /// Maximum redacted output captured from a secret command.
 const MAX_OUTPUT: usize = 4 << 20;
+/// The most a password manager's tool may say on stderr.
+const MAX_LOOKUP_STDERR: usize = 256 << 10;
 
 /// Overwrite bytes in memory so dropped secret buffers do not linger.
 pub fn zeroize_bytes(bytes: &mut [u8]) {
@@ -142,6 +144,31 @@ pub fn parse_input(input: &str) -> Result<SecretInput, String> {
     SecretValue::new(input).map(SecretInput::Raw)
 }
 
+/// The password in what `security find-generic-password -g` says: `password: "text"`, or for one that is not plain ASCII
+/// `password: 0x68C3A4  "h\303\244"`, where only the hex is exact.
+fn keychain_password(said: &[u8]) -> Option<Vec<u8>> {
+    let line = said
+        .split(|b| *b == b'\n')
+        .find_map(|line| line.strip_prefix(b"password: "))?;
+    if let Some(hex) = line.strip_prefix(b"0x") {
+        let hex = hex.split(|b| *b == b' ').next()?;
+        if hex.is_empty() || hex.len() % 2 != 0 {
+            return None;
+        }
+        let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+        return hex
+            .chunks(2)
+            .map(|two| Some(digit(two[0])? << 4 | digit(two[1])?))
+            .collect();
+    }
+    let text = line.strip_suffix(b"\r").unwrap_or(line);
+    Some(text.strip_prefix(b"\"")?.strip_suffix(b"\"")?.to_vec())
+}
+
+fn wipe(held: &Mutex<Vec<u8>>) {
+    zeroize_bytes(&mut held.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
 /// Resolve a 5.2 reference using the real `op` or macOS `security` tool. Never uses a shell.
 pub fn resolve_ref(secret_ref: &SecretRef, cancel: &AtomicBool, timeout: Duration) -> Result<SecretValue, String> {
     resolve_ref_with(secret_ref, Path::new("op"), Path::new("security"), cancel, timeout)
@@ -170,7 +197,8 @@ pub fn resolve_ref_with(
                 return Err("macOS Keychain references are only supported on macOS".into());
             }
             let mut c = Command::new(security_bin);
-            c.args(["find-generic-password", "-s", service, "-a", account, "-w"]);
+            // Not `-w`: it prints a password that is not plain ASCII as bare hex, which another password could be.
+            c.args(["find-generic-password", "-s", service, "-a", account, "-g"]);
             c
         }
     };
@@ -205,16 +233,24 @@ pub fn resolve_ref_with(
     });
     let err_reader = thread::spawn(move || {
         if let Some(mut r) = err_pipe.take() {
+            // `security -g` says the password here: enough room for the longest, and wiped like stdout
             let mut tmp = [0u8; 4096];
             while let Ok(n) = r.read(&mut tmp) {
                 if n == 0 {
                     break;
                 }
                 let mut g = err_sink.lock().unwrap_or_else(|e| e.into_inner());
-                if g.len() < 4096 {
-                    let take = (4096 - g.len()).min(n);
-                    g.extend_from_slice(&tmp[..take]);
+                let take = MAX_LOOKUP_STDERR.saturating_sub(g.len()).min(n);
+                // grown by hand, so that no copy of it is left behind unwiped
+                if g.capacity() - g.len() < take {
+                    let mut more = Vec::with_capacity((g.len() + take).next_power_of_two());
+                    more.extend_from_slice(&g);
+                    zeroize_bytes(&mut g);
+                    *g = more;
                 }
+                g.extend_from_slice(&tmp[..take]);
+                drop(g);
+                zeroize_bytes(&mut tmp[..n]);
             }
         }
     });
@@ -228,16 +264,16 @@ pub fn resolve_ref_with(
             group.kill();
             let _ = child.kill();
             let _ = child.wait();
-            let mut stdout = std::mem::take(&mut *out_buf.lock().unwrap_or_else(|e| e.into_inner()));
-            zeroize_bytes(&mut stdout);
+            wipe(&out_buf);
+            wipe(&err_buf);
             return Err("cancelled".into());
         }
         if started.elapsed() >= timeout {
             group.kill();
             let _ = child.kill();
             let _ = child.wait();
-            let mut stdout = std::mem::take(&mut *out_buf.lock().unwrap_or_else(|e| e.into_inner()));
-            zeroize_bytes(&mut stdout);
+            wipe(&out_buf);
+            wipe(&err_buf);
             return Err(format!(
                 "password manager lookup timed out after {}s",
                 timeout.as_secs()
@@ -252,18 +288,26 @@ pub fn resolve_ref_with(
         thread::sleep(Duration::from_millis(5));
     }
     let mut stdout = std::mem::take(&mut *out_buf.lock().unwrap_or_else(|e| e.into_inner()));
-    let stderr_bytes = std::mem::take(&mut *err_buf.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut stderr_bytes = std::mem::take(&mut *err_buf.lock().unwrap_or_else(|e| e.into_inner()));
+    if matches!(secret_ref, SecretRef::Keychain { .. }) && status.success() {
+        zeroize_bytes(&mut stdout);
+        let password = keychain_password(&stderr_bytes);
+        zeroize_bytes(&mut stderr_bytes);
+        return SecretValue::from_bytes(password.ok_or("security did not say the password in a form Ringo knows")?);
+    }
     if !status.success() {
         zeroize_bytes(&mut stdout);
         let stderr = String::from_utf8_lossy(&stderr_bytes);
-        let first = stderr.lines().next().unwrap_or("unlock or lookup failed").trim();
+        // never a line that may hold the password itself
+        let first = stderr.lines().find(|l| !l.starts_with("password:"));
+        let first = first.unwrap_or("unlock or lookup failed").trim();
         let tool = match secret_ref {
             SecretRef::OnePassword(_) => "op read",
             SecretRef::Keychain { .. } => "security",
         };
         return Err(format!("{tool} failed: {}", crate::parse::short(first, 160)));
     }
-    // Strip a single trailing line ending added by `security -w` or older `op read`.
+    // Strip a single trailing line ending added by an older `op read`.
     if stdout.ends_with(b"\r\n") {
         stdout.truncate(stdout.len() - 2);
     } else if stdout.ends_with(b"\n") {
@@ -849,6 +893,47 @@ pub struct SecretBroker {
 }
 
 #[cfg(unix)]
+fn fits_sun_len(path: &Path) -> bool {
+    std::os::unix::net::SocketAddr::from_pathname(path).is_ok()
+}
+
+#[cfg(unix)]
+fn short_os_temp_dir() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        PathBuf::from("/private/tmp")
+    } else {
+        PathBuf::from("/tmp")
+    }
+}
+
+#[cfg(unix)]
+fn create_private_socket_dir(base: &Path) -> Result<(PathBuf, PathBuf), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::AtomicU64;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+
+    for _ in 0..16 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("rs-{pid:x}-{seq:x}"));
+        let socket = dir.join("s");
+        if !fits_sun_len(&socket) {
+            return Err(format!("secret socket path exceeds SUN_LEN under {}", base.display()));
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok((socket, dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("could not create secret socket dir: {e}")),
+        }
+    }
+    Err(format!(
+        "could not allocate unique secret socket dir under {}",
+        base.display()
+    ))
+}
+
+#[cfg(unix)]
 impl SecretBroker {
     /// Ends it as `drop` does, and waits until a command it was running is gone: a process that exits at once would
     /// leave the command behind with the value.
@@ -862,20 +947,45 @@ impl SecretBroker {
     }
 
     pub fn start(state_dir: &Path) -> Result<Self, String> {
+        let mut bases = vec![std::env::temp_dir()];
+        let short = short_os_temp_dir();
+        if !bases.contains(&short) {
+            bases.push(short);
+        }
+        Self::start_with_temp_bases(state_dir, &bases)
+    }
+
+    fn start_with_temp_bases(state_dir: &Path, temp_bases: &[PathBuf]) -> Result<Self, String> {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
         let candidate = state_dir.join("secret.sock");
-        let (socket, temp_dir) = if candidate.as_os_str().len() < 96 {
+        let (socket, temp_dir) = if fits_sun_len(&candidate) {
             let _ = std::fs::remove_file(&candidate);
             (candidate, None)
         } else {
-            let dir = std::env::temp_dir().join(format!("ringo-sec-{}", crate::task::request_id()));
-            std::fs::create_dir_all(&dir).map_err(|e| format!("could not create secret socket dir: {e}"))?;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-            (dir.join("s"), Some(dir))
+            let mut last_err = String::from("no usable temp directory for secret socket");
+            let mut chosen = None;
+            for base in temp_bases {
+                match create_private_socket_dir(base) {
+                    Ok((sock, dir)) => {
+                        chosen = Some((sock, Some(dir)));
+                        break;
+                    }
+                    Err(err) => last_err = err,
+                }
+            }
+            chosen.ok_or(last_err)?
         };
-        let listener = UnixListener::bind(&socket).map_err(|e| format!("could not bind secret socket: {e}"))?;
+        let listener = match UnixListener::bind(&socket) {
+            Ok(listener) => listener,
+            Err(e) => {
+                if let Some(dir) = &temp_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                return Err(format!("could not bind secret socket: {e}"));
+            }
+        };
         let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
         let approved: Arc<Mutex<Option<ApprovedSecret>>> = Arc::new(Mutex::new(None));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1240,6 +1350,39 @@ mod tests {
         assert!(parse_ref("plain-secret-value").is_none());
     }
 
+    #[test]
+    fn a_keychain_password_that_is_not_ascii_is_read_from_its_hex() {
+        // as macOS 27 says them
+        let read = |said: &str| keychain_password(format!("keychain: \"k\"\n{said}\nclass: \"genp\"\n").as_bytes());
+        for (said, password) in [
+            (r#"password: "plain-pass1""#, "plain-pass1"),
+            (
+                r#"password: 0x68C3A4C39F6C6963682D7077  "h\303\244\303\237lich-pw""#,
+                "häßlich-pw",
+            ),
+            (
+                r#"password: 0x74776F0A6C696E65732D7077  "two\012lines-pw""#,
+                "two\nlines-pw",
+            ),
+            // passwords that only look like the hex of another
+            (r#"password: "0x68C3A9aa""#, "0x68C3A9aa"),
+            (r#"password: "68c3a9""#, "68c3a9"),
+            (r#"password: "a"b""#, "a\"b"),
+        ] {
+            assert_eq!(read(said).as_deref(), Some(password.as_bytes()), "{said}");
+        }
+        for said in [
+            "",
+            "password: ",
+            "password: 0x",
+            "password: 0x6",
+            "password: 0xZZ",
+            "password: bare",
+        ] {
+            assert!(read(said).is_none(), "{said}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn run_secret_command_passes_env_or_stdin_redacts_and_supports_cancel() {
@@ -1346,5 +1489,43 @@ mod tests {
         assert!(!second.ok);
         drop(broker);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broker_falls_back_to_short_temp_base_when_state_dir_and_tmpdir_exceed_sun_len() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixStream;
+
+        let short = short_os_temp_dir();
+        let root = short.join(format!("ringo-sec-sunlen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let deep_state = root.join("a".repeat(60)).join("b".repeat(60));
+        let deep_tmp = root.join("c".repeat(60)).join("d".repeat(60));
+        std::fs::create_dir_all(&deep_state).unwrap();
+        std::fs::create_dir_all(&deep_tmp).unwrap();
+
+        assert!(!fits_sun_len(&deep_state.join("secret.sock")));
+        assert!(!fits_sun_len(&deep_tmp.join("rs-0-0").join("s")));
+        assert!(fits_sun_len(&short.join("rs-0-0").join("s")));
+
+        let broker = SecretBroker::start_with_temp_bases(&deep_state, &[deep_tmp.clone(), short.clone()]).unwrap();
+        let sock = broker.socket().to_path_buf();
+        let parent = sock.parent().unwrap().to_path_buf();
+        assert!(
+            sock.starts_with(&short),
+            "expected fallback under {}, got {}",
+            short.display(),
+            sock.display()
+        );
+        assert!(fits_sun_len(&sock));
+        assert_eq!(std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(UnixStream::connect(&sock).is_ok());
+
+        drop(broker);
+        assert!(!sock.exists());
+        assert!(!parent.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1220,7 +1220,7 @@ impl Session {
                 let doc = ["CLAUDE.md", "AGENTS.md"]
                     .iter()
                     .map(|d| cwd.join(d))
-                    .find(|p| p.is_file());
+                    .find(|p| !is_remote && p.is_file());
                 // Claude's own loading of that file is off, so its `@path` imports are expanded here (see `imports`): a
                 // CLAUDE.md that is only `@AGENTS.md` otherwise reaches Claude as that literal line (Claude Code
                 // 2.1.330: asked for a codeword in AGENTS.md, Claude answered NONE).
@@ -1274,7 +1274,25 @@ impl Session {
                         None
                     }
                 });
-                let doc = doc.flatten();
+                let doc = if is_remote {
+                    let runner = self.runner();
+                    ["CLAUDE.md", "AGENTS.md"].into_iter().find_map(|name| {
+                        // Only regular files inside the target. Never resolve remote imports on the host.
+                        let spec = crate::runner::CommandSpec::new("sh").args([
+                            "-c",
+                            "test -f \"$1\" && test ! -L \"$1\" && cat \"$1\"",
+                            "sh",
+                            name,
+                        ]);
+                        let bytes = runner.run_ok(&spec).ok()?;
+                        let copy = dir.join("project.md");
+                        fs::write(&copy, &bytes).ok()?;
+                        breakdown.project_doc_name = Some(name.to_string());
+                        Some(copy)
+                    })
+                } else {
+                    doc.flatten()
+                };
                 let rules = match fs::read(self.rules_path()) {
                     Ok(bytes) => Some(bytes).filter(|b| !b.trim_ascii().is_empty()),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1513,6 +1531,13 @@ impl Session {
             for (var, value) in mcp_list::variables(servers) {
                 cmd.env(var, value);
             }
+        }
+        // Claude Code gives a server 30 s to start (2.1.357), and the owner may need them to unlock one's secret
+        if spec.adapter == Adapter::Claude
+            && servers.iter().any(|(_, s)| !s.secrets.is_empty())
+            && std::env::var_os("MCP_TIMEOUT").is_none()
+        {
+            cmd.env("MCP_TIMEOUT", mcp_list::START.as_millis().to_string());
         }
         if !is_remote && let Some(key) = key.filter(|_| spec.adapter == Adapter::Claude) {
             key.give(&mut cmd);
@@ -1764,13 +1789,12 @@ impl Session {
             }
             if judged {
                 args.push("--asked".into());
+                let owners = self.is_owners_turn(request.id);
+                if owners {
+                    args.push("--schedules".into());
+                }
                 #[cfg(unix)]
-                if !self.scheduled_closed
-                    && !self.jobs[request.id - 1].scheduled
-                    && self.jobs[request.id - 1].helper.is_none()
-                    && self.jobs[request.id - 1].asked_by.is_none()
-                    && let Ok(broker) = secrets::SecretBroker::start(&state)
-                {
+                if owners && let Ok(broker) = secrets::SecretBroker::start(&state) {
                     let sock = broker.socket().to_path_buf();
                     args.extend(["--secret-socket".into(), text(&sock)]);
                     self.jobs[request.id - 1].secret_broker = Some(broker);

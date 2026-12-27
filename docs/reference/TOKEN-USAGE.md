@@ -86,7 +86,7 @@ held as integers over a divisor so both runtimes add exactly the same numbers.
   that used both reports `unit: "mixed"` with `value: null` and keeps each in `by_unit`.
 
 **In a pipeline run.** Every paid attempt's `usage` in the trace names the `surface` (`cli:claude`, `cli:codex`,
-`local:ollama` or `plain`), the `billing` (`subscription`, `local` or `unknown`) and `batch` (`false`: there is no
+`local:ollama` or `plain`), the `billing` (`subscription`, `api`, `local` or `unknown`) and `batch` (`false`: there is no
 batch path yet). They are added to a copy; usage that was `null` stays `null`, and a record that names no backend is
 left as it was. The run summary (state.json, summary.json, the `harness:` stderr line, `work`'s report) ends with
 
@@ -106,7 +106,7 @@ included) reads old and new lines alike.
 | Key | Written when | Meaning |
 |---|---|---|
 | `surface` | always | `cli:codex`, `cli:claude`, `cli:agy`, `plain` or `pipeline` |
-| `billing` | always | `subscription` for the three CLIs; `unknown` for a plain agent and a pipeline (its per-call billing is in its trace) |
+| `billing` | always | `subscription` for the three CLIs; `api` for a job that billed a key you chose with `/billing`; `unknown` for a plain agent and a pipeline (its per-call billing is in its trace) |
 | `calls` | the job's model calls were reported | Codex and Claude report each model call; a plain agent reports none, so the key is absent, never 0 |
 | `ctx_base`, `ctx_fixed`, `ctx_carry`, `ctx_growth` | the agent's base is measured | the split below |
 | `record_inline_bytes`, `record_whole_bytes` | the turn started fresh from Ringo's record | the whole inline handoff text sent (Ringo's text around the record included), and the size of `record.md` |

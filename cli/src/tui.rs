@@ -2114,7 +2114,7 @@ impl App {
     }
 
     fn handle_schedule_cmd(&mut self, args: &str) -> Result<String, String> {
-        use ringo_cli::schedules::{self, ScheduleMode, ScheduleSpec, ScheduleStatus, TimerBackend};
+        use ringo_cli::schedules::{self, ScheduleSpec, TimerBackend};
         schedules::refuse_if_nested()?;
         let state = self.s.state().to_path_buf();
         let (home, exe) = timer_place();
@@ -2203,48 +2203,8 @@ impl App {
                     msg
                 }
             }
-            ScheduleSpec::Create {
-                cadence,
-                due_at,
-                agent,
-                text,
-                max_runs,
-                ends_at,
-            } => {
-                let chosen = match agent {
-                    Some(name) => Agent::from_name(&name).ok_or_else(|| format!("unknown agent `{name}`"))?,
-                    None => self.main,
-                };
-                let mode = ScheduleMode::from_session(self.s.mode);
-                let created = schedules::add_schedule(
-                    &state,
-                    schedules::Schedule {
-                        id: 0,
-                        repo: self.s.repo.clone(),
-                        agent: chosen.name().to_string(),
-                        text,
-                        cadence,
-                        mode,
-                        status: ScheduleStatus::Active,
-                        created_at: now,
-                        due_at,
-                        max_runs,
-                        ends_at,
-                        runs_started: 0,
-                        runs_finished: 0,
-                        skipped: 0,
-                        consecutive_failures: 0,
-                        tokens_used: None,
-                        tokens_partial: false,
-                        last_fired_at: None,
-                        last_note: None,
-                        running_pid: None,
-                        last_late: false,
-                        saved_path: None,
-                        agent_paths: schedules::snapshot_agent_paths(),
-                        closed_timeout_secs: schedules::DEFAULT_CLOSED_TIMEOUT_SECS,
-                    },
-                )?;
+            spec @ ScheduleSpec::Create { .. } => {
+                let created = schedules::create(&state, &self.s.repo, self.main, self.s.mode, spec)?;
                 let store = schedules::load_store(&state)?;
                 let closed_note = match self.rearm_schedules() {
                     Err(e) => format!("Ringo must be open, as the system timer could not be set: {e}"),
@@ -2257,12 +2217,13 @@ impl App {
                     ""
                 };
                 format!(
-                    "  schedule #{} set: {} · @{} · {} mode{mode_note} · next {} · limit {max_runs} run(s) · {closed_note}",
+                    "  schedule #{} set: {} · @{} · {} mode{mode_note} · next {} · limit {} run(s) · {closed_note}",
                     created.id,
                     created.cadence.describe(),
                     created.agent,
                     created.mode.name(),
                     schedules::fmt_local(&schedules::SystemTz, created.due_at),
+                    created.max_runs,
                 )
             }
         };
@@ -3342,7 +3303,7 @@ impl App {
                 ));
             } else {
                 let mut gate = self.s.verify_gate.clone();
-                let repo = self.s.repo.clone();
+                let (repo, state) = (self.s.repo.clone(), self.s.state().to_path_buf());
                 let remote_runner = self.s.is_remote().then(|| self.s.runner());
                 let (author_model, author_cost_usd) = (job.model.clone(), job.cost_usd);
                 self.s.jobs[id - 1].activity = "check: running ringo check...".into();
@@ -3356,11 +3317,12 @@ impl App {
                         files_changed: &changed,
                         // Ultra reviews this turn itself, so the gate runs the checks alone
                         review_allowed: !is_ultra,
+                        reviewer: None,
                     };
                     let rec = if let Some(runner) = &remote_runner {
-                        gate.evaluate_remote(req, runner)
+                        gate.evaluate_remote(req, runner, &state)
                     } else {
-                        gate.evaluate(req, ringo_cli::verify_gate::run_ringo_check)
+                        ringo_cli::verify_gate::evaluate_and_bill(&mut gate, &state, req)
                     };
                     (gate, rec)
                 });
@@ -5014,7 +4976,8 @@ impl App {
                     return self.say("  cancelled the held queued turn.");
                 }
                 _ => {
-                    self.say("  dropped the held queued turn.");
+                    self.held_target_queue = Some((agent, task, queued_line, _old_target));
+                    self.say("  queued turn still held. Answer y to run it here or n to cancel.");
                 }
             }
         }
@@ -5630,7 +5593,8 @@ impl App {
                 Some(format!("  {}", said.replace('\n', "\n  ")))
             }
             Cmd::Billing(args) => {
-                let said = ringo_cli::billing::handle(self.s.state(), &crate::setup::words(&args)?)?;
+                let claude = Agent::from_name("claude").map_or("claude".into(), |claude| self.s.program(claude));
+                let said = ringo_cli::billing::handle(self.s.state(), &claude, &crate::setup::words(&args)?)?;
                 Some(format!("  {}", said.replace('\n', "\n  ")))
             }
             Cmd::Connect(args) => {
@@ -5670,7 +5634,10 @@ impl App {
             Cmd::Show(id) => {
                 let job = self.s.job(id)?;
                 let (who, _) = self.who(job);
-                let log: Vec<String> = job.log.iter().map(|l| format!("  {l}")).collect();
+                let mut log: Vec<String> = job.log.iter().map(|l| format!("  {l}")).collect();
+                if matches!(job.status, Status::Lost(_)) {
+                    log.push(format!("  {}", self.s.check_lost_turn(id).unwrap_or_else(|e| e)));
+                }
                 let wt = job
                     .worktree
                     .as_ref()
@@ -6257,6 +6224,7 @@ impl App {
         };
         let req_id = p.id.clone();
         let is_secret = !p.wants.secrets.is_empty();
+        let plans = !p.wants.schedules.is_empty();
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && matches!(k.code, KeyCode::Char('c' | 'd')) {
             return false; // Ctrl-C still quits
@@ -6404,8 +6372,18 @@ impl App {
         };
         if let Some(i) = chosen {
             // the job's own lines say what was answered
-            if let Err(e) = self.s.decide(id, &req_id, choices[i].0) {
-                self.say(format!("  #{id}: {e}"));
+            match self.s.decide(id, &req_id, choices[i].0) {
+                Err(e) => self.say(format!("  #{id}: {e}")),
+                Ok(said) if plans && choices[i].0 != Decision::Deny => {
+                    self.say(format!("  {said}"));
+                    if let Err(e) = self.rearm_schedules() {
+                        self.say(format!(
+                            "  Ringo must be open for it, as the system timer could not be set: {e}"
+                        ));
+                    }
+                    self.refresh_schedule_deadline();
+                }
+                Ok(_) => {}
             }
             self.choice = 0;
         }
@@ -14157,6 +14135,7 @@ echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
                     repo: Path::new("/r"),
                     files_changed: &changed,
                     review_allowed: true,
+                    reviewer: None,
                 },
                 |_| {
                     Ok(

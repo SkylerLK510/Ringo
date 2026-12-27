@@ -74,8 +74,18 @@ fn root() -> PathBuf {
     let root = std::env::temp_dir().join(format!("ringo-cli-test-{}", std::process::id()));
     ONCE.call_once(|| {
         fs::create_dir_all(&root).unwrap();
-        // SAFETY: set once, before any test reads it.
-        unsafe { std::env::set_var("RINGO_RELEASE_HOME", root.join("state")) };
+        // a review asks the claude on PATH how it is signed in: not this machine's own
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let claude = "#!/bin/sh\n[ \"$1\" = auth ] && echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}'\n";
+        fs::write(bin.join("claude"), claude).unwrap();
+        fs::set_permissions(bin.join("claude"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        // SAFETY: set once, before any test reads them.
+        unsafe {
+            std::env::set_var("RINGO_RELEASE_HOME", root.join("state"));
+            std::env::set_var("PATH", path);
+        }
     });
     root
 }
@@ -6549,10 +6559,10 @@ for line in sys.stdin:
     s.programs.insert(agent("codex"), codex.clone());
     s.workspace = Some(ringo_cli::workspace::WorkspaceTarget {
         name: "staging".into(),
-        kind: ringo_cli::workspace::TargetKind::Ssh {
-            host: "staging.example.com".into(),
-            user: Some("deploy".into()),
-            port: None,
+        // This tests prompt placement with local fake agents. An SSH target would execute them remotely.
+        kind: ringo_cli::workspace::TargetKind::Cloud {
+            provider: "example".into(),
+            endpoint: "https://staging.example.com".into(),
             path: "/srv/app".into(),
             preview_url: None,
         },
@@ -6621,8 +6631,10 @@ fn a_poisoned_resumed_claude_session_is_reset_across_restart_and_preserves_hando
     let claude = fake(
         &root(),
         "claude-poisoned-empty",
-        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
-         head -n 1 > \"$0.stdin\"\n\
+        "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\n\
+         for a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$0.argv\"\n\
+         IFS= read -r line || true\n\
+         printf '%s\\n' \"$line\" > \"$0.stdin\"\n\
          if grep -qx -- --resume \"$0.argv\"; then\n\
            echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-poison\",\"apiKeySource\":\"none\"}'\n\
            echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\",\"model_usage_since_last_result\":{}}'\n\
@@ -6634,12 +6646,7 @@ fn a_poisoned_resumed_claude_session_is_reset_across_restart_and_preserves_hando
     let codex = fake(
         &root(),
         "codex-poisoned-peer",
-        "#!/bin/sh\n\
-         read -r _ && echo '{\"id\":1,\"result\":{}}'\n\
-         read -r _ && echo '{\"id\":2,\"result\":{\"thread\":{\"id\":\"t-peer\"}}}'\n\
-         read -r _ && echo '{\"id\":3,\"result\":{\"turn\":{\"id\":\"u-peer\"}}}'\n\
-         echo '{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t-peer\",\"item\":{\"type\":\"agentMessage\",\"text\":\"codex fixed the build\"}}}'\n\
-         echo '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"t-peer\",\"turn\":{\"id\":\"u-peer\",\"status\":\"completed\"}}}'\n",
+        &codex_script("", &codex_done("codex fixed the build", (10, 4, 2))),
     );
     let mut s = session(&r, agent("claude"), &claude);
     s.programs.insert(agent("codex"), codex);

@@ -52,7 +52,8 @@ dullest part. It must not be mixed with the others.
 
 ### Pull request 6.4: SSH, edits
 
-- `/undo`, `/diff`, `/apply` and copies work on the files there. Ringo's state and records stay here.
+- In-place edits and `/undo` run on the selected target. Remote copies, including their `/diff` and `/apply` operations, are deferred. Ringo keeps state and records locally.
+- Container turns need `setsid` for process-group cleanup. Remote checks need `timeout` with `-k` support. Automatic model review is local only.
 - The first version leaves out what needs a `ringo` over there: peer questions, `do`, its sandbox and strict mode. The
   agent's own sandbox and prompts are used. When strict mode is on, refuse and do not quietly go without it.
 - `/env use` is shown at the head of the screen the whole time. A line typed for one place never goes to another: if the

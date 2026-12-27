@@ -1568,6 +1568,34 @@ fn trace_records() {
     })));
 }
 
+#[test]
+fn a_pipeline_says_the_cost_of_a_call_only_when_it_bills_a_key() {
+    let call = |backend: &str, usage: &str| {
+        let line = format!(r#"{{"step":"review","backend":"{backend}","status":"ok","usage":{usage}}}"#);
+        run(Style::Trace, &[&line]).1
+    };
+    let priced = r#"{"input":1,"output":2,"cost_usd":0.25}"#;
+    assert!(call("claude-api@opus", priced).contains(&Note::CostUsd(0.25)));
+    // also when it says nothing of its tokens, which are then the unknown part
+    let bare = call("claude-api", r#"{"cost_usd":0.75}"#);
+    assert!(bare.contains(&Note::CostUsd(0.75)) && bare.contains(&Note::Uncounted));
+    // on the plan the same number is what it would have cost, and is not a bill
+    assert!(!call("claude", priced).iter().any(|n| matches!(n, Note::CostUsd(_))));
+    // one that does not say is not a call that cost nothing
+    for unknown in [
+        r#"{"input":1,"output":2}"#,
+        r#"{"input":1,"output":2,"cost_usd":null}"#,
+        "null",
+    ] {
+        let notes = call("claude-api", unknown);
+        assert_eq!(
+            notes.iter().filter(|n| matches!(n, Note::Uncounted)).count(),
+            1,
+            "{unknown}"
+        );
+    }
+}
+
 fn codex_open() -> Parser {
     let mut p = Parser::new(Style::Codex);
     p.line(r#"{"id":1,"result":{}}"#);
@@ -2956,19 +2984,25 @@ fn a_turn_that_bills_a_key_fails_on_the_plan() {
     let init =
         |source: &str| format!(r#"{{"type":"system","subtype":"init","session_id":"s","apiKeySource":"{source}"}}"#);
     for (key, source, ok) in [
-        (true, "ANTHROPIC_API_KEY", true),
-        (true, "none", false),
-        (true, "", false),
-        (true, "apiKeyHelper", false),
-        (false, "none", true),
-        (false, "ANTHROPIC_API_KEY", false),
+        (Some("ANTHROPIC_API_KEY"), "ANTHROPIC_API_KEY", true),
+        (Some("ANTHROPIC_API_KEY"), "none", false),
+        (Some("ANTHROPIC_API_KEY"), "", false),
+        (Some("ANTHROPIC_API_KEY"), "apiKeyHelper", false),
+        (Some("ANTHROPIC_API_KEY"), "/login managed key", false),
+        (Some("/login managed key"), "/login managed key", true),
+        (Some("/login managed key"), "ANTHROPIC_API_KEY", false),
+        (Some("/login managed key"), "none", false),
+        (None, "none", true),
+        (None, "ANTHROPIC_API_KEY", false),
+        (None, "/login managed key", false),
     ] {
         let mut p = Parser::new(Style::Claude).billing_key(key);
-        assert_eq!(fails(&p.line(&init(source))), !ok, "{key} {source}");
+        assert_eq!(fails(&p.line(&init(source))), !ok, "{key:?} {source}");
     }
+    const KEY: Option<&str> = Some("ANTHROPIC_API_KEY");
     let login = |kind: &str| format!(r#"{{"id":4,"result":{{"type":"{kind}"}}}}"#);
     let codex = |key, line: &str| fails(&Parser::new(Style::Codex).billing_key(key).line(line));
-    assert!(!codex(true, &login("apiKey")));
-    assert!(codex(true, &login("chatgpt")) && codex(false, &login("apiKey")));
-    assert!(codex(true, r#"{"id":4,"error":{"code":-1,"message":"no"}}"#));
+    assert!(!codex(KEY, &login("apiKey")));
+    assert!(codex(KEY, &login("chatgpt")) && codex(None, &login("apiKey")));
+    assert!(codex(KEY, r#"{"id":4,"error":{"code":-1,"message":"no"}}"#));
 }

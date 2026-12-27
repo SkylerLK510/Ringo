@@ -318,7 +318,11 @@ pub fn posix_quote(s: &str) -> String {
 /// Parses a `__RINGO_PGID__<digits>` marker line emitted by the remote wrapper.
 pub fn parse_pgid_line(line: &str) -> Option<u32> {
     let trimmed = line.trim();
-    trimmed.strip_prefix(PGID_PREFIX)?.parse::<u32>().ok()
+    trimmed
+        .strip_prefix(PGID_PREFIX)?
+        .parse::<u32>()
+        .ok()
+        .filter(|id| (2..=i32::MAX as u32).contains(id))
 }
 
 /// A recorded command invocation for 6.1 parity testing.
@@ -448,7 +452,8 @@ impl Runner {
                 cmd.arg(container);
                 if track_pgid {
                     // Positional argv avoids any shell interpolation of program or arguments.
-                    cmd.arg("sh")
+                    cmd.arg("setsid")
+                        .arg("sh")
                         .arg("-c")
                         .arg(format!("echo \"{PGID_PREFIX}$$\"; exec \"$@\""))
                         .arg("--")
@@ -588,8 +593,8 @@ impl Runner {
     ///
     /// Returns `Ok(true)` if the process is confirmed gone, `Ok(false)` if still alive after `KILL`.
     pub fn kill_remote_pgid(&self, pgid: u32, grace: Duration) -> Result<bool, String> {
-        if self.is_local() {
-            return Ok(true);
+        if self.is_local() || !(2..=i32::MAX as u32).contains(&pgid) {
+            return Err("invalid remote process ID or target".into());
         }
         // Send TERM to process group first, falling back to single PID if not a group leader.
         let term_script = format!("kill -TERM -{pgid} 2>/dev/null || true; kill -TERM {pgid} 2>/dev/null || true");
@@ -615,20 +620,36 @@ impl Runner {
         if self.is_local() {
             return Ok(false);
         }
-        let check_script = format!("kill -0 -{pgid} 2>/dev/null || kill -0 {pgid} 2>/dev/null");
-        let out = self.run(&CommandSpec::new("sh").args(["-c", &check_script]))?;
-        Ok(out.success)
+        let check_script = format!(
+            "if kill -0 -{pgid} 2>/dev/null || kill -0 {pgid} 2>/dev/null; then echo alive; else echo gone; fi"
+        );
+        let out = self.run_ok(&CommandSpec::new("sh").args(["-c", &check_script]))?;
+        match out.as_slice() {
+            b"alive\n" => Ok(true),
+            b"gone\n" => Ok(false),
+            _ => Err("remote process probe returned no reliable status".into()),
+        }
+    }
+}
+
+fn ssh_path(path: &str) -> String {
+    if path == "~" {
+        "\"$HOME\"".into()
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        format!("\"$HOME\"/{}", posix_quote(rest))
+    } else {
+        posix_quote(path)
     }
 }
 
 /// Builds the POSIX-quoted remote command string passed as the final argument to `ssh`.
 pub fn build_ssh_remote_command(cwd: &str, spec: &CommandSpec, track_pgid: bool) -> Result<String, String> {
     let mut parts = Vec::new();
-    parts.push(format!("cd {}", posix_quote(cwd)));
+    parts.push(format!("cd {}", ssh_path(cwd)));
 
     let mut exec_part = String::new();
     if track_pgid {
-        exec_part.push_str(&format!("echo {PGID_PREFIX}$$; "));
+        exec_part.push_str(&format!("echo {PGID_PREFIX}$$ && "));
     }
     for (k, v) in &spec.env {
         if !is_valid_env_key(k) {
@@ -694,7 +715,7 @@ pub fn probe_ssh(name: &str, host: &str, user: Option<&str>, port: Option<u16>, 
          for a in claude codex; do if command -v \"$a\" >/dev/null 2>&1; then echo RINGO_AGENT=\"$a\"; fi; done; \
          if [ -f \"$HOME/.claude.json\" ] || [ -d \"$HOME/.claude\" ]; then echo RINGO_AUTH=claude; fi; \
          if [ -f \"$HOME/.codex/auth.json\" ]; then echo RINGO_AUTH=codex; fi",
-        p = posix_quote(path),
+        p = ssh_path(path),
     );
 
     let mut cmd = Command::new("ssh");
@@ -813,6 +834,9 @@ mod tests {
         assert_eq!(parse_pgid_line("__RINGO_PGID__42\r\n"), Some(42));
         assert_eq!(parse_pgid_line("{\"type\":\"system\"}"), None);
         assert_eq!(parse_pgid_line("__RINGO_PGID__abc"), None);
+        for id in ["0", "1", "4294967295"] {
+            assert_eq!(parse_pgid_line(&format!("{PGID_PREFIX}{id}")), None);
+        }
     }
 
     #[test]
@@ -868,6 +892,7 @@ mod tests {
         let tracked = runner.build_command(&spec, true).unwrap();
         let t_args: Vec<_> = tracked.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let dash_dash = t_args.iter().position(|a| a == "--").unwrap();
+        assert!(t_args.iter().any(|a| a == "setsid"));
         assert_eq!(t_args[dash_dash + 1], "claude");
         assert_eq!(t_args[dash_dash + 2], "-p");
         assert_eq!(t_args[dash_dash + 3], "fix $(rm -rf /) && echo 'hi'");
@@ -912,9 +937,19 @@ mod tests {
         assert!(!remote.contains("ANTHROPIC_API_KEY"));
         assert!(!remote.contains("sk-must-not-leak"));
         assert!(remote.contains("cd '/srv/my app'"));
-        assert!(remote.contains("echo __RINGO_PGID__$$;"));
+        assert!(remote.contains("echo __RINGO_PGID__$$ &&"));
         assert!(remote.contains("TERM='xterm'"));
         assert!(remote.contains("exec 'git' 'commit' '-m' 'don'\\''t expand $HOME'"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tracked_ssh_command_stops_when_cd_fails() {
+        assert_eq!(ssh_path("~/my app"), "\"$HOME\"/'my app'");
+        let script = build_ssh_remote_command("/dev/null/missing", &CommandSpec::new("echo").arg("ran"), true).unwrap();
+        let out = Command::new("sh").args(["-c", &script]).output().unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
     }
 
     #[test]
@@ -930,6 +965,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn local_runner_executes_real_command_with_stdin() {
         let runner = Runner::local("/tmp");
         let out = runner
