@@ -2458,6 +2458,17 @@ impl Session {
         let prev = self.workspace.clone();
         let state = self.state().to_path_buf();
         let repo = self.repo.clone();
+        // Removing the active target also changes the saved registry. Refuse before writing it.
+        let mut words = args.split_whitespace();
+        if matches!(
+            words.next().unwrap_or_default().to_ascii_lowercase().as_str(),
+            "remove" | "rm" | "delete"
+        ) && let Some(active) = &prev
+            && words.next() == Some(active.name.as_str())
+            && self.running() != 0
+        {
+            return Err("wait for running jobs to finish before removing the active workspace".into());
+        }
         let mut next = prev.clone();
         let mut out = workspace::handle_command(args, &state, &repo, &mut next)?;
         if next != prev && self.running() != 0 {
