@@ -35,7 +35,9 @@ impl Parser {
                     notes.push(Note::Tokens(tokens));
                     notes.push(Note::Log(format!("{step}: {status}, {} tokens", tokens.total())));
                 }
-                notes.extend(price);
+                if !matches!(price, Some(Note::Uncounted)) || !notes.contains(&Note::Uncounted) {
+                    notes.extend(price);
+                }
                 notes
             }
             _ => Vec::new(),
