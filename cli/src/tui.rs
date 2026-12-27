@@ -10596,6 +10596,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_agents_talk_a_topic_over_among_themselves() {
         let mut a = app(&["claude", "codex", "grok"]);
