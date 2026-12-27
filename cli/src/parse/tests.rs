@@ -221,12 +221,148 @@ fn codex_turn() {
         [Note::Step("✗ $ make test · exit 2".into()), Note::Ran],
         "a command may have written files it does not name"
     );
-    // a request of the server's own is refused at once, so the turn never waits on it
+    // a command approval when ask-mode approvals are off is declined at once using the typed Codex response
     let mut p = Parser::new(Style::Codex);
     p.line(r#"{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"01a1"}}"#);
+    assert_eq!(p.take_writes(), [r#"{"id":7,"result":{"decision":"decline"}}"#]);
+    // an unsupported request of the server's own is still refused with -32601
+    p.line(r#"{"id":8,"method":"item/tool/call","params":{"threadId":"01a1"}}"#);
     assert_eq!(
         p.take_writes(),
-        [r#"{"id":7,"error":{"code":-32601,"message":"Ringo does not serve this request"}}"#]
+        [r#"{"id":8,"error":{"code":-32601,"message":"Ringo does not serve this request"}}"#]
+    );
+}
+
+/// What the owner is shown of a Codex approval, and what is declined because it cannot be shown whole.
+#[test]
+fn codex_approvals_show_what_they_let_through() {
+    // each request is of the turn at work, unless it says otherwise
+    let started = || {
+        let mut p = Parser::new(Style::Codex).with_codex_approvals(true);
+        p.line(r#"{"id":2,"result":{"thread":{"id":"t"}}}"#);
+        p.line(r#"{"id":3,"result":{"turn":{"id":"u"}}}"#);
+        p.take_writes();
+        p
+    };
+    let of_turn = |params: serde_json::Value| {
+        let mut all = serde_json::json!({"threadId": "t", "turnId": "u"});
+        all.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+        all
+    };
+    let mut p = started();
+    let mut ask = |method: &str, params: serde_json::Value| {
+        let params = of_turn(params);
+        let line = serde_json::json!({"id": 5, "method": format!("item/{method}/requestApproval"), "params": params});
+        let asked = p.line(&line.to_string()).into_iter().find_map(|n| match n {
+            Note::Permission(p) => Some((p.what, p.rule, p.files)),
+            _ => None,
+        });
+        // what is not shown is answered at once, and with a no
+        let answered = p.take_writes();
+        match &asked {
+            Some(_) => assert!(answered.is_empty(), "{answered:?}"),
+            None => assert_eq!(answered, [r#"{"id":5,"result":{"decision":"decline"}}"#]),
+        }
+        asked.map(|(what, rule, files)| (what.lines().next().unwrap_or("").to_string(), rule, files))
+    };
+    let command = |more: serde_json::Value| {
+        let mut params = serde_json::json!({"itemId": "c", "command": "/bin/zsh -lc 'cargo test'"});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        params
+    };
+    let run = "commandExecution";
+    let said = |what: &str, rule: &str| Some((what.to_string(), rule.to_string(), Vec::new()));
+    let plain = said("Bash cargo test", "Bash(cargo test)");
+    assert_eq!(ask(run, command(serde_json::json!({}))), plain);
+    assert_eq!(
+        ask(
+            run,
+            command(serde_json::json!({"kind": "command", "networkApprovalContext": null}))
+        ),
+        plain
+    );
+    // a host, or keys for a program that runs, is no yes to the command: no rule, so no "this session"
+    let host = serde_json::json!({"host": "example.com", "protocol": "https"});
+    assert_eq!(
+        ask(run, command(serde_json::json!({"networkApprovalContext": host}))),
+        said("Network access: https example.com, for: cargo test", "")
+    );
+    assert_eq!(
+        ask(run, serde_json::json!({"itemId": "c", "networkApprovalContext": host})),
+        said("Network access: https example.com", "")
+    );
+    assert_eq!(
+        ask(
+            run,
+            serde_json::json!({"itemId": "c", "kind": "writeStdin", "command": "y"})
+        ),
+        said("Type into a program that is running: y", "")
+    );
+    for unknown in [
+        serde_json::json!({"kind": "humanCommand"}),
+        serde_json::json!({"kind": "later"}),
+        serde_json::json!({"kind": 3}),
+        serde_json::json!({"networkApprovalContext": {"protocol": "https"}}),
+    ] {
+        assert_eq!(ask(run, command(unknown.clone())), None, "{unknown}");
+    }
+    assert_eq!(ask(run, serde_json::json!({"itemId": "c"})), None);
+    for other in [
+        serde_json::json!({"threadId": "another"}),
+        serde_json::json!({"turnId": "another"}),
+        serde_json::json!({"threadId": null}),
+        serde_json::json!({"turnId": null}),
+    ] {
+        assert_eq!(ask(run, command(other.clone())), None, "{other}");
+    }
+
+    let mut p = started();
+    let mut change = |changes: serde_json::Value| {
+        let item = serde_json::json!({"id": "f", "type": "fileChange", "changes": changes});
+        p.line(&serde_json::json!({"method": "item/started", "params": {"item": item}}).to_string());
+        let ask = serde_json::json!({"id": 6, "method": "item/fileChange/requestApproval",
+                                    "params": of_turn(serde_json::json!({"itemId": "f"}))});
+        let asked = p.line(&ask.to_string()).into_iter().find_map(|n| match n {
+            Note::Permission(p) => Some((p.what, p.rule, p.files.join(" "))),
+            _ => None,
+        });
+        assert_eq!(p.take_writes().is_empty(), asked.is_some());
+        asked
+    };
+    let update = |path: &str, to: serde_json::Value| serde_json::json!({"path": path, "diff": "@@", "kind": {"type": "update", "move_path": to}});
+    assert_eq!(
+        change(serde_json::json!([update("a.rs", serde_json::Value::Null)])),
+        Some(("Edit update a.rs".into(), "Edit(a.rs)".into(), "a.rs".into()))
+    );
+    // the place a file is moved to is a file it writes: shown, and held against the always-ask rules
+    assert_eq!(
+        change(serde_json::json!([update("a.rs", "/home/me/.claude/a".into())])),
+        Some((
+            "Edit move a.rs to /home/me/.claude/a".into(),
+            String::new(),
+            "a.rs /home/me/.claude/a".into()
+        ))
+    );
+    assert_eq!(
+        change(serde_json::json!([update("a.rs", serde_json::Value::Null), {"diff": "@@"}])),
+        None
+    );
+    assert_eq!(change(serde_json::json!([update("a.rs", 7.into())])), None);
+    // a yes to edit a file for the session is none to delete it
+    let of_kind = |kind: serde_json::Value| serde_json::json!([{"path": "a.rs", "diff": "", "kind": kind}]);
+    assert_eq!(
+        change(of_kind(serde_json::json!({"type": "delete"}))),
+        Some(("Edit delete a.rs".into(), String::new(), "a.rs".into()))
+    );
+    for unclear in [serde_json::Value::Null, serde_json::json!({"type": "chmod"}), 1.into()] {
+        assert_eq!(change(of_kind(unclear.clone())), None, "{unclear}");
+    }
+    assert_eq!(
+        change(serde_json::json!([{"path": "a.rs", "kind": {"type": "update"}}])),
+        None
     );
 }
 

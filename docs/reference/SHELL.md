@@ -492,7 +492,9 @@ another folder says which folder it belongs to and does not change folder. `resu
 | `/separate`, `/together` | `/separate`: each agent keeps a conversation of its own, and nothing of one is told to another. `/together` (the default): one conversation again. Either way the agents work in the folder at the same time, one turn each. Text after either is sent as a line of its own once it has switched (`/separate @codex write the README`); any other command that takes nothing refuses text after it rather than drop it. The head says `separate` while it is on |
 | `/mode ask\|auto\|read\|full`, `/auto`, Shift-Tab | how far every agent may act without asking (see [Modes and permissions](#modes-and-permissions)); `/auto` turns auto on (typed with auto on, it says so: a toggle would turn it off unseen), Shift-Tab cycles ask, auto, read. Remembered for next time, except `full`, which is typed each time |
 | `/tier quick\|standard\|deep\|ultra` | how hard agents think (see [Tiers](#tiers)); for this session only |
-| `/discuss TOPIC`, `/discuss`, `/discuss @A @B TOPIC` | the agents talk it over among themselves, one at a time, while you read (see [The agents' talk](#the-agents-talk)); alone, the last turn |
+| `/discuss TOPIC`, `/discuss`, `/discuss stop`, `/discuss @A @B TOPIC` | the agents talk it over among themselves, one at a time, while you read (see [The agents' talk](#the-agents-talk)); alone, the last turn or resume a paused talk after restart; `stop` ends a paused talk |
+| `/plan [TEXT\|edit\|build [@AGENT]\|drop]` | read-only planning stored in Ringo's state (task-scoped when a task is selected), with question cards for choices; `/plan` shows the plan and its state, `/plan edit` opens it in `$VISUAL`/`$EDITOR`, `/plan build [@AGENT]` approves the exact displayed digest (never raising mode) and builds it (`ringo check` decides done; one approved before asks first), and `/plan drop` puts it away |
+| `/fork N [edit]` | fork the conversation into a new sibling session through turn `N` (`edit`: stop before `N` and put turn `N`'s message in the input), keeping the first conversation intact for `ringo --resume`. Files are not rolled back (`/undo` goes back in files); session approvals, plan approvals, active talks and queued lines do not come along. A plan comes along as a draft; a task's plan is shared by every shell that selects the task |
 | `/agent`, `/agent add NAME FILE [codex] [skills]`, `/agent remove NAME` | your own agents (see [Agents of your own](#agents-of-your-own)): a file of standing instructions makes Claude or Codex a specialist under its own name, talked to as `@NAME` |
 | `/model`, `/model NAME`, `/model AGENT NAME` | which model each agent's turns run on (see [Models](#models)): alone, who runs on what and the models your Codex plan offers; with a space after it, a list to pick from; with a name, that model for the agent it belongs to, from its next turn and remembered (`/model AGENT default`: its own again) |
 | `/usage` | this session's tokens by agent, the last 24 hours and 7 days from `usage.jsonl`, and each plan's limits as Claude and Codex report them (no model call). Tokens billed to an API key stay apart from the plan's |
@@ -594,7 +596,7 @@ One switch sets how far every agent may act without asking; it applies to the tu
 
 | Mode | Claude | Codex |
 |---|---|---|
-| `ask` (the default) | reads, and edits files in its folder (yours, or its copy), freely: Claude Code's accept-edits mode, in which plain file commands such as `mkdir` there run without asking; every other action waits for you: a command such as `curl`, `gh` or `npm`, a connector call, a file outside its folder | works inside its sandbox (`workspace-write`: edits in its folder, no network); it cannot stop to ask, so what the sandbox refuses fails |
+| `ask` (the default) | reads, and edits files in its folder (yours, or its copy), freely: Claude Code's accept-edits mode, in which plain file commands such as `mkdir` there run without asking; every other action waits for you: a command such as `curl`, `gh` or `npm`, a connector call, a file outside its folder | works inside its sandbox (`workspace-write`: edits in its folder, no network); what the sandbox refuses waits for you, a command or a file change at a time |
 | `auto` | Claude Code's auto mode: it acts on its own and its safety review blocks what is dangerous; what that review blocks repeatedly, and what an always-ask rule names, waits for you | approvals `on-request` with Codex's own reviewer answering them (`approvalsReviewer: auto_review`, what `--approve-for-me` sets), and the network on in the sandbox, for git, gh and installs, on every turn, a resumed one too |
 | `read` | no edits, no commands, no connectors; `@agent!` is refused | read-only sandbox; `@agent!` is refused |
 | `full` | commands run at once with no sandbox, through Ringo's own tool only; an always-ask rule still waits for you. Needs `RINGO_NATIVE_TOOLS=1` ([Full access](NATIVE-TOOLS.md#full-access)) | the same |
@@ -752,9 +754,8 @@ your Codex settings give `developer_instructions` of their own, which the senten
 still sent; a private `CODEX_HOME`, as the pipelines' calls have, would drop it, but turns would lose your Codex
 settings and conversations.
 
-Not yet: Codex cannot stop to ask, so it does not take ask mode's prompts. Its app-server protocol has the same
-three answers (`accept`, `acceptForSession`, `decline` for command, file-change and permission approvals) and could
-bring them, but it is marked experimental. agy keeps the deny rules described under Safety model.
+In ask mode Codex's command and file approvals come to you as Claude's do. Ringo answers `accept` or `decline`, never
+`acceptForSession`: Codex would then stop asking, and the always-ask list with it. agy keeps the deny rules described under Safety model.
 
 ### Ringo's own updates
 
@@ -1382,8 +1383,8 @@ before `turn/completed` is counted from its last `thread/tokenUsage/updated`, so
 - **Permission prompts:** Claude's prompt is one stream-json message on stdin, which stays open until the turn's
   result: Claude Code sends each permission request to Ringo (`--permission-prompt-tool stdio`, the channel the
   Agent SDK uses; `--permission-prompts host` alone denies them) and Ringo writes your answer back. A request Ringo
-  does not serve is refused at once, so a turn never waits on it. Codex and agy cannot ask; a request Codex's
-  app-server sends anyway is refused at once in the same way.
+  does not serve is refused at once, so a turn never waits on it. Codex's app-server sends its command and file
+  approvals in ask mode and those of its MCP tools, and any other request is refused in the same way. agy cannot ask.
 - **Turns in your folder** run where you started `ringo`, continuing the agent's conversation, one at a time for
   each agent: Codex
   with `workspace-write` (edits and commands inside the folder, no network; in auto mode the network and Codex's own

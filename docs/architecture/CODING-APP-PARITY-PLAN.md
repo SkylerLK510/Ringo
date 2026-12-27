@@ -1,7 +1,8 @@
 # Coding app parity plan
 
-**Status:** 24 December 2026. Files 1, 2, 4 and 5 are built, each with a list of what is not; the rest is a plan. Every claim about Ringo was checked against
-`main` at `a669e01`, before either was built. What other coding apps offer comes from the earlier draft and was not checked again.
+**Status:** 24 December 2026. Files 1 to 5 are built, except what each lists
+under "Not built yet". File 6 is a plan. Every claim about Ringo was checked against
+`main` at `a669e01`, before any was built. What other coding apps offer comes from the earlier draft and was not checked again.
 
 The aim is for Ringo to cover the whole of a coding day, as T3 Code, Cursor, the Codex app and Claude Code Desktop do,
 while keeping what only Ringo has: several vendors' agents in one conversation, on the owner's own subscriptions, with
@@ -20,10 +21,10 @@ at, agreeing on a plan) and after it (reviewing part of a change, getting it to 
 | **Finished copies are lost on quit** | A copy (`@agent!`) is known only to the running shell. `/quit` and `/restart` warn about running work only | **Built** (file 1): copies that can be applied after a restart, and a warning. The files stay on disk, but no command reaches them |
 | **`/drop N` does not ask** | It runs `git worktree remove --force` | **Built** (file 1): a question when the copy holds a change that was not applied |
 | **No way to point at a file** | `@` completes agents, `@auto` and `@all`. `{#N}` hands over a job's reply and change | **Built** (file 2): `@file`, `@dir` and `@diff`, with completion |
-| **No going back in a conversation** | `/undo` for files, `/clear`, `/handoff` | Fork from an earlier turn, or edit a message and run it again |
-| **No plan to approve** | Read mode, and `/design` for one call. Claude's own plan tools are turned off because Ringo does not serve them | Plan, approve, then build, with the approved plan kept |
-| **Agents cannot ask a question with choices** | Permission prompts only. Claude's and Codex's question tools are turned off | One question card for every agent |
-| **Codex cannot ask for permission by default** | In ask mode it is told never to ask, so what its sandbox refuses fails. Its MCP tool approvals reach the owner, and in strict mode every call does | Its command and file approvals, brought to the owner |
+| **No going back in a conversation** | `/undo` for files, `/clear`, `/handoff` | **Built** (file 3): fork from an earlier turn, or edit a message and run it again |
+| **No plan to approve** | Read mode, and `/design` for one call. Claude's own plan tools are turned off because Ringo does not serve them | **Built** (file 3): plan, approve, then build, with the approved plan kept |
+| **Agents cannot ask a question with choices** | Permission prompts only. Claude's and Codex's question tools are turned off | **Built** (file 3): one question card for Claude and Codex, in a `/plan` turn |
+| **Codex cannot ask for permission by default** | In ask mode it is told never to ask, so what its sandbox refuses fails. Its MCP tool approvals reach the owner, and in strict mode every call does | **Built** (file 3): its command and file approvals, brought to the owner |
 | **No sign that a turn ended or waits** | A row on screen | **Built** (file 2): a terminal bell or notification |
 | **Finding an old conversation** | `ringo --resume` lists the newest ten for this folder | **Built** (file 2): search, names, and a view over all projects |
 | **Pasting a picture** | macOS only | **Built** (file 2): Linux and Windows. `/attach PATH` worked there |

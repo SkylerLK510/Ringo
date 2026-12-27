@@ -52,18 +52,26 @@ pub(super) enum TalkStep {
 /// The agents' talk under way (`/discuss`): they take turns in the conversation they share, each
 /// answering what the others said, until none has more to add or each has spoken `TALK_ROUNDS`
 /// times.
+#[derive(Clone)]
 pub(super) struct Talk {
     pub(super) order: Vec<Agent>,
-    /// Whose turn runs now (in `order`), and its job.
+    /// Whose turn runs now (in `order`), and its job (0 when restored paused before resuming).
     pub(super) at: usize,
     pub(super) job: usize,
-    /// Its turns so far, the running one included, and the most it may take: a line of the owner's adds a round.
+    /// Jobs launched in this shell process, total turns taken (survives restart), and round limit.
     pub(super) jobs: Vec<usize>,
+    pub(super) count: usize,
     pub(super) limit: usize,
     /// Replies in a row that added nothing.
     pub(super) passes: usize,
     /// The owner's lines since the running turn began, which the next speaker hears.
     pub(super) said: Vec<String>,
+    /// True after a restart until the owner explicitly resumes with `/discuss`.
+    pub(super) paused: bool,
+    /// True when the saved talk had an in-flight turn that the restart interrupted.
+    pub(super) was_running: bool,
+    /// Seconds elapsed before a restart.
+    pub(super) prior_elapsed: u64,
     pub(super) started: Instant,
 }
 
@@ -161,11 +169,128 @@ impl Talk {
             at: 0,
             job,
             jobs: vec![job],
+            count: 1,
             limit,
             passes: 0,
             said: Vec::new(),
+            paused: false,
+            was_running: false,
+            prior_elapsed: 0,
             started: Instant::now(),
         }
+    }
+
+    /// Serializes this talk for `resume.json`.
+    pub(super) fn to_kept(&self, running: bool) -> ringo_cli::KeptTalk {
+        ringo_cli::KeptTalk {
+            order: self.order.iter().map(|a| a.name().to_string()).collect(),
+            at: self.at,
+            job: self.job,
+            count: self.count,
+            limit: self.limit,
+            passes: self.passes,
+            said: self.said.clone(),
+            was_running: running,
+            elapsed_secs: self.elapsed_secs(),
+        }
+    }
+
+    /// Restores a saved talk in the paused state so a restart never auto-starts a turn.
+    pub(super) fn from_kept(kept: &ringo_cli::KeptTalk) -> Result<Self, String> {
+        let mut order = Vec::with_capacity(kept.order.len());
+        for name in &kept.order {
+            let agent = Agent::from_name(name).ok_or_else(|| format!("agent `{name}` is no longer set up"))?;
+            order.push(agent);
+        }
+        if order.len() < 2 {
+            return Err("saved talk has fewer than two agents".into());
+        }
+        if kept.at >= order.len() {
+            return Err("saved talk speaker index is out of range".into());
+        }
+        let limit = kept.limit.max(order.len());
+        Ok(Self {
+            order,
+            at: kept.at,
+            job: 0,
+            jobs: Vec::new(),
+            count: kept.count.max(1),
+            limit,
+            passes: kept.passes,
+            said: kept.said.clone(),
+            paused: true,
+            was_running: kept.was_running,
+            prior_elapsed: kept.elapsed_secs,
+            started: Instant::now(),
+        })
+    }
+
+    pub(super) fn elapsed_secs(&self) -> u64 {
+        self.prior_elapsed.saturating_add(self.started.elapsed().as_secs())
+    }
+
+    /// Human-readable status banner shown after a restart.
+    pub(super) fn paused_banner(&self) -> String {
+        let names: Vec<&str> = self.order.iter().map(|a| a.name()).collect();
+        let state = if self.was_running {
+            format!("{}'s turn was interrupted", self.order[self.at].name())
+        } else {
+            let next = self.order[(self.at + 1) % self.order.len()];
+            format!("next: {}", next.name())
+        };
+        let said_note = if self.said.is_empty() {
+            String::new()
+        } else if self.said.len() == 1 {
+            " · 1 line of yours waiting".into()
+        } else {
+            format!(" · {} lines of yours waiting", self.said.len())
+        };
+        format!(
+            "  a talk is open ({}) · {}/{} turns · {state}{said_note} · /discuss goes on with it, /discuss stop puts it away",
+            listed(&names),
+            self.count,
+            self.limit
+        )
+    }
+
+    /// Prepares the next turn when the owner explicitly resumes a paused talk.
+    pub(super) fn prepare_resume(&mut self) -> Result<(Agent, String, Option<String>, bool), String> {
+        let said = std::mem::take(&mut self.said);
+        let owner_spoke = !said.is_empty();
+        let adds = if owner_spoke {
+            format!("I add: {}\n\n", said.join("\n"))
+        } else {
+            String::new()
+        };
+        if self.was_running {
+            let speaker = self.order[self.at];
+            let others: Vec<&str> = self.order.iter().filter(|a| **a != speaker).map(|a| a.name()).collect();
+            let prompt = format!(
+                "{adds}Ringo restarted while your previous turn in this talk was running, so it was interrupted. \
+                 Pick up the talk with {}: write only your own part (where you agree, where you differ and why, \
+                 what you would do, in a few short paragraphs; change nothing). If you have nothing to add, reply \
+                 with the one word AGREED.",
+                listed(&others)
+            );
+            self.paused = false;
+            self.was_running = false;
+            return Ok((speaker, prompt, owner_spoke.then(|| said.join("\n")), owner_spoke));
+        }
+        if !owner_spoke && self.count >= self.limit {
+            return Err("the saved talk has already reached its round limit; /discuss TOPIC starts a new one".into());
+        }
+        self.at = (self.at + 1) % self.order.len();
+        let next = self.order[self.at];
+        let others: Vec<&str> = self.order.iter().filter(|a| **a != next).map(|a| a.name()).collect();
+        let prompt = format!(
+            "{adds}Go on with the talk: answer what {} said above{}. Write only your own part: where \
+                              you agree, where you differ and why, what you would do, in a few short paragraphs; change \
+                              nothing. If you have nothing to add, reply with the one word AGREED.",
+            listed(&others),
+            if owner_spoke { ", and what I add" } else { "" }
+        );
+        self.paused = false;
+        Ok((next, prompt, owner_spoke.then(|| said.join("\n")), owner_spoke))
     }
 
     /// Advances the state machine after the current turn ends with `status` and `reply`.
@@ -176,7 +301,7 @@ impl Talk {
         let over = match status {
             Status::Done if !self.said.is_empty() => None, // the owner spoke: the next one answers them
             Status::Done if self.passes + 1 >= self.order.len() => Some("no one has more to add".to_string()),
-            Status::Done if self.jobs.len() >= self.limit => Some(format!(
+            Status::Done if self.count >= self.limit => Some(format!(
                 "each has spoken {}",
                 match rounds {
                     1 => "once".into(),
@@ -217,10 +342,24 @@ impl Talk {
         }
     }
 
-    /// Records the newly launched turn `job` after [`TalkStep::Next`].
+    /// Records the newly launched turn `job` after [`TalkStep::Next`] or [`Talk::prepare_resume`].
     pub(super) fn record_launched(&mut self, job: usize, owner_spoke: bool) {
         self.job = job;
         self.jobs.push(job);
+        self.count += 1;
+        self.paused = false;
+        self.was_running = false;
+        if owner_spoke {
+            self.passes = 0;
+        }
+    }
+
+    /// Records the re-launched turn `job` for an interrupted speaker without double-counting `count`.
+    pub(super) fn record_resumed_interrupted(&mut self, job: usize, owner_spoke: bool) {
+        self.job = job;
+        self.jobs.push(job);
+        self.paused = false;
+        self.was_running = false;
         if owner_spoke {
             self.passes = 0;
         }
@@ -229,9 +368,17 @@ impl Talk {
     /// Queues an owner interjection for the next speaker and extends the round limit.
     pub(super) fn join(&mut self, line: String) -> String {
         self.said.push(line);
-        self.limit = self.limit.max(self.jobs.len() + self.order.len());
-        let next = self.order[(self.at + 1) % self.order.len()];
-        format!("  ↳ {} hears this next, and the talk goes on", next.name())
+        self.limit = self.limit.max(self.count + self.order.len());
+        let next = if self.was_running {
+            self.order[self.at]
+        } else {
+            self.order[(self.at + 1) % self.order.len()]
+        };
+        if self.paused {
+            format!("  ↳ saved for {} · /discuss goes on with the talk", next.name())
+        } else {
+            format!("  ↳ {} hears this next, and the talk goes on", next.name())
+        }
     }
 }
 
@@ -280,5 +427,62 @@ mod tests {
             TalkStep::Over(why) => assert_eq!(why, "each has spoken twice"),
             TalkStep::Next { .. } => panic!("expected talk to end after TALK_ROUNDS rounds"),
         }
+    }
+
+    #[test]
+    fn talk_survives_restart_at_every_step_without_auto_starting() {
+        let claude = Agent::from_name("claude").unwrap();
+        let codex = Agent::from_name("codex").unwrap();
+
+        // 1. Mid-turn (was_running = true), with an owner interjection already queued.
+        let mut talk = Talk::start(vec![claude, codex], 1);
+        talk.join("keep it minimal".into());
+        let saved = talk.to_kept(true);
+        assert_eq!((saved.at, saved.count, saved.limit, saved.was_running), (0, 1, 4, true));
+        assert_eq!(saved.said, vec!["keep it minimal".to_string()]);
+        let mut restored = Talk::from_kept(&saved).unwrap();
+        assert!(restored.paused && restored.was_running);
+        assert!(restored.paused_banner().contains("interrupted"));
+        let (speaker, prompt, owner_words, owner_spoke) = restored.prepare_resume().unwrap();
+        assert_eq!(speaker, claude);
+        assert!(owner_spoke && owner_words.as_deref() == Some("keep it minimal"));
+        assert!(prompt.contains("restarted") && prompt.contains("keep it minimal"));
+        restored.record_resumed_interrupted(7, owner_spoke);
+        assert_eq!(restored.count, 1, "re-running interrupted turn must not double-count");
+
+        // 2. Between turns with one AGREED pass preserved.
+        let mut talk2 = Talk::start(vec![claude, codex], 1);
+        talk2.passes = 1;
+        let saved2 = talk2.to_kept(false);
+        let mut restored2 = Talk::from_kept(&saved2).unwrap();
+        assert!(restored2.paused && !restored2.was_running);
+        assert!(restored2.paused_banner().contains("next: codex"));
+        let (next, _, _, spoke) = restored2.prepare_resume().unwrap();
+        assert_eq!(next, codex);
+        restored2.record_launched(9, spoke);
+        assert_eq!(restored2.count, 2);
+        match restored2.advance(&Status::Done, "AGREED") {
+            TalkStep::Over(why) => assert_eq!(why, "no one has more to add"),
+            TalkStep::Next { .. } => panic!("preserved pass should finish the talk on next AGREED"),
+        }
+
+        // 3. Restart at round limit: refuses without owner line, extends with owner line.
+        let mut at_limit = Talk::start(vec![claude, codex], 1);
+        at_limit.count = at_limit.limit;
+        let saved_limit = at_limit.to_kept(false);
+        let mut restored_limit = Talk::from_kept(&saved_limit).unwrap();
+        assert!(restored_limit.prepare_resume().is_err());
+        restored_limit.join("one more angle".into());
+        let (speaker, _, _, owner_spoke) = restored_limit.prepare_resume().unwrap();
+        assert_eq!(speaker, codex);
+        assert!(owner_spoke);
+
+        // 4. Invalid agent or out-of-range index fails cleanly.
+        let mut bad = saved2.clone();
+        bad.at = 99;
+        assert!(Talk::from_kept(&bad).is_err());
+        let mut bad_agent = saved2;
+        bad_agent.order = vec!["nonexistent".into(), "codex".into()];
+        assert!(Talk::from_kept(&bad_agent).is_err());
     }
 }

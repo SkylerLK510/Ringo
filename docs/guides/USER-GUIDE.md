@@ -271,6 +271,8 @@ Instead of asking each agent in turn and carrying the answers between them yours
   `/discuss` again goes on with it.
 - It costs a turn of each agent's a round, on that agent's own plan. The talk's last row counts its turns, time and
   tokens.
+- A talk is saved in `resume.json`: after a restart it opens paused (with an interrupted turn marked) and continues
+  only when you type `/discuss`, or ends when you type `/discuss stop`.
 - An agent of your own (`/agent`) takes part like any other.
 
 For one question and not a whole talk, name the agent to consult in your message:
@@ -336,6 +338,25 @@ Using two agents at once also uses both plans at once: `/usage` shows how much e
   says what was added.
 
 Copies need a git project.
+
+## Plan, build and fork
+
+Agree on a plan before changing files, or take a conversation in another direction without losing the first:
+
+| Command | What it does |
+|---|---|
+| `/plan TEXT` | run a read-only planning turn (may ask questions with choices); if a plan is open, revise it |
+| `/plan` | show the open plan and its state |
+| `/plan edit` | open the plan file in `$VISUAL` or `$EDITOR` |
+| `/plan build [@AGENT]` | approve the exact plan text shown on screen and build it in the current mode (`ringo check` decides done) |
+| `/plan drop` | put the open plan away |
+| `/fork N [edit]` | fork the conversation into a new sibling session through turn `N` (`edit`: stop before `N` and put its message in the input) |
+
+- Plans live in Ringo's state (scoped to the selected task when one is open), never in your project. Read mode refuses
+  `/plan build`, and building asks first if files named in the plan changed since it was written, or if it was approved before.
+- Forking keeps the first conversation intact for `ringo --resume` and never rolls back files (`/undo` goes back in
+  files). Session approvals, plan approvals, active talks, queued lines and copies waiting to be applied do not come
+  along. A plan comes along as a draft; a task's plan stays the task's, shared by every shell that selects it.
 
 ## Keep a task
 

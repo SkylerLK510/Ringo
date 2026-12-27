@@ -135,6 +135,11 @@ impl BgBus {
             || self.git_ops_in_flight > 0
     }
 
+    /// Whether a worker is out whose answer names a job of this conversation by its number.
+    pub(super) fn has_job_work(&self) -> bool {
+        self.verify_job_id.is_some() || self.quota_job_id.is_some() || self.git_ops_in_flight > 0
+    }
+
     pub(super) fn is_releasing(&self) -> bool {
         self.releasing
     }
