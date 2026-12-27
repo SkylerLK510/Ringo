@@ -491,7 +491,8 @@ impl Session {
                 idle_s,
                 ttl_s,
                 price,
-                previous_ended_badly: last.is_some_and(|j| matches!(j.status, Status::Failed(_) | Status::Cancelled)),
+                previous_ended_badly: last
+                    .is_some_and(|j| matches!(j.status, Status::Failed(_) | Status::Cancelled | Status::Lost(_))),
                 continuation: context_policy::is_continuation(prompt),
                 fresh_last_turn: last.is_some_and(|j| j.started_fresh),
             };
@@ -1173,6 +1174,13 @@ impl Session {
                                 parse::short(why, 300)
                             )
                         }
+                        (Status::Lost(why), true) => format!("{who}: (connection lost: {})", parse::short(why, 300)),
+                        (Status::Lost(why), false) => {
+                            format!(
+                                "{who} (connection lost: {}; what it said before it dropped): ",
+                                parse::short(why, 300)
+                            )
+                        }
                         (_, true) => format!("{who}: (stopped before it finished)"),
                         (_, false) => format!("{who} (stopped before it finished; what it said by then): "),
                     },
@@ -1303,6 +1311,11 @@ impl Session {
                     format!("{who} (failed: {why}; what it said before it ended): {form}\n")
                 }
                 Status::Failed(why) => format!("{who}: (failed: {why})\n"),
+                Status::Lost(why) if !reply.is_empty() => {
+                    let why = if full { why.clone() } else { cut(why, 300) };
+                    format!("{who} (connection lost: {why}; what it said before it dropped): {form}\n")
+                }
+                Status::Lost(why) => format!("{who}: (connection lost: {why})\n"),
                 _ if !reply.is_empty() => format!("{who} (stopped before it finished; what it said by then): {form}\n"),
                 _ => format!("{who}: (stopped before it finished)\n"),
             };
@@ -1650,6 +1663,7 @@ fn archive_line_index(omitted: &[&Job], ranges: &[(usize, usize)], budget: usize
         let status = match &j.status {
             Status::Failed(_) => " [failed]",
             Status::Cancelled => " [stopped]",
+            Status::Lost(_) => " [lost]",
             _ => "",
         };
         let who = match j.kind {

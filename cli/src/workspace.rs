@@ -317,8 +317,12 @@ pub fn discover() -> DiscoveryReport {
         .or_else(|_| std::env::var("SSH_CLIENT"))
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let ssh_hosts = std::env::var_os("RINGO_SSH_CONFIG")
-        .map(PathBuf::from)
+    let ssh_config_path = std::env::var_os("RINGO_SSH_CONFIG").map(PathBuf::from).or_else(|| {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|h| PathBuf::from(h).join(".ssh").join("config"))
+    });
+    let ssh_hosts = ssh_config_path
         .and_then(|p| fs::read_to_string(p).ok())
         .map(|text| parse_ssh_config(&text))
         .unwrap_or_default();
@@ -573,11 +577,10 @@ pub fn probe_target(target: &WorkspaceTarget) -> ProbeResult {
         TargetKind::Ssh {
             host, user, port, path, ..
         } => {
-            let who = user.as_deref().map(|u| format!("{u}@")).unwrap_or_default();
-            let p = port.map(|n| format!(":{n}")).unwrap_or_default();
+            let res = crate::runner::probe_ssh(&target.name, host, user.as_deref(), *port, path);
             ProbeResult {
-                reachable: None,
-                detail: format!("SSH target configured: {who}{host}{p} (dir: {path}); reachability unknown"),
+                reachable: Some(res.reached && res.folder_found),
+                detail: res.detail,
             }
         }
         TargetKind::Cloud { provider, endpoint, .. } => ProbeResult {
@@ -629,7 +632,7 @@ pub fn diff_body_preview(local_body: &str, remote_body: &str, max_lines: usize) 
 }
 
 /// Rejects empty values, leading `-` (CLI option injection), whitespace, and ASCII control characters.
-fn valid_remote_token(value: &str, label: &str) -> Result<(), String> {
+pub(crate) fn valid_remote_token(value: &str, label: &str) -> Result<(), String> {
     if value.is_empty() {
         return Err(format!("{label} cannot be empty"));
     }
@@ -642,6 +645,23 @@ fn valid_remote_token(value: &str, label: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// One-time ownership notice when attaching to a container without an explicit `-u` user.
+pub fn container_ownership_notice(target: &WorkspaceTarget) -> Option<String> {
+    match &target.kind {
+        TargetKind::Docker {
+            container, user: None, ..
+        } => Some(format!(
+            "note: container `{container}` has no explicit user set; files edited by agents inside it will be owned by the container's default user (set `user` on the target to match your host UID if needed)"
+        )),
+        TargetKind::Podman {
+            container, user: None, ..
+        } => Some(format!(
+            "note: podman container `{container}` has no explicit user set; files edited by agents inside it will be owned by the container's default user"
+        )),
+        _ => None,
+    }
 }
 
 /// Formatted dashboard for `/env` and `ringo env`.

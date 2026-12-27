@@ -37,6 +37,7 @@ pub mod record_select;
 pub mod registry;
 pub mod routing;
 pub mod rt;
+pub mod runner;
 pub mod schedules;
 pub mod secrets;
 pub mod session_evidence;
@@ -437,6 +438,8 @@ pub enum Status {
     Done,
     Failed(String),
     Cancelled,
+    /// Remote SSH transport dropped; remote work may still be running and is never auto-restarted.
+    Lost(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -500,6 +503,10 @@ pub struct Job {
     pub dir: PathBuf,
     pub worktree: Option<PathBuf>,
     pub base: Option<String>,
+    /// Captured remote process/group ID for container or SSH turns (used by `/kill` and reconnect checks).
+    pub remote_pgid: Arc<Mutex<Option<u32>>>,
+    /// Remote target label (e.g. `docker:dev`, `ssh:staging`) if this job ran on a non-local target.
+    pub remote_target: Option<String>,
     /// The commit `HEAD` pointed at when the job began (for copies and in-folder turns; used by `/commit`).
     pub head_then: Option<String>,
     pub applied: AppliedSet,
@@ -2357,8 +2364,98 @@ impl Session {
         self.trial_broker = Some(socket);
     }
 
+    /// Returns a [`runner::Runner`] bound to the active workspace target (local, container, or SSH).
+    pub fn runner(&self) -> runner::Runner {
+        runner::Runner::from_workspace(&self.repo, self.workspace.as_ref())
+    }
+
+    /// True when the active `/env use` workspace is a non-local target (Docker, Podman, SSH, or Cloud).
+    pub fn is_remote(&self) -> bool {
+        self.workspace
+            .as_ref()
+            .is_some_and(|w| !matches!(w.kind, workspace::TargetKind::Local { .. }))
+    }
+
+    /// Name of the active non-local target (e.g. `staging`), or `None` when running locally.
+    pub fn active_target_name(&self) -> Option<String> {
+        self.workspace
+            .as_ref()
+            .filter(|w| !matches!(w.kind, workspace::TargetKind::Local { .. }))
+            .map(|w| w.name.clone())
+    }
+
+    /// Compact display label for the active non-local target (e.g. `ssh:staging`, `docker:dev`), or `None` locally.
+    pub fn active_target_label(&self) -> Option<String> {
+        self.is_remote().then(|| self.runner().target().label())
+    }
+
+    /// Handles `/env` commands, switching targets cleanly: clears per-target agent thread IDs, drops the warm pool,
+    /// rebinds the snapshot store (`RemoteGitSnapshotStore` on remote git repos, disabled on remote non-git folders),
+    /// and emits a one-time ownership notice when attaching to a container without an explicit user.
+    pub fn switch_workspace(&mut self, args: &str) -> Result<String, String> {
+        let prev = self.workspace.clone();
+        let state = self.state().to_path_buf();
+        let repo = self.repo.clone();
+        let mut out = workspace::handle_command(args, &state, &repo, &mut self.workspace)?;
+        if self.workspace != prev {
+            self.threads.clear();
+            self.thread_models.clear();
+            self.warm.shutdown_all();
+            if self.is_remote() {
+                let (store, is_git) = snapshot::open_remote_snapshot_store(self.runner(), &self.repo);
+                self.snapshot_store = store;
+                self.git = is_git;
+                if let Some(ws) = &self.workspace
+                    && let Some(notice) = workspace::container_ownership_notice(ws)
+                {
+                    out.push('\n');
+                    out.push_str(&format!("  {notice}"));
+                }
+            } else {
+                let git_index = git(&self.repo, &["rev-parse", "--git-path", "index"]).ok().map(|p| {
+                    let path = PathBuf::from(p);
+                    if path.is_absolute() { path } else { self.repo.join(path) }
+                });
+                self.git = git_index.is_some();
+                self.snapshot_store = snapshot::open_snapshot_store(&self.root, &self.repo, &self.home, git_index);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Checks whether a remote turn whose SSH connection dropped (`Status::Lost`) is still running on the remote host.
+    pub fn check_lost_turn(&self, id: usize) -> Result<String, String> {
+        let job = self.job(id)?;
+        if !matches!(job.status, Status::Lost(_)) {
+            return Err(format!("#{id} is not a lost remote turn"));
+        }
+        let pgid = *job.remote_pgid.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pgid) = pgid else {
+            return Ok(format!(
+                "#{id} has no recorded remote process ID (the connection dropped before startup completed)"
+            ));
+        };
+        let alive = self.runner().is_remote_pgid_alive(pgid)?;
+        if alive {
+            Ok(format!(
+                "#{id} (remote pgid {pgid}) is still running on {}; use `/kill {id}` to stop it",
+                job.remote_target.as_deref().unwrap_or("remote target")
+            ))
+        } else {
+            Ok(format!(
+                "#{id} (remote pgid {pgid}) has already exited on {}",
+                job.remote_target.as_deref().unwrap_or("remote target")
+            ))
+        }
+    }
+
     pub fn installed(&self, agent: Agent) -> bool {
-        installed(&self.program(agent))
+        let prog = self.program(agent);
+        if self.is_remote() {
+            self.runner().command_exists(&prog.to_string_lossy())
+        } else {
+            installed(&prog)
+        }
     }
 
     /// The agent turn running in the owner's folder, if one is: one at a time, since it may edit the folder and
@@ -2848,7 +2945,7 @@ impl Session {
                 };
                 let status = match &j.status {
                     Status::Done => KeptStatus::Done,
-                    Status::Failed(msg) => KeptStatus::Failed(msg.clone()),
+                    Status::Failed(msg) | Status::Lost(msg) => KeptStatus::Failed(msg.clone()),
                     Status::Cancelled | Status::Running => KeptStatus::Cancelled,
                 };
                 let so_far = (j.so_far.total() > 0).then_some([
@@ -3168,7 +3265,8 @@ impl Session {
             idle_s,
             ttl_s,
             price,
-            previous_ended_badly: last.is_some_and(|j| matches!(j.status, Status::Failed(_) | Status::Cancelled)),
+            previous_ended_badly: last
+                .is_some_and(|j| matches!(j.status, Status::Failed(_) | Status::Cancelled | Status::Lost(_))),
             continuation: false,
             fresh_last_turn: last.is_some_and(|j| j.started_fresh),
         };
@@ -3835,6 +3933,8 @@ impl Session {
             dir,
             worktree: None,
             base: None,
+            remote_pgid: Arc::new(Mutex::new(None)),
+            remote_target: self.active_target_label(),
             head_then: None,
             applied: AppliedSet::default(),
             restored: false,
@@ -4017,6 +4117,12 @@ impl Session {
             return Err(billing::NOT_SENT.into());
         }
         let key = billing::for_turn(&self.root, agent)?;
+        if self.is_remote() && key.is_some() {
+            return Err(
+                "API-key billing is disabled on remote targets (Ringo never copies keys or tokens to containers or SSH hosts); sign into the agent on the remote target or turn off API-key billing"
+                    .into(),
+            );
+        }
         if let Some(model) = model
             && let Some(problem) = routing::model_problem(agent, model)
         {
@@ -4183,9 +4289,16 @@ impl Session {
         }
         let cwd = if copy {
             // The copy starts from the folder as it is now, uncommitted changes included, so its change applies
-            // back onto it.
-            let wt = dir.join("wt");
-            let head = git(&self.repo, &["rev-parse", "--verify", "-q", "HEAD"]).ok();
+            // back onto it. On remote targets, place the worktree under remote `/tmp/ringo-wt-*` (host paths do not exist there).
+            let wt = if self.is_remote() {
+                PathBuf::from(format!("/tmp/ringo-wt-{}-{id}", std::process::id()))
+            } else {
+                dir.join("wt")
+            };
+            let head = self
+                .snapshot_store
+                .run_git(&["rev-parse", "--verify", "-q", "HEAD"])
+                .ok();
             let base = self
                 .snapshot(&dir.join("index"))
                 .and_then(|tree| {
@@ -4196,11 +4309,9 @@ impl Session {
                     )
                 })
                 .and_then(|base| {
-                    git(
-                        &self.repo,
-                        &["worktree", "add", "--detach", &wt.to_string_lossy(), &base],
-                    )
-                    .map(|_| base)
+                    self.snapshot_store
+                        .run_git(&["worktree", "add", "--detach", &wt.to_string_lossy(), &base])
+                        .map(|_| base)
                 });
             let base = match base {
                 Ok(base) => base,
@@ -4221,7 +4332,10 @@ impl Session {
                 // Kept for /undo; a turn whose before cannot be taken still runs, without an undo. Taken anew even
                 // right behind another turn: an /undo or an edit of yours in between belongs to neither.
                 if self.git {
-                    self.jobs[id - 1].head_then = git(&self.repo, &["rev-parse", "--verify", "-q", "HEAD"]).ok();
+                    self.jobs[id - 1].head_then = self
+                        .snapshot_store
+                        .run_git(&["rev-parse", "--verify", "-q", "HEAD"])
+                        .ok();
                 }
                 match self.snapshot(&dir.join("index")) {
                     Ok(tree) => self.jobs[id - 1].before = Some(tree),
@@ -4231,10 +4345,13 @@ impl Session {
             if let Some(from) = followup_from {
                 self.jobs[id - 1].push_log(format!("continuing #{from} in its copy (/show {id}: where)"));
             }
-            followup_wt
-                .clone()
-                .or_else(|| self.copy_of(id))
-                .unwrap_or_else(|| self.repo.clone())
+            followup_wt.clone().or_else(|| self.copy_of(id)).unwrap_or_else(|| {
+                if self.is_remote() {
+                    PathBuf::from(self.runner().target().root_str())
+                } else {
+                    self.repo.clone()
+                }
+            })
         };
         let mut resume = if write {
             going_on
@@ -4255,9 +4372,13 @@ impl Session {
             true => Some(prompt),
             false => owner_words.as_deref().or(retry_names.as_deref()),
         };
-        let mut servers = match line.filter(|l| l.trim() != "/compact" && self.mode != Mode::Read) {
-            Some(line) => mcp_list::for_turn(&self.root, &self.repo, &self.paused_connectors, agent, line),
-            None => Vec::new(),
+        let mut servers = if self.is_remote() {
+            Vec::new()
+        } else {
+            match line.filter(|l| l.trim() != "/compact" && self.mode != Mode::Read) {
+                Some(line) => mcp_list::for_turn(&self.root, &self.repo, &self.paused_connectors, agent, line),
+                None => Vec::new(),
+            }
         };
         if !matches!(spec.adapter, Adapter::Claude | Adapter::Codex | Adapter::Acp) {
             for (server, _) in servers.drain(..) {
@@ -4592,7 +4713,8 @@ impl Session {
         // configuration, and the task grant and usage log it is bound to are this turn's.
         // One that bills a key stays cold: its `--max-budget-usd` is for what one process spends, and no process that
         // holds the key is to outlive its turn.
-        let warm_eligible = !write
+        let warm_eligible = !self.is_remote()
+            && !write
             && key.is_none()
             && !broker_active
             && !self.jobs[id - 1].can_ask
@@ -4628,7 +4750,20 @@ impl Session {
             if !write && let Some(note) = self.warm.recycle(agent, "this turn runs in its own process") {
                 self.jobs[id - 1].push_log(note);
             }
-            self.spawn(id, cmd, parser, input, None)
+            let spawn_cmd = if self.is_remote() {
+                let spec = runner::CommandSpec::from_std_command(&cmd, Some(cwd.to_string_lossy().into_owned()), true);
+                match self.runner().build_command(&spec, true) {
+                    Ok(wrapped) => wrapped,
+                    Err(why) => {
+                        self.roll_back_turn(id, agent, heard, untold);
+                        self.end(id, Status::Failed(why.clone()));
+                        return Err(why);
+                    }
+                }
+            } else {
+                cmd
+            };
+            self.spawn(id, spawn_cmd, parser, input, None)
         };
         if let Err(e) = launched {
             // the agent never got this turn's handoff, so its next turn is told those turns again
@@ -5089,6 +5224,8 @@ impl Session {
         let (tx, cancel, pid) = (self.tx.clone(), self.jobs[id - 1].cancel.clone(), child.id());
         let gate = self.jobs[id - 1].gate.clone();
         let watch = self.jobs[id - 1].retry.clone();
+        let remote_pgid = self.jobs[id - 1].remote_pgid.clone();
+        let is_remote_ssh = self.runner().target().is_ssh();
         if style == Style::Acp {
             watch.lock().unwrap_or_else(|e| e.into_inner()).since = Some(Instant::now());
         }
@@ -5160,9 +5297,19 @@ impl Session {
                     frames = frames.lossy(); // free text speaks no protocol: still capped, never refused for its bytes
                 }
                 let mut violated = false;
+                let mut pgid_seen = false;
                 while let Some(frame) = frames.next_frame() {
                     match frame {
-                        framing::Frame::Line { text, .. } if !violated => handle(text.trim_end(), &mut parser),
+                        framing::Frame::Line { text, .. } if !violated => {
+                            let trimmed = text.trim_end();
+                            if !pgid_seen && let Some(pgid) = runner::parse_pgid_line(trimmed) {
+                                pgid_seen = true;
+                                *remote_pgid.lock().unwrap_or_else(|e| e.into_inner()) = Some(pgid);
+                                continue;
+                            }
+                            pgid_seen = true;
+                            handle(trimmed, &mut parser);
+                        }
                         framing::Frame::Line { .. } => {}
                         framing::Frame::Oversized { bytes } if !violated => {
                             violated = true;
@@ -5263,8 +5410,18 @@ impl Session {
             });
             let result = parser.finish();
             let result_valid = result.is_ok();
+            let ssh_dropped = is_remote_ssh && !cancelled && exit.as_ref().ok().and_then(|c| c.code()) == Some(255);
             let status = if cancelled {
                 Status::Cancelled
+            } else if ssh_dropped {
+                let pgid_note = remote_pgid
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .map(|p| format!(" (remote pgid {p})"))
+                    .unwrap_or_default();
+                Status::Lost(format!(
+                    "SSH connection dropped (exit 255){pgid_note}; remote work may still be running and was not auto-restarted"
+                ))
             } else if let Some(reason) = stalled {
                 Status::Failed(reason)
             } else if let Err(reason) = result {
@@ -5983,6 +6140,7 @@ impl Session {
             Status::Failed(_) => "failed",
             Status::Cancelled => "stopped",
             Status::Running => "running",
+            Status::Lost(_) => "lost",
         }
         .to_string();
         let lane = match job.lane {
@@ -7504,6 +7662,22 @@ impl Session {
             broker.cancel();
         }
         let job = self.job(id)?;
+        let remote_pgid = *job.remote_pgid.lock().unwrap_or_else(|e| e.into_inner());
+        let is_lost = matches!(job.status, Status::Lost(_));
+        let is_ringo = matches!(job.kind, Kind::Ringo { .. });
+        if is_lost {
+            if let Some(pgid) = remote_pgid {
+                let confirmed = self.runner().kill_remote_pgid(pgid, Duration::from_secs(3))?;
+                let note = if confirmed {
+                    format!("confirmed remote pgid {pgid} stopped")
+                } else {
+                    format!("warning: remote pgid {pgid} still responded after SIGKILL")
+                };
+                self.jobs[id - 1].push_log(note);
+                return Ok(());
+            }
+            return Err(format!("#{id} has no recorded remote process ID to stop"));
+        }
         let pid = job
             .pid
             .filter(|_| job.running())
@@ -7518,7 +7692,21 @@ impl Session {
             self.jobs[id - 1].asks.clear();
             return Ok(());
         }
-        stop_group(pid, Duration::from_secs(3), matches!(job.kind, Kind::Ringo { .. }));
+        if let Some(pgid) = remote_pgid
+            && self.is_remote()
+        {
+            let runner = self.runner();
+            match runner.kill_remote_pgid(pgid, Duration::from_secs(3)) {
+                Ok(true) => self.jobs[id - 1].push_log(format!("confirmed remote pgid {pgid} stopped")),
+                Ok(false) => self.jobs[id - 1].push_log(format!(
+                    "warning: remote pgid {pgid} may still be running after SIGKILL"
+                )),
+                Err(e) => {
+                    self.jobs[id - 1].push_log(format!("warning: could not verify remote pgid {pgid} stopped: {e}"))
+                }
+            }
+        }
+        stop_group(pid, Duration::from_secs(3), is_ringo);
         Ok(())
     }
 

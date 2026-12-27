@@ -101,9 +101,22 @@ Dev server files, a language-server bridge, a preview browser and voice were in 
 
 ## What I will check
 
-- [ ] No login, token or key goes to the other machine
-- [ ] A lost line never means a turn that runs twice, or one shown as stopped that still runs
-- [ ] The place is always on screen, and no edit can land in the wrong one
-- [ ] The host key check is on everywhere
-- [ ] 6.1 changes no behaviour, and is a pull request of its own
-- [ ] No port is opened
+- [x] No login, token or key goes to the other machine
+- [x] A lost line never means a turn that runs twice, or one shown as stopped that still runs
+- [x] The place is always on screen, and no edit can land in the wrong one
+- [x] The host key check is on everywhere
+- [x] 6.1 changes no behaviour, and is a pull request of its own
+- [x] No port is opened
+
+## Implementation notes (Parts 6.1–6.4)
+
+Parts 6.1–6.4 are implemented across `cli/src/runner.rs`, `cli/src/workspace.rs`, `cli/src/snapshot.rs`, `cli/src/outside.rs`, `cli/src/verify_gate.rs`, `cli/src/agent_command.rs`, `cli/src/lib.rs`, and `cli/src/tui.rs` with the following architectural fixes resolved:
+
+1. **No host-path system prompt files on remote targets**: Claude turns on container/SSH targets inline assembled instructions via `--append-system-prompt` instead of `--append-system-prompt-file <host-path>` and skip local `rebuilds_prompt` binary probing.
+2. **No host API keys, MCP servers, or local-only hooks/adapters on remote targets**: API-key billing (`billing::for_turn`), Codex `account/login/start`, Claude `key.give`, local `mcp_list`, `ringo_ctx`, `ringo_tools`, `compaction_hooks`, peer asks, `do`, `WarmPool`, and local-only adapters (`Local`/`Agy`/`Acp`) are disabled or refused on remote targets; `native_strict` refuses remote turns rather than silently running without strict mode.
+3. **Explicit env allowlist & zero shell interpolation**: `Runner` forwards only non-secret allowlisted env vars (`TERM`, `NO_COLOR`, `CLICOLOR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `COLORTERM`). Container commands execute directly or via `sh -c 'echo "__RINGO_PGID__$$"; exec "$@"' -- <prog> <args...>`; SSH commands use POSIX single-quote escaping with strict host-key checking intact and reject leading `-` tokens.
+4. **Remote `/undo` & stdin patch piping**: `SnapshotStore::run_git_with_stdin` and `RemoteGitSnapshotStore` run remote git snapshots via a temporary remote index and pipe undo patches over stdin (`git apply --check -` / `git apply -`). Non-git remote folders cleanly disable `/undo`.
+5. **Per-target conversation & warm-pool isolation**: `Session::switch_workspace` clears `threads`, `thread_models`, and shuts down `WarmPool` whenever the active target changes, rebinds `snapshot_store`, and surfaces a one-time ownership notice for containers without an explicit user.
+6. **SSH drop handling & verified remote kill**: SSH exit 255 maps to `Status::Lost` (never auto-restarted) with remote PGID tracking (`Session::check_lost_turn`) and verified `TERM` -> grace -> `KILL` -> `kill -0` cleanup in `Runner::kill_remote_pgid`.
+7. **Target visibility & queue safety**: The TUI header always shows the active non-local target (`[ssh:<name>]` / `[docker:<name>]`), queued lines are stamped with the active target and held for explicit `y`/`n` confirmation if the target changes before dispatch, `~/.ssh/config` is used as the fallback for SSH discovery, and `VerificationGate::evaluate_remote` runs project checks on the remote target with a local target-tagged receipt.
+
