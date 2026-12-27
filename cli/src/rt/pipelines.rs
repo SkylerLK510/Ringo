@@ -430,11 +430,7 @@ fn find_closing_fence(value: &str, from: usize, marker: u8, min_len: usize) -> O
         let indent = line.iter().take_while(|&&b| b == b' ' || b == b'\t').count();
         if indent <= 3 {
             let count = line[indent..].iter().take_while(|&&b| b == marker).count();
-            if count >= min_len
-                && line[indent + count..]
-                    .iter()
-                    .all(|&b| b == b' ' || b == b'\t')
-            {
+            if count >= min_len && line[indent + count..].iter().all(|&b| b == b' ' || b == b'\t') {
                 return Some((pos, line_end));
             }
         }

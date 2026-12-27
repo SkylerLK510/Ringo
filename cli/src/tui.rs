@@ -6509,7 +6509,6 @@ impl App {
     /// The entry a row of the fitted conversation is in, and which of its rows it is (a row past the end: past the
     /// last entry).
     fn place(&self, row: usize) -> (usize, usize) {
-        debug_assert_eq!(self.fitted_ends.len(), self.fitted.len());
         let i = self.fitted_ends.partition_point(|&end| end <= row);
         if i < self.fitted.len() {
             let start = if i == 0 { 0 } else { self.fitted_ends[i - 1] };
@@ -6523,7 +6522,6 @@ impl App {
     /// The row of the fitted conversation that a row of an entry is now; a row its entry no longer has (fitted
     /// again, it came out shorter) is its last.
     fn row_of(&self, (entry, row): (usize, usize)) -> usize {
-        debug_assert_eq!(self.fitted_ends.len(), self.fitted.len());
         let before = if entry == 0 {
             0
         } else {
@@ -7038,7 +7036,12 @@ impl App {
         self.panel_with_cache(width, height, self.cache_line().as_ref())
     }
 
-    fn panel_with_cache(&self, width: usize, height: usize, cache_line: Option<&(String, Style)>) -> Vec<Line<'static>> {
+    fn panel_with_cache(
+        &self,
+        width: usize,
+        height: usize,
+        cache_line: Option<&(String, Style)>,
+    ) -> Vec<Line<'static>> {
         let t = &self.theme;
         let head = |text: &str| Line::styled(text.to_string(), t.focus.add_modifier(Modifier::BOLD));
         let fit = |text: &str| one_row(text, width);
@@ -7373,11 +7376,7 @@ impl App {
                 ..side
             };
             f.render_widget(
-                Paragraph::new(self.panel_with_cache(
-                    side.width as usize,
-                    side.height as usize,
-                    cache_line.as_ref(),
-                )),
+                Paragraph::new(self.panel_with_cache(side.width as usize, side.height as usize, cache_line.as_ref())),
                 side,
             );
             (view, Some(bar.x))

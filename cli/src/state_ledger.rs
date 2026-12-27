@@ -450,11 +450,8 @@ impl StateLedger {
     /// Records quotes of one reply, each once.
     pub fn record_agent_statements(&mut self, turn: u32, quotes: &[&str]) -> io::Result<()> {
         let _guard = self.lock_for_write()?;
-        let mut seen: std::collections::HashSet<&str> = self
-            .agent_statements
-            .iter()
-            .map(|(old, _)| old.as_str())
-            .collect();
+        let mut seen: std::collections::HashSet<&str> =
+            self.agent_statements.iter().map(|(old, _)| old.as_str()).collect();
         let mut batch = Vec::new();
         for &quote in quotes {
             if seen.insert(quote) {

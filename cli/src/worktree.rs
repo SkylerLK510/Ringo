@@ -383,11 +383,7 @@ impl WorktreeManager {
                 Ok(value
                     .get("trusted_checks")
                     .and_then(|v| v.as_array())
-                    .map(|ids| {
-                        ids.iter()
-                            .filter_map(|item| item.as_str().map(String::from))
-                            .collect()
-                    })
+                    .map(|ids| ids.iter().filter_map(|item| item.as_str().map(String::from)).collect())
                     .unwrap_or_default())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),

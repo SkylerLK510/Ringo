@@ -455,10 +455,9 @@ impl Decoder<'_> {
     pub fn loads_bytes(&self, data: &[u8]) -> std::result::Result<Value, JsonFail> {
         let s = decode_bytes(data).map_err(JsonFail::Raised)?;
         self.decode_str(&s).map_err(|e| match e {
-            JsonFail::Decode { msg, pos } => JsonFail::Raised(Error::new(
-                Exc::JsonDecode,
-                decode_error_text(msg, s.chars(), pos),
-            )),
+            JsonFail::Decode { msg, pos } => {
+                JsonFail::Raised(Error::new(Exc::JsonDecode, decode_error_text(msg, s.chars(), pos)))
+            }
             other => other,
         })
     }
@@ -533,9 +532,7 @@ impl Decoder<'_> {
                     b'n' if b[idx..].starts_with(b"null") => (Value::Null, idx + 4),
                     b't' if b[idx..].starts_with(b"true") => (Value::Bool(true), idx + 4),
                     b'f' if b[idx..].starts_with(b"false") => (Value::Bool(false), idx + 5),
-                    b'N' if b[idx..].starts_with(b"NaN") => {
-                        (self.constant(stack.len() + hook_room, "NaN")?, idx + 3)
-                    }
+                    b'N' if b[idx..].starts_with(b"NaN") => (self.constant(stack.len() + hook_room, "NaN")?, idx + 3),
                     b'I' if b[idx..].starts_with(b"Infinity") => {
                         (self.constant(stack.len() + hook_room, "Infinity")?, idx + 8)
                     }
@@ -984,7 +981,11 @@ fn hex4_bytes(b: &[u8], at: usize) -> Option<u32> {
     })
 }
 
-fn scanstring_str(text: &str, mut end: usize, lone: &mut Option<Lone>) -> std::result::Result<(String, usize), JsonFail> {
+fn scanstring_str(
+    text: &str,
+    mut end: usize,
+    lone: &mut Option<Lone>,
+) -> std::result::Result<(String, usize), JsonFail> {
     let b = text.as_bytes();
     let (n, begin) = (b.len(), end - 1);
     let mut out = String::new();

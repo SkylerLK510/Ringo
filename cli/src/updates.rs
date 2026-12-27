@@ -235,7 +235,12 @@ fn save(state: &Path, memo: &serde_json::Value) {
 /// The program's version, from `--version` only when the program changed since the last check: a new path
 /// (Homebrew and Claude keep each version in a folder of its own) or a new modification time (an install over it).
 /// Otherwise the last answer in `memo` stands, and no process starts.
-fn probe_version_of(memo: &serde_json::Value, name: &str, path: &Path, state_dir: &Path) -> (Option<String>, Option<String>) {
+fn probe_version_of(
+    memo: &serde_json::Value,
+    name: &str,
+    path: &Path,
+    state_dir: &Path,
+) -> (Option<String>, Option<String>) {
     let stamp = fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
@@ -244,9 +249,7 @@ fn probe_version_of(memo: &serde_json::Value, name: &str, path: &Path, state_dir
     let known = memo["installed"][name]
         .as_str()
         .filter(|_| stamp.is_some() && memo["stamp"][name].as_str() == stamp.as_deref());
-    let have = known
-        .map(str::to_string)
-        .or_else(|| installed_version(path, state_dir));
+    let have = known.map(str::to_string).or_else(|| installed_version(path, state_dir));
     (stamp, have)
 }
 
@@ -353,10 +356,7 @@ pub fn check_fresh(agents: &[Agent], state: &Path, force: bool) -> (Vec<String>,
                 s.spawn(move || (feed_ref.to_string(), fetch_version(feed_ref)))
             })
             .collect();
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok())
-            .collect()
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
     });
     for (feed, res) in &fetched_feeds {
         if let Some(out) = res {
@@ -417,21 +417,24 @@ pub fn agent_statuses(agents: &[Agent], state: &Path, force: bool) -> Vec<AgentU
             .map(|&agent| {
                 let memo_ref = &memo;
                 let state_dir_ref = &state_dir;
-                (agent.name().to_string(), s.spawn(move || {
-                    let name = agent.name().to_string();
-                    let Some(path) = locate(&agent.spec().program) else {
-                        return (name, None);
-                    };
-                    let (stamp, current) = probe_version_of(memo_ref, &name, &path, state_dir_ref);
-                    let method = install_method(agent, &path).to_string();
-                    let src = source(agent, &path);
-                    (name, Some((path, stamp, current, method, src)))
-                }))
+                (
+                    agent.name().to_string(),
+                    s.spawn(move || {
+                        let name = agent.name().to_string();
+                        let Some(path) = locate(&agent.spec().program) else {
+                            return (name, None);
+                        };
+                        let (stamp, current) = probe_version_of(memo_ref, &name, &path, state_dir_ref);
+                        let method = install_method(agent, &path).to_string();
+                        let src = source(agent, &path);
+                        (name, Some((path, stamp, current, method, src)))
+                    }),
+                )
             })
             .collect();
         handles
             .into_iter()
-            .map(|(name, h)| h.join().unwrap_or_else(|_| (name, None)))
+            .map(|(name, h)| h.join().unwrap_or((name, None)))
             .collect()
     });
     let stale_feeds: BTreeSet<String> = if releases {
@@ -458,10 +461,7 @@ pub fn agent_statuses(agents: &[Agent], state: &Path, force: bool) -> Vec<AgentU
                 s.spawn(move || (feed_ref.to_string(), fetch_version(feed_ref)))
             })
             .collect();
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok())
-            .collect()
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
     });
     for (feed, res) in &fetched_feeds {
         if let Some(v) = res {
@@ -1009,10 +1009,7 @@ fn tar_verbose_member_name(line: &str) -> Option<&str> {
         count += 1;
     }
     // GNU tar: perms owner/group size YYYY-MM-DD HH:MM name (5 fields before name)
-    if count >= 5
-        && tokens[2].0.bytes().all(|b| b.is_ascii_digit())
-        && is_iso_date(tokens[3].0)
-        && is_hhmm(tokens[4].0)
+    if count >= 5 && tokens[2].0.bytes().all(|b| b.is_ascii_digit()) && is_iso_date(tokens[3].0) && is_hhmm(tokens[4].0)
     {
         return line[tokens[4].1..].strip_prefix(' ').filter(|n| !n.is_empty());
     }

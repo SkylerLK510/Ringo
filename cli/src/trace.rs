@@ -715,26 +715,13 @@ impl AuditSummary {
 #[derive(Clone, Debug)]
 struct TraceTailCache {
     len: u64,
-    modified: Option<std::time::SystemTime>,
-    dev: u64,
-    ino: u64,
     line_count: usize,
     prev_hash: String,
-    ends_with_newline: bool,
+    /// Trailing bytes of the last written span (contains `span_hash` + `\n`), verified on disk in O(1).
+    tail_bytes: Vec<u8>,
 }
 
-fn file_dev_ino(meta: &fs::Metadata) -> (u64, u64) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        (0, 0)
-    }
-}
+const TAIL_VERIFY_BYTES: usize = 128;
 
 #[derive(Clone, Debug)]
 pub struct TraceChain {
@@ -757,11 +744,24 @@ impl TraceChain {
         let Ok(file) = fs::File::open(path) else {
             return Vec::new();
         };
-        BufReader::new(file)
-            .lines()
-            .map_while(Result::ok)
-            .filter_map(|l| serde_json::from_str::<TraceSpan>(&l).ok())
-            .collect()
+        let mut reader = BufReader::new(file);
+        let mut buf = Vec::new();
+        let mut out = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    let trimmed = line.strip_suffix('\n').unwrap_or(&line);
+                    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+                    if let Ok(span) = serde_json::from_str::<TraceSpan>(trimmed) {
+                        out.push(span);
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn compute_hash(span: &TraceSpan) -> String {
@@ -971,47 +971,39 @@ impl TraceChain {
             .append(true)
             .open(&self.path)?;
         f.lock()?;
-        let meta = f.metadata()?;
-        let current_len = meta.len();
-        let current_modified = meta.modified().ok();
-        let (current_dev, current_ino) = file_dev_ino(&meta);
+        let current_len = f.metadata()?.len();
         let cached = match &self.tail {
-            Some(c)
-                if c.ends_with_newline
-                    && current_len == c.len
-                    && current_dev == c.dev
-                    && current_ino == c.ino
-                    && c.modified.is_some()
-                    && current_modified == c.modified =>
-            {
-                Some((c.line_count, c.prev_hash.clone()))
-            }
-            Some(c)
-                if c.ends_with_newline
-                    && current_len > c.len
-                    && current_dev == c.dev
-                    && current_ino == c.ino =>
-            {
-                let mut delta_bytes = Vec::new();
-                f.seek(SeekFrom::Start(c.len))?;
-                f.read_to_end(&mut delta_bytes)?;
-                if delta_bytes.ends_with(b"\n")
-                    && let Ok(delta) = std::str::from_utf8(&delta_bytes)
-                {
-                    let mut count = c.line_count;
-                    let mut last_line = None;
-                    for l in delta.lines().filter(|l| !l.trim().is_empty()) {
-                        count += 1;
-                        last_line = Some(l);
-                    }
-                    match last_line {
-                        Some(l) => serde_json::from_str::<TraceSpan>(l)
-                            .ok()
-                            .map(|s| (count, s.span_hash)),
-                        None => Some((count, c.prev_hash.clone())),
+            Some(c) if !c.tail_bytes.is_empty() && current_len >= c.len && c.len >= c.tail_bytes.len() as u64 => {
+                let verify_start = c.len - c.tail_bytes.len() as u64;
+                f.seek(SeekFrom::Start(verify_start))?;
+                if current_len == c.len {
+                    let mut check = vec![0u8; c.tail_bytes.len()];
+                    if f.read_exact(&mut check).is_ok() && check == c.tail_bytes {
+                        Some((c.line_count, c.prev_hash.clone()))
+                    } else {
+                        None
                     }
                 } else {
-                    None
+                    let mut buf = Vec::new();
+                    f.read_to_end(&mut buf)?;
+                    if buf.starts_with(&c.tail_bytes)
+                        && let delta_bytes = &buf[c.tail_bytes.len()..]
+                        && delta_bytes.ends_with(b"\n")
+                        && let Ok(delta) = std::str::from_utf8(delta_bytes)
+                    {
+                        let mut count = c.line_count;
+                        let mut last_line = None;
+                        for l in delta.lines().filter(|l| !l.trim().is_empty()) {
+                            count += 1;
+                            last_line = Some(l);
+                        }
+                        match last_line {
+                            Some(l) => serde_json::from_str::<TraceSpan>(l).ok().map(|s| (count, s.span_hash)),
+                            None => Some((count, c.prev_hash.clone())),
+                        }
+                    } else {
+                        None
+                    }
                 }
             }
             _ => None,
@@ -1071,16 +1063,12 @@ impl TraceChain {
             let _ = f.unlock();
             return Err(err);
         }
-        let after_meta = f.metadata().ok();
-        let (after_dev, after_ino) = after_meta.as_ref().map_or((current_dev, current_ino), file_dev_ino);
+        let tail_start = bytes.len().saturating_sub(TAIL_VERIFY_BYTES);
         self.tail = Some(TraceTailCache {
             len: current_len + bytes.len() as u64,
-            modified: after_meta.as_ref().and_then(|m| m.modified().ok()),
-            dev: after_dev,
-            ino: after_ino,
             line_count: line_count + 1,
             prev_hash: span.span_hash.clone(),
-            ends_with_newline: bytes.ends_with(b"\n"),
+            tail_bytes: bytes[tail_start..].to_vec(),
         });
         f.unlock()?;
         Ok(span)

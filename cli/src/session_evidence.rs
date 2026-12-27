@@ -693,12 +693,7 @@ fn handle_search(store: &SessionEvidenceStore, args: &Value) -> Result<String, S
 
 fn handle_ledger_read(session_dir: &Path) -> Result<String, String> {
     let ledger = crate::state_ledger::StateLedger::load(session_dir);
-    let brief = ledger.render_epoch_brief(
-        0,
-        SessionEvidenceStore::open(session_dir).count_entries(),
-        None,
-        true,
-    );
+    let brief = ledger.render_epoch_brief(0, SessionEvidenceStore::open(session_dir).count_entries(), None, true);
     Ok(brief.xml)
 }
 

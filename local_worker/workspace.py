@@ -113,6 +113,8 @@ class SnapshotWorkspace(Workspace):
                 prev_digest = seen.get(norm_key)
                 if prev_digest is not None and prev_digest != item.digest:
                     raise WorkspaceError(f"stale preimage for {item.path}")
+                if target.exists() and digest_bytes(target.read_bytes()) != item.digest:
+                    raise WorkspaceError(f"stale preimage for {item.path}")
                 seen[norm_key] = item.digest
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(encoded)
