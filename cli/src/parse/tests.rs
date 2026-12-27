@@ -1588,7 +1588,11 @@ fn a_pipeline_says_the_cost_of_a_call_only_when_it_bills_a_key() {
         "null",
     ] {
         let notes = call("claude-api", unknown);
-        assert_eq!(notes.iter().filter(|n| matches!(n, Note::Uncounted)).count(), 1, "{unknown}");
+        assert_eq!(
+            notes.iter().filter(|n| matches!(n, Note::Uncounted)).count(),
+            1,
+            "{unknown}"
+        );
     }
 }
 
