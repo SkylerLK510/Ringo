@@ -18,8 +18,8 @@ pub use acp::{
     cancel_lines as acp_cancel, initialize_line as acp_initialize, permission_answer as acp_permission_answer,
 };
 pub use types::{
-    CODEX_LOGIN_ID, FAILED, Note, Permission, RESUME_GONE, ReasoningScope, STARTED, STEER_ID, StepKind, StepMeta,
-    StepStatus, Style, Thought, Tokens, UNFINISHED, sanitize_event_type,
+    CODEX_LOGIN_ID, FAILED, Note, Permission, PermissionKind, RESUME_GONE, ReasoningScope, STARTED, STEER_ID, StepKind,
+    StepMeta, StepStatus, Style, Thought, Tokens, UNFINISHED, sanitize_event_type,
 };
 
 use crate::limits::{self, Clock, Limit};
@@ -540,6 +540,7 @@ pub(crate) fn work_permission(
         },
         rule: wants.rules().join(", "),
         wants: Box::new(wants),
+        ..Default::default()
     }
 }
 
@@ -826,6 +827,18 @@ impl Parser {
     /// Codex: the effort to send in the turn/start when the request has none, given the thread's model.
     pub fn with_effort_default(mut self, default: impl Fn(Option<&str>) -> Option<String> + Send + 'static) -> Parser {
         self.codex.effort_default = Some(Box::new(default));
+        self
+    }
+
+    /// Codex: allow serving `item/tool/requestUserInput` when the CLI schema version is known and this turn permits it.
+    pub fn with_questions(mut self, enabled: bool) -> Parser {
+        self.codex.questions_enabled = enabled;
+        self
+    }
+
+    /// Codex: allow serving `item/commandExecution/requestApproval` and `item/fileChange/requestApproval`.
+    pub fn with_codex_approvals(mut self, enabled: bool) -> Parser {
+        self.codex.approvals_enabled = enabled;
         self
     }
 

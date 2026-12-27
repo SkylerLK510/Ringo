@@ -316,7 +316,7 @@ impl Parser {
             input: json!({"allowOnce": once, "rejectOnce": option("reject_once"), "wants": call.wants()}),
             what,
             rule: String::new(),
-            wants: Box::default(),
+            ..Permission::default()
         }
     }
 

@@ -416,6 +416,21 @@ impl Parser {
                     return vec![Note::Unserved(id)];
                 }
                 let (tool, input) = (s(r, "tool_name").to_string(), r.get("input").unwrap_or(&NULL));
+                if tool == "AskUserQuestion" {
+                    return match crate::questions::parse_claude_questions(input) {
+                        Ok(qs) => vec![Note::Permission(Permission {
+                            id,
+                            kind: super::PermissionKind::Question,
+                            tool,
+                            input: input.clone(),
+                            what: crate::questions::summarize(&qs),
+                            rule: String::new(),
+                            questions: Some(qs),
+                            ..Default::default()
+                        })],
+                        Err(why) => vec![Note::Log(format!("refused AskUserQuestion: {why}")), Note::Unserved(id)],
+                    };
+                }
                 if tool == super::WORK {
                     let p = work_permission(id, input, std::path::Path::new(""), None);
                     notes.extend(p.waits());

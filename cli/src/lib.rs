@@ -17,6 +17,7 @@ pub mod copy_patch;
 pub mod decision_ledger;
 pub mod error;
 pub mod evidence;
+pub mod fork;
 pub mod framing;
 pub mod gateway;
 pub mod guardrails;
@@ -32,6 +33,8 @@ mod outside;
 pub mod parse;
 mod peer_handoff;
 pub mod permissions;
+pub mod plan;
+pub mod questions;
 pub mod receipt_routing;
 pub mod record_select;
 pub mod registry;
@@ -512,6 +515,8 @@ pub struct Job {
     pub applied: AppliedSet,
     /// Restored from `resume.json` after `/restart` or `--resume`.
     pub restored: bool,
+    /// Historical read turn retained solely for `/fork N` metadata across forks and restarts.
+    pub historical: bool,
     /// The job's number in the shell before `/restart` or `--resume`.
     pub was_id: Option<usize>,
     /// Line-level review comments kept beside the job (`notes.json`).
@@ -569,8 +574,12 @@ pub struct Job {
     /// The owner's lines sent to the running turn (`Session::steer`), and the gate they pass with the reader.
     pub steered: Vec<String>,
     gate: Arc<Mutex<Gate>>,
-    /// Codex: the thread and the running turn, which a line for it names.
+    /// Codex: the thread and the running turn, which a line for it names (kept on finished turns for `/fork`).
     codex_turn: Option<(String, String)>,
+    /// Cumulative provider usage snapshot at the end of this turn (Codex/agy), for exact `/fork` baselines.
+    pub usage_after: Option<Tokens>,
+    /// Cumulative reasoning token snapshot at the end of this turn (Codex), for `/fork` baselines.
+    pub reasoning_after: Option<u64>,
     /// Whether the turn runs with the owner's connectors, which a line that names one needs, and whether it called
     /// one (its follow-up keeps them).
     connectors: bool,
@@ -593,6 +602,16 @@ pub struct Job {
     pub model: Option<String>,
     /// A turn in the agents' talk (the shell's /discuss): the others hear all of its reply, not its first lines.
     pub talk: bool,
+    /// A read-only `/plan` turn that writes or revises the active plan and may ask structured questions.
+    pub planning: bool,
+    /// Whether this Codex turn runs with `approvalPolicy: "on-request"` and serves command/file approvals.
+    pub codex_asks: bool,
+    /// Whether this turn consumed a pending `FORK_FILES_NOTICE` (restored if launch rolls back).
+    had_fork_notice: bool,
+    /// Whether this turn exposes the structured question tool (`AskUserQuestion` / `requestUserInput`).
+    pub questions_enabled: bool,
+    /// True for the whole first Codex turn after a fork whose usage baseline was unknown.
+    unknown_fork_turn: bool,
     /// Whether this turn was given the means to ask another agent (`serve_asks`), and how many asks it has made.
     pub can_ask: bool,
     peer_task: Option<String>,
@@ -1227,6 +1246,17 @@ pub struct Session {
     background: Vec<Behind>,
     background_at: Option<Instant>,
     background_news: Vec<String>,
+    /// One-shot flag consumed by `launch_turn` for `/plan` read-only turns that may ask questions.
+    next_planning: bool,
+    /// Claude agents awaiting `--fork-session` on their next turn (maps agent -> parent session id).
+    pending_fork: HashMap<Agent, String>,
+    /// Agents that have not yet been told this conversation was forked and files were not rolled back.
+    fork_notice: HashSet<Agent>,
+    /// Forked Codex/agy threads whose usage baseline at the fork point was unknown: the first turn
+    /// reports unknown usage (never zero) and establishes the baseline for later turns.
+    unknown_usage_fork: HashSet<(Agent, String)>,
+    /// Active `/discuss` talk persisted in `resume.json` so a restart restores it paused.
+    pub kept_talk: Option<KeptTalk>,
     /// Copies listed in `resume.json` whose folder or base commit was gone (named once on startup).
     pub restored_warnings: Vec<String>,
     /// Job IDs of finished copies restored from `resume.json` on `go_on`.
@@ -1236,6 +1266,24 @@ pub struct Session {
     pub post_tool_fold: Option<usize>,
     /// The local model that reads replies for the state ledger, when `RINGO_SLM_DELTA_MODEL` names one.
     pub extractor: Option<slm_delta::Extractor>,
+}
+
+/// Persistent snapshot of an active `/discuss` talk kept in `resume.json`.
+/// Restored paused so a restart never launches another turn on its own.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KeptTalk {
+    pub order: Vec<String>,
+    pub at: usize,
+    pub job: usize,
+    pub count: usize,
+    pub limit: usize,
+    pub passes: usize,
+    #[serde(default)]
+    pub said: Vec<String>,
+    #[serde(default)]
+    pub was_running: bool,
+    #[serde(default)]
+    pub elapsed_secs: u64,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -2172,6 +2220,11 @@ impl Session {
             restored_copies: Vec::new(),
             post_tool_fold: None,
             extractor: None,
+            next_planning: false,
+            pending_fork: HashMap::new(),
+            fork_notice: HashSet::new(),
+            unknown_usage_fork: HashSet::new(),
+            kept_talk: None,
         };
         match compaction_hooks::fold_bytes(std::env::var("RINGO_POST_TOOL_FOLD_BYTES").ok().as_deref()) {
             Ok(limit) => session.post_tool_fold = limit,
@@ -2813,6 +2866,31 @@ impl Session {
                 self.windows.insert(agent, window);
             }
         }
+        self.restore_fork_turns(kept.get_mut("fork_turns").map(serde_json::Value::take));
+        self.pending_fork = take_list(&mut kept, "pending_fork")
+            .into_iter()
+            .filter_map(|(name, sid)| Some((Agent::from_name(&name)?, sid)))
+            .collect();
+        self.fork_notice = list_names(&kept["fork_notice"]).filter_map(Agent::from_name).collect();
+        self.unknown_usage_fork = take_list(&mut kept, "unknown_usage_fork")
+            .into_iter()
+            .filter_map(|(name, tid)| Some((Agent::from_name(&name)?, tid)))
+            .collect();
+        self.kept_talk = kept
+            .get_mut("talk")
+            .map(serde_json::Value::take)
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value::<KeptTalk>(v).ok());
+        // a plan of no task's is in the folder of the conversation it was written in
+        if let Some(from) = path.parent()
+            && let Err(e) = plan::carry(
+                &plan::PlanPaths::in_dir(from),
+                &plan::PlanPaths::in_dir(&self.dir),
+                false,
+            )
+        {
+            self.record_diagnostic("plan", format!("the open plan could not be taken along: {e}"));
+        }
         self.selected_task = None;
         self.selected_task_error = None;
         if let Some(id) = kept["task"].as_str()
@@ -3044,6 +3122,20 @@ impl Session {
             .map(|(&agent, &w)| (agent.name(), w))
             .collect();
         windows.sort();
+        let pending_fork: Vec<(&str, &str)> = self
+            .pending_fork
+            .iter()
+            .filter(|(a, sid)| self.threads.get(a) == Some(*sid))
+            .map(|(a, sid)| (a.name(), sid.as_str()))
+            .collect();
+        let fork_notice: Vec<&str> = self.fork_notice.iter().map(|a| a.name()).collect();
+        let unknown_usage_fork: Vec<(&str, &str)> = self
+            .unknown_usage_fork
+            .iter()
+            .filter(|(a, tid)| self.threads.get(a) == Some(tid))
+            .map(|(a, tid)| (a.name(), tid.as_str()))
+            .collect();
+        let fork_turns = self.kept_fork_turns();
         let mut observed_cache_ttl: Vec<(&str, context_policy::LearnedTtl)> = self
             .observed_cache_ttl
             .iter()
@@ -3079,7 +3171,10 @@ impl Session {
                                       "observed_cache_ttl": observed_cache_ttl,
                                       "windows": windows, "conversation": conversation, "folder": self.repo,
                                       "about": about, "name": self.name, "saved": saved, "task": self.selected_task, "trace": self.trace,
-                                      "copies": copies, "cost": cost});
+                                      "copies": copies, "cost": cost,
+                                      "fork_turns": fork_turns, "pending_fork": pending_fork,
+                                      "fork_notice": fork_notice, "unknown_usage_fork": unknown_usage_fork,
+                                      "talk": self.kept_talk});
         let (path, part) = (self.dir.join(KEPT), self.dir.join(format!("{KEPT}.part")));
         // written whole, then renamed: a crash mid-write leaves the last one
         fs::write(&part, kept.to_string())
@@ -3722,6 +3817,10 @@ impl Session {
         self.reached_before.clear();
         self.task_validators.clear();
         self.transfers.clear();
+        self.pending_fork.clear();
+        self.fork_notice.clear();
+        self.unknown_usage_fork.clear();
+        self.kept_talk = None;
         self.start = self.jobs.len() + 1;
     }
 
@@ -3938,6 +4037,7 @@ impl Session {
             head_then: None,
             applied: AppliedSet::default(),
             restored: false,
+            historical: false,
             was_id: None,
             notes: Vec::new(),
             branch: None,
@@ -3970,10 +4070,17 @@ impl Session {
             steered: Vec::new(),
             gate: Arc::default(),
             codex_turn: None,
+            usage_after: None,
+            reasoning_after: None,
             connectors: false,
             reached: false,
             model: None,
             talk: false,
+            planning: false,
+            codex_asks: false,
+            had_fork_notice: false,
+            questions_enabled: false,
+            unknown_fork_turn: false,
             can_ask: false,
             peer_task: self.selected_task.clone(),
             launch_mode: self.mode,
@@ -4090,6 +4197,45 @@ impl Session {
         self.launch_turn(agent, write, prompt, model, By::Owner)
     }
 
+    /// Launches a read-only `/plan` turn that may ask structured user questions (never edits or runs commands).
+    pub fn launch_plan_turn(
+        &mut self,
+        agent: Agent,
+        prompt: &str,
+        owner_words: Option<String>,
+    ) -> Result<usize, String> {
+        let (mode, peers) = (
+            std::mem::replace(&mut self.mode, Mode::Read),
+            std::mem::take(&mut self.peers),
+        );
+        self.owner_words = owner_words;
+        self.next_planning = true;
+        let started = self.launch_agent(agent, false, prompt);
+        self.next_planning = false;
+        (self.mode, self.peers) = (mode, peers);
+        started
+    }
+
+    /// Paths holding the open plan in Ringo's state (task-scoped when a task is selected).
+    pub fn plan_paths(&self) -> Result<plan::PlanPaths, String> {
+        match self.selected_task.as_deref() {
+            Some(id) => Ok(plan::PlanPaths::in_dir(
+                &self.task_store()?.task_dir(id).map_err(|e| e.to_string())?,
+            )),
+            None => Ok(plan::PlanPaths::in_dir(&self.dir)),
+        }
+    }
+
+    /// Launches a turn building an approved plan using the session's current mode (never raising it).
+    pub fn launch_plan_build(&mut self, agent: Agent, approved_text: &str) -> Result<usize, String> {
+        if self.mode == Mode::Read {
+            return Err("read mode: cannot build a plan without leaving read mode".into());
+        }
+        let prompt = plan::build_prompt(approved_text);
+        self.owner_words = None;
+        self.launch_agent(agent, !agent.spec().read, &prompt)
+    }
+
     fn launch_turn(
         &mut self,
         agent: Agent,
@@ -4108,6 +4254,7 @@ impl Session {
         let touches_copy = write && !matches!(by, By::Helper(_));
         // the owner's words are this launch's alone: one refused below never hands them to a later launch
         let owner_words = self.owner_words.take();
+        let is_planning = std::mem::take(&mut self.next_planning);
         let owner_typed = owner_words.as_deref() == Some(prompt) && followup_from.is_none();
         let retry_names = self.retry_names.take();
         // A schedule's text is the owner's words. A helper or peer in a closed run is marked scheduled too, and its
@@ -4273,6 +4420,7 @@ impl Session {
                 id
             }
         };
+        self.jobs[id - 1].planning = is_planning;
         let dir = self.jobs[id - 1].dir.clone();
         if let Err(e) = fs::write(dir.join("prompt.txt"), prompt) {
             self.record_diagnostic(
@@ -4440,6 +4588,11 @@ impl Session {
                     agent.name(),
                     fmt_k(before.len() as u64 / 4)
                 ));
+            }
+            if prompt.trim() != "/compact" && self.fork_notice.remove(&agent) {
+                sent = format!("{}\n\n{sent}", fork::FORK_FILES_NOTICE);
+                record_bytes += fork::FORK_FILES_NOTICE.len();
+                self.jobs[id - 1].had_fork_notice = true;
             }
         }
         // a helper has its task from the turn it helps, not from the task list
@@ -4699,6 +4852,8 @@ impl Session {
             Some(default) => parser.with_effort_default(default),
             None => parser,
         }
+        .with_questions(self.jobs[id - 1].questions_enabled)
+        .with_codex_approvals(self.jobs[id - 1].codex_asks)
         .resuming(resume.is_some());
         if let Some(note) = self.warm_notes.remove(&agent) {
             self.jobs[id - 1].push_log(note);
@@ -5658,6 +5813,18 @@ impl Session {
             }
             let _ = t.write_to_job_dir(&job.dir);
         }
+        if status == Status::Done
+            && let Kind::Agent { agent, write: false } = job.kind
+            && matches!(agent.spec().adapter, Adapter::Codex | Adapter::Agy)
+            && job.counted
+            && let Some(thread) = job.task_thread.clone().or_else(|| self.threads.get(&agent).cloned())
+        {
+            let key = (agent, thread);
+            if self.usage_synced.contains(&key) && !self.unknown_usage_fork.contains(&key) {
+                job.usage_after = self.usage_so_far.get(&key).copied();
+                job.reasoning_after = self.reasoning_so_far.get(&key).copied();
+            }
+        }
         if let Some(account) = job.billed.filter(|_| job.pid.is_some()) {
             let cost = match account {
                 "claude" => job.cost_usd,
@@ -6593,6 +6760,18 @@ impl Session {
                     self.record_diagnostic(source, detail);
                 }
                 Event::Note(id, Note::Session(session)) => {
+                    if let Kind::Agent { agent, write: false } = self.jobs[id - 1].kind
+                        && let Some(old_sid) = self.pending_fork.get(&agent).cloned()
+                    {
+                        if session == old_sid {
+                            self.jobs[id - 1].announce_stop(
+                                "claude returned the parent session id instead of a forked session; stopping to protect the parent conversation".into(),
+                            );
+                            let _ = self.kill(id);
+                            continue;
+                        }
+                        self.pending_fork.remove(&agent);
+                    }
                     self.jobs[id - 1].task_thread = Some(session.clone());
                     if let Kind::Agent { agent, write: false } = self.jobs[id - 1].kind {
                         self.threads.insert(agent, session);
@@ -6607,15 +6786,48 @@ impl Session {
                         let root = workbench::tree::canonical(&root).unwrap_or(root);
                         let state = self.jobs[id - 1].leave.is_some().then(|| self.state_of(id)).flatten();
                         p = parse::work_permission(p.id, &p.input, &root, state.as_deref());
+                        if codex {
+                            p.kind = parse::PermissionKind::CodexElicitation;
+                        }
                     }
-                    if codex && !job.judged {
-                        // no other turn is started so that Codex may ask, and it was refused before too
+                    if p.is_question() {
+                        if !job.questions_enabled
+                            || !job.planning
+                            || job.talk
+                            || job.helper.is_some()
+                            || job.asked_by.is_some()
+                        {
+                            self.send_question_answer(id, &p, None);
+                            self.jobs[id - 1]
+                                .push_log(format!("refused question (not allowed in this turn): {}", p.what));
+                        } else {
+                            let job = &mut self.jobs[id - 1];
+                            job.push_log(format!("asks a question: {}", p.what));
+                            job.activity = "waiting for your answer".into();
+                            job.asks.push_back(p);
+                        }
+                    } else if job.planning {
+                        self.answer(
+                            id,
+                            &p,
+                            false,
+                            "refused (a /plan turn is read-only and may only ask questions)",
+                        );
+                    } else if codex && p.kind == parse::PermissionKind::CodexElicitation && !job.judged {
                         self.answer(
                             id,
                             &p,
                             false,
                             "refused (this turn was not started so that Codex may ask)",
                         );
+                    } else if codex
+                        && matches!(
+                            p.kind,
+                            parse::PermissionKind::CodexCommandApproval | parse::PermissionKind::CodexFileApproval
+                        )
+                        && !job.codex_asks
+                    {
+                        self.answer(id, &p, false, "refused (this Codex turn is not in ask mode)");
                     } else if !p.wants.secrets.is_empty() {
                         let job = &self.jobs[id - 1];
                         let total_steps = workbench::script::parse(&workbench::gate::steps_of(&p.input)).len();
@@ -6699,6 +6911,17 @@ impl Session {
                             job.activity = p.waits_for();
                         }
                         job.asks.push_back(p);
+                    }
+                }
+                Event::Note(id, Note::Withdraw(request)) => {
+                    let job = &mut self.jobs[id - 1];
+                    let before = job.asks.len();
+                    job.asks.retain(|q| q.id != request);
+                    if job.asks.len() < before {
+                        job.push_log(format!("withdrawn request {request}"));
+                        if job.asks.is_empty() {
+                            job.activity = "working".into();
+                        }
                     }
                 }
                 Event::Note(id, Note::Unserved(request)) => {
@@ -6793,29 +7016,47 @@ impl Session {
                             // crashed after the provider advanced, so the first report after a restart is history, not
                             // evidence; a model action or reply acknowledges that turn instead.
                             let mut trusted = true;
+                            let mut unknown_fork = false;
                             let t = match job.kind {
                                 Kind::Agent { agent, write: false }
                                     if so_far || matches!(agent.spec().adapter, Adapter::Codex | Adapter::Agy) =>
                                 {
                                     let key = (agent, self.threads.get(&agent).cloned().unwrap_or_default());
-                                    let known = self.usage_synced.contains(&key);
-                                    let before = self.usage_so_far.get(&key).copied().unwrap_or_default();
-                                    if t.total() >= before.total() {
-                                        self.usage_so_far.insert(key.clone(), t);
-                                    }
-                                    // Observed here from now on: a later delta in this turn is a real increment.
-                                    self.usage_synced.insert(key);
-                                    trusted = known;
-                                    // agy tells each model call's own count as it goes (`Live`), and an agy turn
-                                    // takes no line while it works, so one result ends it: the calls summed are the
-                                    // turn's own, whatever total was kept. A total kept before agy's cache reads were
-                                    // counted in full (2026-11-14) holds too few of them, and taking it off would
-                                    // count the conversation's earlier cache reads in this turn again. A turn whose
-                                    // calls told no count is still counted by what its total added.
-                                    if matches!(agent.spec().adapter, Adapter::Agy) && job.live.total() > 0 {
-                                        job.live
+                                    // taken off in either case: a live count may have marked this turn already,
+                                    // and the next one is counted from the total this one leaves
+                                    let first = self.unknown_usage_fork.remove(&key);
+                                    if job.unknown_fork_turn || first {
+                                        job.unknown_fork_turn = true;
+                                        let before = self.usage_so_far.get(&key).copied().unwrap_or_default();
+                                        if t.total() >= before.total() {
+                                            self.usage_so_far.insert(key.clone(), t);
+                                        }
+                                        self.usage_synced.insert(key);
+                                        unknown_fork = true;
+                                        job.counted = false;
+                                        job.live = Tokens::default();
+                                        Tokens::default()
                                     } else {
-                                        t.since(before)
+                                        let known = self.usage_synced.contains(&key);
+                                        let before = self.usage_so_far.get(&key).copied().unwrap_or_default();
+                                        if t.total() >= before.total() {
+                                            self.usage_so_far.insert(key.clone(), t);
+                                        }
+                                        // Observed here from now on: a later delta in this turn is a real increment.
+                                        self.usage_synced.insert(key);
+                                        trusted = known;
+                                        // agy tells each model call's own count as it goes (`Live`), and an agy
+                                        // turn takes no line while it works, so one result ends it: the calls
+                                        // summed are the turn's own, whatever total was kept. A total kept before
+                                        // agy's cache reads were counted in full (2026-11-14) holds too few of
+                                        // them, and taking it off would count the conversation's earlier cache
+                                        // reads in this turn again. A turn whose calls told no count is still
+                                        // counted by what its total added.
+                                        if matches!(agent.spec().adapter, Adapter::Agy) && job.live.total() > 0 {
+                                            job.live
+                                        } else {
+                                            t.since(before)
+                                        }
                                     }
                                 }
                                 // a job with a conversation of its own (a write job) can still report its total
@@ -6834,11 +7075,13 @@ impl Session {
                                 }
                                 _ => t,
                             };
-                            job.tokens.add(t);
+                            if !unknown_fork {
+                                job.tokens.add(t);
+                            }
                             // Only usage this turn added proves the model worked. A resumed Codex or agy report
                             // that repeats the thread's earlier total adds nothing, and a first report after a
                             // restart may be history the restored watermark missed.
-                            if t.total() > 0 {
+                            if !unknown_fork && t.total() > 0 {
                                 if trusted {
                                     used = true;
                                 }
@@ -6848,6 +7091,21 @@ impl Session {
                             }
                         }
                         Note::Live(t) => {
+                            let unknown_fork = job.unknown_fork_turn
+                                || matches!(
+                                    job.kind,
+                                    Kind::Agent { agent, write: false }
+                                        if matches!(agent.spec().adapter, Adapter::Codex)
+                                            && self.unknown_usage_fork.contains(&(
+                                                agent,
+                                                self.threads.get(&agent).cloned().unwrap_or_default()
+                                            ))
+                                );
+                            if unknown_fork {
+                                job.unknown_fork_turn = true;
+                                job.live = Tokens::default();
+                                continue;
+                            }
                             job.counted = true;
                             // Codex's live total is its thread's so far (its updates carry the earlier turns of a
                             // resumed conversation), so the turn's own is told the same way its final count is.
@@ -7030,7 +7288,7 @@ impl Session {
                                 }
                             }
                         }
-                        Note::Permission(_) | Note::Unserved(_) => {} // handled above
+                        Note::Permission(_) | Note::Withdraw(_) | Note::Unserved(_) => {} // handled above
                     }
                     if let Some(touched) = helped
                         && self.jobs[id - 1].helper.is_some()
@@ -7142,6 +7400,12 @@ impl Session {
             .get(id.wrapping_sub(1))
             .and_then(|j| j.asks.iter().position(|p| p.id == request_id))
             .ok_or_else(|| format!("#{id} is no longer waiting for that question"))?;
+        if self.jobs[id - 1].asks[pos].is_question() {
+            return match decision {
+                Decision::Deny => self.answer_question(id, request_id, None),
+                _ => Err("a question card cannot be answered as a permission".into()),
+            };
+        }
         if !self.jobs[id - 1].asks[pos].wants.secrets.is_empty() && decision != Decision::Deny {
             return Err("enter the secret in the hidden box (or decline with Esc)".into());
         }
@@ -7384,9 +7648,103 @@ impl Session {
         }
     }
 
+    /// Answers (or declines, when `answers` is `None`) a waiting structured question card. Never adds anything to `allowed` and never approves any command or file change.
+    pub fn answer_question(
+        &mut self,
+        id: usize,
+        request_id: &str,
+        answers: Option<Vec<Vec<String>>>,
+    ) -> Result<String, String> {
+        let (pos, p) = self
+            .jobs
+            .get(id.wrapping_sub(1))
+            .and_then(|j| {
+                let pos = j.asks.iter().position(|p| p.id == request_id)?;
+                Some((pos, j.asks[pos].clone()))
+            })
+            .ok_or_else(|| format!("#{id} is no longer waiting for that question"))?;
+        let Some(qs) = p.questions.as_deref() else {
+            return Err(format!("#{id} request {request_id} is not a question card"));
+        };
+        let is_codex =
+            matches!(self.jobs[id - 1].kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Codex);
+        let payload = match &answers {
+            None => None,
+            Some(vals) if is_codex => Some(questions::encode_codex_response(qs, vals)?),
+            Some(vals) => Some(questions::encode_claude_updated_input(&p.input, qs, vals)?),
+        };
+        let removed = self.jobs[id - 1].asks.remove(pos).expect("checked above");
+        self.write_question_response(id, &removed, payload);
+        let said = match answers {
+            Some(_) => "you answered",
+            None => "you declined the question",
+        };
+        let job = &mut self.jobs[id - 1];
+        job.push_log(format!("{said}: {}", removed.what));
+        if job.asks.is_empty() {
+            job.activity = if answers.is_some() {
+                "working".into()
+            } else {
+                "declined; carrying on".into()
+            };
+        }
+        let who = match job.kind {
+            Kind::Agent { agent, .. } => agent.name().to_string(),
+            Kind::Ringo { .. } => "ringo".into(),
+        };
+        let record = serde_json::json!({
+            "job": id,
+            "agent": who,
+            "tool": removed.tool,
+            "action": removed.what,
+            "rule": "",
+            "answer": said,
+            "mode": self.mode.name(),
+        });
+        let actions_path = self.dir.join("actions.jsonl");
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&actions_path) {
+            let _ = writeln!(f, "{record}");
+        }
+        Ok(format!("{said}: {}", parse::short(&removed.what, 120)))
+    }
+
+    fn send_question_answer(&self, id: usize, p: &Permission, payload: Option<serde_json::Value>) {
+        self.write_question_response(id, p, payload);
+    }
+
+    fn write_question_response(&self, id: usize, p: &Permission, payload: Option<serde_json::Value>) {
+        let is_codex =
+            matches!(self.jobs[id - 1].kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Codex);
+        let line = if is_codex {
+            let request: serde_json::Value = serde_json::from_str(&p.id).unwrap_or_default();
+            match payload {
+                Some(result) => serde_json::json!({"id": request, "result": result}),
+                None => serde_json::json!({
+                    "id": request,
+                    "error": {"code": -32000, "message": "The owner declined to answer."}
+                }),
+            }
+        } else {
+            let response = match payload {
+                Some(updated) => serde_json::json!({"behavior": "allow", "updatedInput": updated}),
+                None => serde_json::json!({"behavior": "deny", "message": "The owner declined to answer."}),
+            };
+            serde_json::json!({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": p.id, "response": response}
+            })
+        };
+        if let Some(input) = &self.jobs[id - 1].input {
+            let _ = input.send(Some(format!("{line}\n")));
+        }
+    }
+
     /// Whether an action of job `id`'s goes ahead without the owner, and by what: the rules allowed for this session,
     /// full access, or the sandbox its commands run in, which needs no word (an empty one).
     fn may(&self, id: usize, p: &Permission) -> Option<&'static str> {
+        if p.is_question() {
+            return None;
+        }
         // Secret commands always require the owner's hidden box and never auto-approve through any rule, mode, or session grant.
         if !p.wants.secrets.is_empty() {
             return None;
@@ -7558,9 +7916,13 @@ impl Session {
         if matches!(self.jobs[id - 1].kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Codex) {
             // Codex's id is a number or a string, kept as its JSON (`Parser::codex`)
             let request: serde_json::Value = serde_json::from_str(&p.id).unwrap_or_default();
-            let result = match allow {
-                true => serde_json::json!({"action": "accept", "content": {}}),
-                false => serde_json::json!({"action": "decline"}),
+            let result = match (p.kind, allow) {
+                // Never `acceptForSession` or a policy amendment: Codex would stop asking, and the always-ask list with it.
+                (parse::PermissionKind::CodexCommandApproval | parse::PermissionKind::CodexFileApproval, _) => {
+                    serde_json::json!({"decision": if allow { "accept" } else { "decline" }})
+                }
+                (_, true) => serde_json::json!({"action": "accept", "content": {}}),
+                (_, false) => serde_json::json!({"action": "decline"}),
             };
             if let Some(input) = &self.jobs[id - 1].input {
                 let _ = input.send(Some(format!(

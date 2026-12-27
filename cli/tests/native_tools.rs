@@ -774,7 +774,7 @@ fn beside_the_agents_own_tools_ringo_still_holds_the_tool_to_the_mode() {
         if judged {
             assert_eq!(thread["approvalPolicy"]["granular"]["mcp_elicitations"], true);
             assert_eq!(thread["approvalPolicy"]["granular"]["sandbox_approval"], false);
-            assert!(thread.get("approvalsReviewer").is_none(), "{thread}");
+            assert_eq!(thread["approvalsReviewer"], "user", "{thread}");
         } else {
             assert_eq!(thread["approvalPolicy"], "on-request");
             assert_eq!(thread["approvalsReviewer"], "auto_review");
