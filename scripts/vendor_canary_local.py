@@ -24,44 +24,29 @@ import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+VENDOR_CONTRACT_PATH = REPO_ROOT / "contracts" / "vendor_clis.json"
+_CONTRACT = json.loads(VENDOR_CONTRACT_PATH.read_text(encoding="utf-8"))
+AGENTS: tuple[str, ...] = tuple(_CONTRACT["agents"])
+PROBE_ARGS: dict[str, list[str]] = {k: list(v) for k, v in _CONTRACT["probe_args"].items()}
 
-
-PROMPT = "Reply with exactly: ok"
+PROMPT = _CONTRACT["probe_prompt"]
 
 
 def probe_command(agent: str, binary: str) -> tuple[list[str], str | None]:
     """Returns (argv, stdin_text) for a 1-turn read-only streaming probe, launched the way Ringo launches a turn
     (cli/src/agent_command.rs). Codex's turn is a JSON-RPC conversation with `codex app-server`, so its stdin is
     written by `run_codex_probe` as the answers arrive, not up front."""
+    if agent not in PROBE_ARGS:
+        raise ValueError(f"unsupported agent: {agent}")
+    argv = [binary, *PROBE_ARGS[agent]]
     if agent == "claude":
         message = json.dumps({"type": "user", "message": {"role": "user", "content": PROMPT}}) + "\n"
-        return (
-            [
-                binary,
-                "-p",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--include-partial-messages",
-                "--replay-user-messages",
-                "--safe-mode",
-                "--permission-prompts",
-                "none",
-                "--permission-mode",
-                "default",
-            ],
-            message,
-        )
+        return (argv, message)
     if agent == "codex":
-        return ([binary, "app-server", "-c", "analytics.enabled=false"], None)
+        return (argv, None)
     if agent == "agy":
         payload = json.dumps({"event": "user", "message": {"content": PROMPT}}) + "\n"
-        return (
-            [binary, "--input-format", "stream-json", "--output-format", "stream-json"],
-            payload,
-        )
+        return (argv, payload)
     raise ValueError(f"unsupported agent: {agent}")
 
 

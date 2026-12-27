@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "agents": ["claude", "codex", "agy"],
+  "probe_prompt": "Reply with exactly: ok",
+  "required_cli_flags": {
+    "claude": {
+      "help_args": ["--help"],
+      "flags": [
+        "--output-format",
+        "--input-format",
+        "--verbose",
+        "--include-partial-messages",
+        "--replay-user-messages",
+        "--resume",
+        "--permission-prompt-tool",
+        "--disallowed-tools",
+        "--safe-mode",
+        "--permission-prompts",
+        "--permission-mode",
+        "--settings",
+        "--strict-mcp-config",
+        "--mcp-config",
+        "--allowedTools",
+        "--model",
+        "--tools",
+        "--effort",
+        "--agent",
+        "--disable-slash-commands",
+        "--system-prompt-snapshot"
+      ]
+    },
+    "codex": {
+      "help_args": ["app-server", "--help"],
+      "flags": ["--help", "-c"]
+    },
+    "agy": {
+      "help_args": ["--help"],
+      "flags": ["--input-format", "--output-format", "--settings", "--conversation"]
+    }
+  },
+  "codex": {
+    "required_schema_markers": [
+      "thread/start",
+      "turn/start",
+      "turn/steer",
+      "turn/completed",
+      "item/completed",
+      "thread/tokenUsage/updated"
+    ],
+    "config_overrides": [
+      "sandbox_workspace_write.network_access=false",
+      "web_search=\"disabled\"",
+      "forced_login_method=\"chatgpt\"",
+      "model_provider=\"openai\"",
+      "features.default_mode_request_user_input=false",
+      "include_collaboration_mode_instructions=false",
+      "analytics.enabled=false",
+      "features.plugins=false",
+      "features.apps=false",
+      "features.image_generation=false",
+      "features.goals=false",
+      "skills.include_instructions=false",
+      "tools.experimental_request_user_input.enabled=false",
+      "model_reasoning_effort=\"low\"",
+      "model_auto_compact_token_limit=1000000",
+      "mcp_servers.ringo.command=\"ringo\"",
+      "mcp_servers.ringo.args=[\"ask-server\"]",
+      "mcp_servers.ringo.default_tools_approval_mode=\"approve\""
+    ]
+  },
+  "probe_args": {
+    "claude": [
+      "-p",
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--include-partial-messages",
+      "--replay-user-messages",
+      "--safe-mode",
+      "--permission-prompts",
+      "none",
+      "--permission-mode",
+      "default"
+    ],
+    "codex": ["app-server", "-c", "analytics.enabled=false"],
+    "agy": ["--input-format", "stream-json", "--output-format", "stream-json"]
+  }
+}

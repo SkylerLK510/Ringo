@@ -54,8 +54,8 @@ import harness
 
 HERE = Path(__file__).resolve().parent.parent
 PROMPTS = HERE / 'prompts'
-SEARCH_BACKEND = 'codex-search'  # the gather call's capability profile; there is no other
-WRITE_BACKEND = 'codex-chatgpt'
+SEARCH_BACKEND = os.environ.get('RINGO_SEARCH_BACKEND') or 'codex-search'
+WRITE_BACKEND = os.environ.get('RINGO_WRITE_BACKEND') or 'codex-chatgpt'
 TIMEOUT_S = 600  # hard seconds per model call
 
 # Verifier bounds for one research job (docs/reference/RESEARCH-ROLE.md): assumed initial values, to be validated.

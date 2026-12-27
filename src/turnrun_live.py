@@ -282,9 +282,10 @@ def validate_config(config):
             raise ValueError('pin immutable native and grading images')
     agent, _, _ = profile(config)
     if agent == 'codex':
-        from turnrun_codex import MODEL
-        if config['model'] != MODEL:
-            raise ValueError('the Codex profile pins gpt-6-luna at low reasoning')
+        from turnrun_codex import MODEL, allowed_codex_models
+        pinned = os.environ.get('RINGO_CODEX_MODEL') or MODEL
+        if config['model'] not in allowed_codex_models() or config['model'] != pinned:
+            raise ValueError(f'the Codex profile pins {pinned} at low reasoning')
     elif not isinstance(config['model'], str) or not re.fullmatch(r'claude-[a-zA-Z0-9._-]{1,120}', config['model']):
         raise ValueError('pin the full native model name')
     if not Path(config['binary']).is_absolute() or not Path(config['binary']).is_file():

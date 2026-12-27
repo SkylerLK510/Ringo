@@ -24,16 +24,22 @@ SETTINGS = {'disableAllHooks': True, 'enabledPlugins': {}, 'forceLoginMethod': '
             'permissions': {'allow': ['mcp__trial__worker']}}
 
 
-def environment(token, proxy):
+MCP_TOOL_TIMEOUT_S = int(os.environ.get('RINGO_MCP_TOOL_TIMEOUT_S', '300'))
+RPC_WAIT_GRACE_S = 15
+MCP_RPC_TIMEOUT_S = MCP_TOOL_TIMEOUT_S + RPC_WAIT_GRACE_S
+
+
+def environment(token, proxy, max_output_tokens=None):
     # No inherited provider routing, project settings or owner home.
+    out_tokens = str(max_output_tokens or os.environ.get('CLAUDE_CODE_MAX_OUTPUT_TOKENS') or '4096')
     env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': '/tmp/native/home',
            'CLAUDE_CONFIG_DIR': '/tmp/native/config', 'TMPDIR': '/tmp',
            'HTTPS_PROXY': proxy, 'HTTP_PROXY': proxy,
            'NO_PROXY': '127.0.0.1,localhost', 'RINGO_CHILD': '1',
            'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1', 'DISABLE_AUTOUPDATER': '1',
            'CLAUDE_CODE_SKIP_PROMPT_HISTORY': '1', 'ENABLE_TOOL_SEARCH': 'false',
-           'MCP_TIMEOUT': '10000', 'MCP_TOOL_TIMEOUT': '300000', 'CLAUDE_CODE_MAX_RETRIES': '0',
-           'MCP_CONNECTION_NONBLOCKING': '0', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': '4096'}
+           'MCP_TIMEOUT': '10000', 'MCP_TOOL_TIMEOUT': str(MCP_TOOL_TIMEOUT_S * 1000), 'CLAUDE_CODE_MAX_RETRIES': '0',
+           'MCP_CONNECTION_NONBLOCKING': '0', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': out_tokens}
     if isinstance(token, str) and token.startswith('sk-ant-api'):
         env['ANTHROPIC_API_KEY'] = token
     else:
@@ -114,7 +120,7 @@ class Bridge:
         key, replies = self.channel()
         try:
             self.emit(type='mcp', id=key, message=message)
-            frame = replies.get(timeout=315)
+            frame = replies.get(timeout=MCP_RPC_TIMEOUT_S)
             if frame.get('type') != 'mcp':
                 raise ValueError('invalid MCP response')
             return frame.get('message')
@@ -206,7 +212,7 @@ class Bridge:
         for folder in ('home', 'config', 'empty'):
             Path('/tmp/native', folder).mkdir(parents=True, exist_ok=persistent)
         token = request['oauth_token']
-        env = environment(token, proxy_url)
+        env = environment(token, proxy_url, max_output_tokens=request.get('max_output_tokens'))
         if persistent:
             # This switch also suppresses the transcript needed by --resume. Scenario
             # transcripts stay in this broker's quota-backed, disposable private /tmp.

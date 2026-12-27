@@ -18,12 +18,32 @@ pub const CODEX_RETRY_STALL: Duration = Duration::from_secs(600);
 /// protocol sets no limit, and a program that never answers would hold its turn forever.
 pub const ACP_START_LIMIT: Duration = Duration::from_secs(120);
 
+/// Parses an optional `RINGO_RETRY_STALL_S` override, falling back to [`CODEX_RETRY_STALL`].
+pub fn parse_retry_stall_s(raw: Option<&str>) -> Duration {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(CODEX_RETRY_STALL)
+}
+
+/// Active retry stall timeout, configurable via `RINGO_RETRY_STALL_S`.
+pub fn codex_retry_stall() -> Duration {
+    parse_retry_stall_s(std::env::var("RINGO_RETRY_STALL_S").ok().as_deref())
+}
+
+/// What the owner is told when Codex's retries ran out `limit`: the cap, and the last error it reported.
+pub fn retry_stall_message_for(limit: Duration, last: &str) -> String {
+    let secs = limit.as_secs();
+    if secs.is_multiple_of(60) {
+        format!("Codex kept retrying for {} min: {last}", secs / 60)
+    } else {
+        format!("Codex kept retrying for {secs} s: {last}")
+    }
+}
+
 /// What the owner is told when Codex's retries ran out the stall cap: the cap, and the last error it reported.
 pub fn retry_stall_message(last: &str) -> String {
-    format!(
-        "Codex kept retrying for {} min: {last}",
-        CODEX_RETRY_STALL.as_secs() / 60
-    )
+    retry_stall_message_for(CODEX_RETRY_STALL, last)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -590,5 +610,33 @@ mod tests {
         // a broken cache is none, not a failure
         std::fs::write(dir.join("models_cache.json"), "{").unwrap();
         assert_eq!(codex_default_effort(&dir, Some("gpt-6-luna")), None);
+    }
+}
+
+#[cfg(test)]
+mod retry_stall_config_tests {
+    use super::*;
+
+    #[test]
+    fn parse_retry_stall_s_honors_positive_and_falls_back() {
+        assert_eq!(parse_retry_stall_s(Some("120")), Duration::from_secs(120));
+        assert_eq!(parse_retry_stall_s(Some(" 45 ")), Duration::from_secs(45));
+        assert_eq!(parse_retry_stall_s(None), CODEX_RETRY_STALL);
+        assert_eq!(parse_retry_stall_s(Some("")), CODEX_RETRY_STALL);
+        assert_eq!(parse_retry_stall_s(Some("0")), CODEX_RETRY_STALL);
+        assert_eq!(parse_retry_stall_s(Some("-5")), CODEX_RETRY_STALL);
+        assert_eq!(parse_retry_stall_s(Some("abc")), CODEX_RETRY_STALL);
+    }
+
+    #[test]
+    fn retry_stall_message_for_formats_minutes_and_seconds() {
+        assert_eq!(
+            retry_stall_message_for(Duration::from_secs(600), "boom"),
+            "Codex kept retrying for 10 min: boom"
+        );
+        assert_eq!(
+            retry_stall_message_for(Duration::from_secs(90), "boom"),
+            "Codex kept retrying for 90 s: boom"
+        );
     }
 }

@@ -52,11 +52,12 @@ impl Parser {
                             text: text.clone(),
                         });
                         notes.push(Note::Step(format!("{STARTED}{text}")));
-                        let reads = tool.starts_with("view") || tool.starts_with("read");
-                        if tool.contains("file") && !reads && !target.is_empty() {
-                            notes.push(Note::Touched(target.to_string()));
-                        } else if reads && !target.is_empty() {
-                            notes.push(Note::Read(target.to_string()));
+                        if !target.is_empty() {
+                            match classify_tool(tool) {
+                                ToolKind::Write => notes.push(Note::Touched(target.to_string())),
+                                ToolKind::Read => notes.push(Note::Read(target.to_string())),
+                                ToolKind::Other => {}
+                            }
                         }
                     }
                     ("tool", "ERROR") => {
@@ -154,5 +155,45 @@ impl Parser {
             }
         }
         notes
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolKind {
+    Read,
+    Write,
+    Other,
+}
+
+fn classify_tool(tool: &str) -> ToolKind {
+    match tool {
+        "view_file" | "read_file" | "view_code_item" | "list_dir" | "find_by_name" | "grep_search" | "search_files"
+        | "stat_file" | "file_info" | "list_files" => ToolKind::Read,
+        "write_to_file"
+        | "write_file"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "edit_file"
+        | "create_file"
+        | "delete_file"
+        | "rename_file"
+        | "move_file" => ToolKind::Write,
+        _ => ToolKind::Other,
+    }
+}
+
+#[cfg(test)]
+mod agy_tool_kind_tests {
+    use super::*;
+
+    #[test]
+    fn classify_tool_never_treats_read_or_unknown_file_tools_as_writes() {
+        for read_tool in ["view_file", "read_file", "search_files", "list_files", "stat_file"] {
+            assert_eq!(classify_tool(read_tool), ToolKind::Read, "{read_tool}");
+        }
+        for write_tool in ["write_to_file", "replace_file_content", "edit_file", "delete_file"] {
+            assert_eq!(classify_tool(write_tool), ToolKind::Write, "{write_tool}");
+        }
+        assert_eq!(classify_tool("custom_file_audit"), ToolKind::Other);
     }
 }

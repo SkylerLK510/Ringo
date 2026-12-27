@@ -6,6 +6,7 @@ Usage is native cumulative thread usage, differenced once per completed turn.
 """
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -14,7 +15,13 @@ import stat
 from turnrun import outside_repo, sha256_file, usage_of
 from turnrun_native import NativeAttemptError, NativeBroker, NativeProfileError
 
-MODEL = 'gpt-6-luna'
+DEFAULT_MODEL = os.environ.get('RINGO_CODEX_MODEL') or 'gpt-6-luna'
+MODEL = DEFAULT_MODEL
+
+
+def allowed_codex_models():
+    import harness
+    return frozenset(harness.CODEX_CREDITS) | {MODEL}
 PROCESS_SOURCES = ('turnrun_codex.py', 'turnrun_codex_bridge.py', 'turnrun_native.py',
                    'turnrun_native_bridge.py', 'turnrun_broker.py', 'turnrun_isolation.py')
 
@@ -130,8 +137,9 @@ class CodexBroker(NativeBroker):
         return result
 
     def validate_model(self, model):
-        if model != MODEL:
-            raise ValueError('the Codex controls profile pins gpt-6-luna at low reasoning')
+        pinned = os.environ.get('RINGO_CODEX_MODEL') or MODEL
+        if not isinstance(model, str) or model not in allowed_codex_models() or model != pinned:
+            raise ValueError(f'the Codex controls profile pins {pinned} at low reasoning')
 
     def validate_event(self, event, model):
         if event.get('id') == 2 and 'result' in event:

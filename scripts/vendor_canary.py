@@ -26,66 +26,30 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 UPDATES_RS = REPO_ROOT / "cli" / "src" / "updates.rs"
+VENDOR_CONTRACT_PATH = REPO_ROOT / "contracts" / "vendor_clis.json"
 
-# Exact flags Ringo passes in cli/src/agent_command.rs.
+
+def _load_vendor_contract() -> dict:
+    return json.loads(VENDOR_CONTRACT_PATH.read_text(encoding="utf-8"))
+
+
+_CONTRACT = _load_vendor_contract()
+AGENTS: tuple[str, ...] = tuple(_CONTRACT["agents"])
+
+# Exact flags Ringo passes in cli/src/agent_command.rs, loaded from contracts/vendor_clis.json.
 REQUIRED_CLI_FLAGS: dict[str, tuple[list[str], list[str]]] = {
-    "claude": (
-        ["--help"],
-        [
-            "--output-format",
-            "--input-format",
-            "--verbose",
-            "--include-partial-messages",
-            "--replay-user-messages",
-            "--resume",
-            "--permission-prompt-tool",
-            "--disallowed-tools",
-            "--safe-mode",
-            "--permission-prompts",
-            "--permission-mode",
-            "--settings",
-            "--strict-mcp-config",
-            "--mcp-config",
-            "--allowedTools",
-            "--model",
-            "--tools",
-            "--effort",
-            "--agent",
-            "--disable-slash-commands",
-            "--system-prompt-snapshot",
-            # `--append-system-prompt-file` is used too, but Claude Code's --help does not list it (2.1.353).
-        ],
-    ),
-    "codex": (
-        ["app-server", "--help"],
-        ["--help", "-c"],
-    ),
-    "agy": (
-        ["--help"],
-        [
-            "--input-format",
-            "--output-format",
-            "--settings",
-            "--conversation",
-        ],
-    ),
+    agent: (list(spec["help_args"]), list(spec["flags"]))
+    for agent, spec in _CONTRACT["required_cli_flags"].items()
 }
 
-REQUIRED_CODEX_SCHEMA_MARKERS = (
-    "thread/start",
-    "turn/start",
-    "turn/steer",
-    "turn/completed",
-    "item/completed",
-    "thread/tokenUsage/updated",
-)
+REQUIRED_CODEX_SCHEMA_MARKERS = tuple(_CONTRACT["codex"]["required_schema_markers"])
 
 
 def parse_tested_versions(updates_rs: Path = UPDATES_RS) -> dict[str, list[str]]:
     """Extracts tested_versions from cli/src/updates.rs as the single source of truth."""
     text = updates_rs.read_text(encoding="utf-8")
     result: dict[str, list[str]] = {}
-    for agent in ("claude", "codex", "agy"):
+    for agent in AGENTS:
         m = re.search(rf'"{agent}"\s*=>\s*&\[([^\]]*)\]', text)
         if m:
             result[agent] = re.findall(r'"([^"]+)"', m.group(1))
@@ -121,26 +85,7 @@ _MAX_SCHEMA_CORPUS_BYTES = 16 * 1024 * 1024
 
 # Every `-c` key Ringo passes to `codex app-server` (cli/src/agent_command.rs), each with a value of the type it
 # sends. Codex 0.175 deprecated `-c` except for legacy keys, so a release that drops one of these breaks Ringo's turns.
-CODEX_CONFIG_OVERRIDES = (
-    "sandbox_workspace_write.network_access=false",
-    'web_search="disabled"',
-    'forced_login_method="chatgpt"',
-    'model_provider="openai"',
-    "features.default_mode_request_user_input=false",
-    "include_collaboration_mode_instructions=false",
-    "analytics.enabled=false",
-    "features.plugins=false",
-    "features.apps=false",
-    "features.image_generation=false",
-    "features.goals=false",
-    "skills.include_instructions=false",
-    "tools.experimental_request_user_input.enabled=false",
-    'model_reasoning_effort="low"',
-    "model_auto_compact_token_limit=1000000",
-    'mcp_servers.ringo.command="ringo"',
-    'mcp_servers.ringo.args=["ask-server"]',
-    'mcp_servers.ringo.default_tools_approval_mode="approve"',
-)
+CODEX_CONFIG_OVERRIDES = tuple(_CONTRACT["codex"]["config_overrides"])
 
 # A key no Codex release has: it must be refused, or Codex no longer checks `-c` keys and the check above proves nothing.
 _CODEX_UNKNOWN_KEY = "ringo_canary_unknown_key=1"

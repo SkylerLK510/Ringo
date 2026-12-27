@@ -43,9 +43,16 @@ impl Compaction {
     pub const WINDOWS: [u64; 5] = [200_000, 400_000, 600_000, 800_000, 1_000_000];
     pub const MIN: u64 = 200_000;
     pub const MAX: u64 = 1_000_000;
+    pub const LOCAL_MIN: u64 = 16_000;
+    pub const EXTENDED_MAX: u64 = 2_000_000;
 
     /// `adaptive`, `off`, or a window as Claude Code writes one: `400k`, `1m`, `400000`, or `400` meaning thousands.
     pub fn parse(text: &str) -> Result<Compaction, String> {
+        Self::parse_with_bounds(text, Self::MIN, Self::MAX)
+    }
+
+    /// Parses a compaction setting with explicit `[min, max]` token bounds (for local or extended-context models).
+    pub fn parse_with_bounds(text: &str, min: u64, max: u64) -> Result<Compaction, String> {
         let text = text.trim().to_ascii_lowercase();
         match text.as_str() {
             "adaptive" | "auto" | "default" => return Ok(Compaction::Adaptive),
@@ -62,8 +69,8 @@ impl Compaction {
         let usage = || {
             format!(
                 "/compaction adaptive, off, or a window from {} to {}: {}",
-                fmt_window(Self::MIN),
-                fmt_window(Self::MAX),
+                fmt_window(min),
+                fmt_window(max),
                 Self::WINDOWS.map(fmt_window).join(", ")
             )
         };
@@ -71,7 +78,7 @@ impl Compaction {
         // a bare small number is thousands, as Claude Code reads one (`400` is 400k)
         let unit = if unit == 1 && n < 10_000 { 1_000 } else { unit };
         let tokens = n.checked_mul(unit).ok_or_else(usage)?;
-        if (Self::MIN..=Self::MAX).contains(&tokens) {
+        if (min..=max).contains(&tokens) {
             Ok(Compaction::Window(tokens))
         } else {
             Err(usage())
@@ -163,7 +170,7 @@ pub const IDLE_COMPACT_MIN_CARRY: u64 = 12_000;
 /// twentieth of the price and a fresh start sent its base and record at full price. A fresh Codex thread also read
 /// none of its 14k base from cache (each thread is cached apart), where a fresh Claude session read about 6.8k of its
 /// 9.7k.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Price {
     pub read_permille: u64,
     pub write_permille: u64,
@@ -200,6 +207,46 @@ impl Price {
             write_permille,
             ..Price::CLAUDE
         }
+    }
+}
+
+/// Optional JSON-backed model pricing catalog (`catalog/models.json` or `RINGO_MODEL_CATALOG`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PriceCatalog {
+    prices: std::collections::BTreeMap<String, Price>,
+}
+
+impl PriceCatalog {
+    pub fn parse_json(text: &str) -> Result<Self, String> {
+        let raw: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| format!("invalid model catalog JSON: {e}"))?;
+        let obj = raw
+            .get("models")
+            .and_then(serde_json::Value::as_object)
+            .or_else(|| raw.as_object())
+            .ok_or_else(|| "model catalog must be a JSON object".to_string())?;
+        let mut prices = std::collections::BTreeMap::new();
+        for (k, v) in obj {
+            let price: Price =
+                serde_json::from_value(v.clone()).map_err(|e| format!("invalid price entry for {k}: {e}"))?;
+            if price.base_kept_percent > 100 {
+                return Err(format!("base_kept_percent for {k} exceeds 100"));
+            }
+            prices.insert(k.to_ascii_lowercase(), price);
+        }
+        Ok(Self { prices })
+    }
+
+    pub fn load_default() -> Option<Self> {
+        let path = std::env::var_os("RINGO_MODEL_CATALOG")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)?;
+        let text = std::fs::read_to_string(path).ok()?;
+        Self::parse_json(&text).ok()
+    }
+
+    pub fn lookup(&self, key: &str) -> Option<Price> {
+        self.prices.get(&key.to_ascii_lowercase()).copied()
     }
 }
 
@@ -1304,5 +1351,48 @@ mod tests {
         assert_eq!(claude_ttl_s(None, Some("0")), CLAUDE_TTL_S);
         assert_eq!(Price::claude(CLAUDE_TTL_S), Price::CLAUDE);
         assert_eq!(Price::claude(CLAUDE_TTL_5M_S).write_permille, 1_250);
+    }
+}
+
+#[cfg(test)]
+mod price_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn price_catalog_loads_overrides_and_validates_percent() {
+        let cat = PriceCatalog::parse_json(
+            r#"{"models": {"claude": {"read_permille": 100, "write_permille": 1500, "base_kept_percent": 60}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cat.lookup("CLAUDE"),
+            Some(Price {
+                read_permille: 100,
+                write_permille: 1_500,
+                base_kept_percent: 60,
+            })
+        );
+        assert_eq!(cat.lookup("missing"), None);
+        assert!(
+            PriceCatalog::parse_json(
+                r#"{"models": {"bad": {"read_permille": 50, "write_permille": 1000, "base_kept_percent": 101}}}"#,
+            )
+            .is_err()
+        );
+        assert!(PriceCatalog::parse_json("not json").is_err());
+    }
+
+    #[test]
+    fn compaction_parse_with_bounds_supports_local_and_extended_windows() {
+        assert_eq!(
+            Compaction::parse_with_bounds("32k", Compaction::LOCAL_MIN, Compaction::EXTENDED_MAX),
+            Ok(Compaction::Window(32_000))
+        );
+        assert_eq!(
+            Compaction::parse_with_bounds("2m", Compaction::LOCAL_MIN, Compaction::EXTENDED_MAX),
+            Ok(Compaction::Window(2_000_000))
+        );
+        assert!(Compaction::parse_with_bounds("8k", Compaction::LOCAL_MIN, Compaction::EXTENDED_MAX).is_err());
+        assert!(Compaction::parse("32k").is_err());
     }
 }

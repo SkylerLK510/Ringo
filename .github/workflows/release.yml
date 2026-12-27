@@ -21,26 +21,32 @@ jobs:
     permissions:
       contents: read
 
+  matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      include: ${{ steps.load.outputs.include }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: load
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, pathlib
+          rt = json.loads(pathlib.Path("runtime-manifest.json").read_text(encoding="utf-8"))
+          print("include=" + json.dumps(rt["targets"], separators=(",", ":")))
+          PY
+
   build:
     name: Build (${{ matrix.target }})
+    needs: [matrix]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            ext: tar.gz
-            bin: ringo
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            ext: tar.gz
-            bin: ringo
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            ext: zip
-            bin: ringo.exe
+        include: ${{ fromJSON(needs.matrix.outputs.include) }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -72,12 +78,12 @@ jobs:
           dist.mkdir(parents=True, exist_ok=True)
           asset = dist / f"ringo-{target}.{ext}"
 
-          tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "ringo.py", "src/",
-                                             "prompts/", "plans/", "local_worker/",
-                                             "scripts/bench_latency.py"])
+          rt = json.loads(pathlib.Path("runtime-manifest.json").read_text(encoding="utf-8"))
+          manifest_paths = [*rt["runtime_files"], *(f"{d}/" for d in rt["runtime_dirs"])]
+          file_set, dir_set = set(rt["runtime_files"]), set(rt["runtime_dirs"])
+          tracked = subprocess.check_output(["git", "ls-files", "-z", "--", *manifest_paths])
           runtime = [pathlib.Path(os.fsdecode(name)) for name in tracked.split(b"\0") if name]
-          runtime = [p for p in runtime if p.as_posix() in {"ringo.py", "scripts/bench_latency.py"} or
-                     p.parts[0] in {"src", "prompts", "plans", "local_worker"}]
+          runtime = [p for p in runtime if p.as_posix() in file_set or p.parts[0] in dir_set]
           marker = dist / ".ringo-commit"
           marker.write_text(os.environ["GITHUB_SHA"] + "\n")
           members = [(src, bin_name), (marker, marker.name), *((p, p.as_posix()) for p in runtime)]
@@ -148,6 +154,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
@@ -178,10 +187,13 @@ jobs:
               path.unlink()
 
           tag = os.environ["GITHUB_REF_NAME"] if os.environ["GITHUB_REF_TYPE"] == "tag" else "latest"
+          rt = json.loads(pathlib.Path("runtime-manifest.json").read_text(encoding="utf-8"))
           manifest = {
               "tag": tag,
               "commit": os.environ["GITHUB_SHA"],
               "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "runtime_files": rt["required_files"],
+              "runtime_dirs": rt["required_dirs"],
               "assets": assets,
           }
           (dist / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")

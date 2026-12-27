@@ -411,7 +411,8 @@ pub fn shell_report(
         }
         Some((maj, min, pat)) => {
             out.push(format!(
-                "  Python    ⚠ {py_bin} ({maj}.{min}.{pat}) — pipelines need 3.11+ (set RINGO_PYTHON=/opt/homebrew/bin/python3)"
+                "  Python    ⚠ {py_bin} ({maj}.{min}.{pat}) — pipelines need 3.11+ ({})",
+                python_hint()
             ));
         }
         None => {
@@ -906,6 +907,21 @@ pub fn run_cli(args: &[std::ffi::OsString]) -> ExitCode {
         println!("\nRun `ringo setup` to sign in or manage connected subscriptions.");
     }
     if all_ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn python_hint() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "set RINGO_PYTHON=/opt/homebrew/bin/python3 or /usr/local/bin/python3"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "set RINGO_PYTHON=C:\\path\\to\\python.exe"
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        "set RINGO_PYTHON=/usr/bin/python3 or path to python3.11+"
+    }
 }
 
 #[cfg(test)]

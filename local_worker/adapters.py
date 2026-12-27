@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -167,7 +168,9 @@ class OllamaHttpAdapter(InferenceAdapter):
         fingerprint = digest_json(request)
         operation_id = "call-" + uuid4().hex[:16]
         body = json.dumps(request).encode("utf-8")
-        conn = http.client.HTTPConnection(self._host, self._port, timeout=5.0)
+        max_read = float(self._config.options.get("read_timeout_s", 30.0))
+        timeout = max(0.1, min(max_read, stop.deadline.remaining()))
+        conn = http.client.HTTPConnection(self._host, self._port, timeout=timeout)
         guard: SocketGuard | None = None
         try:
             conn.connect()
@@ -305,9 +308,16 @@ class ScriptedAdapter(InferenceAdapter):
         )
 
 
-def build_adapter(config: Config) -> InferenceAdapter:
-    """Build the local adapter only. Cloud/auto are explicit refusals."""
+def build_adapter(config: Config, *, certified: bool | None = None) -> InferenceAdapter:
+    """Build the local adapter when runtime-certified; refuse uncertified or non-local policies."""
     if config.policy == "local":
+        is_certified = (
+            certified
+            if certified is not None
+            else os.environ.get("RINGO_LOCAL_WORKER_CERTIFIED") == "1"
+        )
+        if is_certified:
+            return OllamaHttpAdapter(config)
         raise InferenceUnavailable(
             "live local jobs are disabled: Ollama server-side cancellation has not "
             "been certified; mock disconnect tests are not runtime certification"

@@ -34,11 +34,10 @@ MAX_FINDING_CHARS = 300
 MAX_URL_LEN = 3800
 ALLOWED_TRACKER_HOSTS = frozenset({'github.com'})
 
+import vendors as _vendors
+
 # Constructed from parts so host/scheme/path allowlisting is explicit and auditable.
-_TRACKER_SPEC = {
-    'claude': ('https', 'github.com', '/anthropics/claude-code/issues/new'),
-    'codex': ('https', 'github.com', '/openai/codex/issues/new'),
-}
+_TRACKER_SPEC = _vendors.TRACKER_SPEC
 _ALLOWED_TRACKER_PATHS = frozenset(path for _, _, path in _TRACKER_SPEC.values())
 
 _SECRET_PATTERNS = [

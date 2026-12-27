@@ -88,26 +88,66 @@ def native_diagnostics(events, reason, exit_code=None):
     status = final.get('api_error_status')
     if type(status) is not int or not 100 <= status <= 599:
         status = None
+    structured_map = {
+        'model_not_found': 'model_unavailable',
+        'authentication_error': 'authentication_failed',
+        'authentication_failed': 'authentication_failed',
+        'invalid_api_key': 'authentication_failed',
+        'permission_error': 'permission_denied',
+        'rate_limit_error': 'rate_limited',
+        'rate_limit': 'rate_limited',
+        'invalid_request_error': 'invalid_request',
+    }
+    status_map = {
+        401: 'authentication_failed',
+        403: 'permission_denied',
+        429: 'rate_limited',
+        404: 'resource_unavailable',
+        400: 'invalid_request',
+    }
     category = None
-    if 'claude code' in text and 'does not support this model' in text:
-        category = 'native_cli_incompatible'
-    elif 'model_not_found' in text or 'issue with the selected model' in text:
-        category = 'model_unavailable'
-    elif any(marker in text for marker in ('authentication_error', 'authentication_failed',
-                                           'invalid_api_key', 'invalid bearer', 'not logged in')) or status == 401:
-        category = 'authentication_failed'
-    elif 'permission_error' in text or 'forbidden' in text or status == 403:
-        category = 'permission_denied'
-    elif 'rate_limit_error' in text or 'rate_limit' in text or status == 429:
-        category = 'rate_limited'
-    elif status == 404:
-        category = 'resource_unavailable'
-    elif 'connection error' in text or 'unable to connect' in text:
-        category = 'connection_failed'
-    elif status == 400:
-        category = 'invalid_request'
-    elif messages or final.get('is_error') is True:
-        category = 'unclassified_provider_error'
+    for ev in (*messages, final):
+        if not isinstance(ev, dict):
+            continue
+        err = ev.get('error')
+        codes = []
+        if isinstance(err, str):
+            codes.append(err.lower())
+        elif isinstance(err, dict):
+            for k in ('type', 'code'):
+                if isinstance(err.get(k), str):
+                    codes.append(err[k].lower())
+        msg = ev.get('message')
+        if isinstance(msg, dict) and isinstance(msg.get('error'), dict):
+            for k in ('type', 'code'):
+                if isinstance(msg['error'].get(k), str):
+                    codes.append(msg['error'][k].lower())
+        for code in codes:
+            if code in structured_map:
+                category = structured_map[code]
+                break
+        if category is not None:
+            break
+    if category is None:
+        if 'claude code' in text and 'does not support this model' in text:
+            category = 'native_cli_incompatible'
+        elif 'model_not_found' in text or 'issue with the selected model' in text:
+            category = 'model_unavailable'
+        elif any(marker in text for marker in ('authentication_error', 'authentication_failed',
+                                               'invalid_api_key', 'invalid bearer', 'not logged in')) or status == 401:
+            category = 'authentication_failed'
+        elif 'permission_error' in text or 'forbidden' in text or status == 403:
+            category = 'permission_denied'
+        elif 'rate_limit_error' in text or 'rate_limit' in text or status == 429:
+            category = 'rate_limited'
+        elif status == 404:
+            category = 'resource_unavailable'
+        elif 'connection error' in text or 'unable to connect' in text:
+            category = 'connection_failed'
+        elif status == 400:
+            category = 'invalid_request'
+        elif messages or final.get('is_error') is True:
+            category = 'unclassified_provider_error'
     subtype = final.get('subtype')
     if subtype not in ('success', 'error_during_execution', 'error_max_turns',
                        'error_max_budget_usd', 'error_max_structured_output_retries'):

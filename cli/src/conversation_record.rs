@@ -481,7 +481,7 @@ impl Session {
                 .collect();
             let last = mine.last();
             let idle_s = self.idle_secs(agent, last.map(|j| **j));
-            let ttl_s = self.effective_cache_ttl_s(agent);
+            let ttl_s = self.effective_cache_ttl_s(agent).unwrap_or(u64::MAX);
             let open_edit_tx = self.edit_tx_guard && last.is_some_and(|j| !j.touched.is_empty() && !j.ran);
             let price = self.price_of(agent);
             let mut signals = context_policy::Signals {

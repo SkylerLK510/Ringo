@@ -3,7 +3,7 @@ set -eu
 
 REPO="${RINGO_RELEASE_REPO:-SkylerLK510/Ringo}"
 TAG="${RINGO_RELEASE_TAG:-latest}"
-STATE="${RINGO_RELEASE_HOME:-$HOME/.local/share/ringo}"
+STATE="${RINGO_RELEASE_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/ringo}"
 
 if [ -n "${RINGO_INSTALL_DIR:-}" ]; then
   INSTALL_DIR="$RINGO_INSTALL_DIR"
@@ -17,10 +17,22 @@ else
   EXISTING_DIR=""
   case "$EXISTING_BIN" in
     /*)
-      # -O is not POSIX, but bash, dash, ash and zsh have it; a shell without it fails the test, taking nothing over.
-      # shellcheck disable=SC3067
-      if [ -f "$EXISTING_BIN" ] && [ ! -L "$EXISTING_BIN" ] && [ -O "$EXISTING_BIN" ] && [ "$(id -u)" != 0 ] \
-          && LC_ALL=C grep -q RINGO_RELEASE_HOME "$EXISTING_BIN" 2>/dev/null; then
+      if command -v python3 >/dev/null 2>&1 && python3 - "$EXISTING_BIN" <<'PYOWN'
+import os, stat, sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+try:
+    st = os.lstat(path)
+    uid = os.getuid()
+    if uid == 0 or not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
+        sys.exit(1)
+    if b"RINGO_RELEASE_HOME" not in path.read_bytes():
+        sys.exit(1)
+except OSError:
+    sys.exit(1)
+PYOWN
+      then
         EXISTING_DIR="$(dirname "$EXISTING_BIN")"
       fi
       ;;
@@ -114,7 +126,8 @@ try:
     commit = manifest["commit"]
     asset = manifest["assets"].get(target)
     if asset is None:
-        sys.exit(f"ringo install: no prebuilt for {target}; build from source with "
+        available = ", ".join(sorted(manifest["assets"])) or "none"
+        sys.exit(f"ringo install: no prebuilt for {target} (available: {available}); build from source with "
                  "cargo install --locked --path cli in a checkout")
     name, digest = asset["name"], asset["sha256"]
     if (not re.fullmatch("[0-9a-f]{40}", commit)
@@ -134,7 +147,7 @@ EXPECTED="$3"
 echo "Downloading Ringo (${TARGET}) from ${BASE_URL}..."
 fetch "${BASE_URL}/${ASSET}" "$SCRATCH/$ASSET"
 
-python3 - "$SCRATCH/$ASSET" "$EXPECTED" "$STATE/install" "$COMMIT" "$INSTALL_DIR" <<'PYINSTALL'
+python3 - "$SCRATCH/$ASSET" "$EXPECTED" "$STATE/install" "$COMMIT" "$INSTALL_DIR" "$SCRATCH/manifest.json" <<'PYINSTALL'
 import fcntl
 import hashlib
 import json
@@ -145,8 +158,11 @@ import sys
 import tarfile
 import tempfile
 
-archive, expected, state, commit, install = sys.argv[1:]
-archive, state, install = map(Path, (archive, state, install))
+archive, expected, state, commit, install, manifest_path = sys.argv[1:]
+archive, state, install, manifest_path = map(Path, (archive, state, install, manifest_path))
+manifest_data = json.loads(manifest_path.read_text())
+required_files = tuple(manifest_data.get("runtime_files") or ("ringo.py", "scripts/bench_latency.py"))
+required_dirs = tuple(manifest_data.get("runtime_dirs") or ("src", "prompts", "plans", "local_worker"))
 with archive.open("rb") as source:
     if hashlib.file_digest(source, "sha256").hexdigest() != expected:
         sys.exit(f"ringo install: SHA-256 mismatch for {archive.name}")
@@ -167,8 +183,9 @@ with tempfile.TemporaryDirectory(prefix="unpack-", dir=state) as tmp:
             source.extractall(bundle, members)
 
     binary = bundle / "ringo"
-    if not (binary.is_file() and (bundle / "ringo.py").is_file()
-            and all((bundle / name).is_dir() for name in ("prompts", "plans", "local_worker"))):
+    if not (binary.is_file()
+            and all((bundle / name).is_file() for name in required_files)
+            and all((bundle / name).is_dir() for name in required_dirs)):
         sys.exit("ringo install: archive is missing its binary or runtime files")
     binary.chmod(0o755)
     binary_digest = hashlib.sha256(binary.read_bytes()).hexdigest()
@@ -190,8 +207,8 @@ with tempfile.TemporaryDirectory(prefix="unpack-", dir=state) as tmp:
         try:
             meta = json.loads((folder / ".prebuilt.json").read_text())
             return (meta.get("archive_sha256") == expected
-                    and (folder / "ringo.py").is_file()
-                    and all((folder / name).is_dir() for name in ("prompts", "plans", "local_worker"))
+                    and all((folder / name).is_file() for name in required_files)
+                    and all((folder / name).is_dir() for name in required_dirs)
                     and same_runtime(folder)
                     and hashlib.sha256((folder / "ringo").read_bytes()).hexdigest() == binary_digest)
         except (OSError, ValueError, AttributeError):

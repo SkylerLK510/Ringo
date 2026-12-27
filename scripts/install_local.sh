@@ -19,7 +19,7 @@ EOF
 
 REF="HEAD"
 INSTALL_DIR="${RINGO_INSTALL_DIR:-}"
-STATE="${RINGO_RELEASE_HOME:-$HOME/.local/share/ringo}"
+STATE="${RINGO_RELEASE_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/ringo}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -70,10 +70,22 @@ if [ -z "$INSTALL_DIR" ]; then
   EXISTING_DIR=""
   case "$EXISTING_BIN" in
     /*)
-      # -O is not POSIX, but bash, dash, ash and zsh have it; a shell without it fails the test, taking nothing over.
-      # shellcheck disable=SC3067
-      if [ -f "$EXISTING_BIN" ] && [ ! -L "$EXISTING_BIN" ] && [ -O "$EXISTING_BIN" ] && [ "$(id -u)" != 0 ] \
-          && LC_ALL=C grep -q RINGO_RELEASE_HOME "$EXISTING_BIN" 2>/dev/null; then
+      if command -v python3 >/dev/null 2>&1 && python3 - "$EXISTING_BIN" <<'PYOWN'
+import os, stat, sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+try:
+    st = os.lstat(path)
+    uid = os.getuid()
+    if uid == 0 or not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
+        sys.exit(1)
+    if b"RINGO_RELEASE_HOME" not in path.read_bytes():
+        sys.exit(1)
+except OSError:
+    sys.exit(1)
+PYOWN
+      then
         EXISTING_DIR="$(dirname "$EXISTING_BIN")"
       fi
       ;;
@@ -107,6 +119,7 @@ TARGET_DIR="${CARGO_TARGET_DIR:-${STATE}/install/target}"
 case "$TARGET_DIR" in /*) ;; *) TARGET_DIR="$(pwd)/$TARGET_DIR" ;; esac
 python3 - "$WORKTREE" "$TARGET_DIR" "${STATE}/install" "$COMMIT" "$INSTALL_DIR" <<'PYLOCAL'
 import fcntl
+import json
 import os
 from pathlib import Path
 import shutil
@@ -117,15 +130,25 @@ import tempfile
 src, target, install_root, commit, install_dir = sys.argv[1:]
 src, target, install_root, install_dir = map(Path, (src, target, install_root, install_dir))
 
+manifest_file = src / "runtime-manifest.json"
+rt = (
+    json.loads(manifest_file.read_text(encoding="utf-8"))
+    if manifest_file.is_file()
+    else {
+        "runtime_files": ["ringo.py", "scripts/bench_latency.py"],
+        "runtime_dirs": ["src", "prompts", "plans", "local_worker"],
+    }
+)
+manifest_paths = [*rt["runtime_files"], *(f"{d}/" for d in rt["runtime_dirs"])]
+file_set, dir_set = set(rt["runtime_files"]), set(rt["runtime_dirs"])
 tracked = subprocess.check_output(
-    ["git", "-c", "core.fsmonitor=false", "-C", str(src), "ls-files", "-z", "--",
-     "ringo.py", "src/", "prompts/", "plans/", "local_worker/", "scripts/bench_latency.py"]
+    ["git", "-c", "core.fsmonitor=false", "-C", str(src), "ls-files", "-z", "--", *manifest_paths]
 )
 runtime = [Path(os.fsdecode(name)) for name in tracked.split(b"\0") if name]
 runtime = [
     p for p in runtime
-    if p.as_posix() in {"ringo.py", "scripts/bench_latency.py"}
-    or p.parts[0] in {"src", "prompts", "plans", "local_worker"}
+    if p.as_posix() in file_set
+    or p.parts[0] in dir_set
 ]
 
 install_root.mkdir(parents=True, exist_ok=True)

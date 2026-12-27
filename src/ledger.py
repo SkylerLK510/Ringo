@@ -33,7 +33,18 @@ class Usage(Exception):
 
 
 def state_root():
-    return Path(os.environ.get('RINGO_RELEASE_HOME') or Path.home() / '.local/share/ringo')
+    override = os.environ.get('RINGO_RELEASE_HOME')
+    if override:
+        return Path(override)
+    if os.name == 'nt':
+        local = os.environ.get('LOCALAPPDATA')
+        if local:
+            return Path(local) / 'ringo'
+    else:
+        xdg = os.environ.get('XDG_DATA_HOME')
+        if xdg:
+            return Path(xdg) / 'ringo'
+    return Path.home() / '.local' / 'share' / 'ringo'
 
 
 def whole(x):
