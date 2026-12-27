@@ -872,6 +872,9 @@ impl Session {
         if let Some(untold) = untold {
             self.told.insert(agent, untold);
         }
+        if std::mem::take(&mut self.jobs[id - 1].had_fork_notice) {
+            self.fork_notice.insert(agent);
+        }
         if let Some(FreshRollback {
             thread: old,
             usage,

@@ -126,6 +126,21 @@ pub(crate) fn without_command_paths(command: &str) -> String {
     out
 }
 
+/// The command as the always-ask rules read it beside how it is written, each time with its paths cut
+/// (`without_command_paths`): with its quotes as spaces, so what a shell is handed as one word (`zsh -lc 'sudo ls'`) is
+/// seen as the command it is, and with its quotes left out, as a shell joins what they part (`su'do' ls`, `pu\sh`).
+/// Only for matching, as above.
+fn as_a_shell_reads(command: &str) -> [String; 3] {
+    let quote = |c: char| matches!(c, '\'' | '"' | '\\');
+    let open: String = command.chars().map(|c| if quote(c) { ' ' } else { c }).collect();
+    let joined: String = command.replace("\\\n", "").chars().filter(|c| !quote(*c)).collect();
+    [
+        without_command_paths(command),
+        without_command_paths(&open),
+        without_command_paths(&joined),
+    ]
+}
+
 /// Whether a shell line runs a `git push` that can overwrite or delete what is on the remote, wherever the flag
 /// sits: `-f` or a short-flag group with `f` or `d`, `--force*`, `--delete`, `--mirror`, `--prune`, or a `+ref` /
 /// `:ref` refspec.
@@ -196,6 +211,16 @@ pub fn rule_covers(rule: &str, p: &Permission) -> bool {
 /// `Session::always_asks` decides it: a command named by its path (`/usr/bin/sudo`) counts as its name, and any push
 /// that can overwrite or delete what is on the remote asks however it is spelled.
 pub fn always_asks(rules: &[String], p: &Permission) -> bool {
+    if p.is_question() {
+        return false;
+    }
+    if p.kind == parse::PermissionKind::CodexFileApproval && !p.files.is_empty() {
+        return p.files.iter().any(|path| {
+            ["Edit", "Write"]
+                .iter()
+                .any(|tool| always_asks(rules, &workbench::gate::file(tool, path)))
+        });
+    }
     if p.tool == parse::WORK {
         // Ringo's own tool: the commands in the script, and the files outside its folder. Those inside it checks.
         use workbench::gate::{as_bash, file};
@@ -212,22 +237,22 @@ pub fn always_asks(rules: &[String], p: &Permission) -> bool {
             || p.wants.reads.iter().any(|path| always_asks(rules, &file("Read", path)))
             || p.wants.writes.iter().any(change);
     }
-    let bare = (p.tool == "Bash")
+    let command = (p.tool == "Bash")
         .then(|| p.input.get("command").and_then(|c| c.as_str()))
-        .flatten()
-        .map(|c| (c, without_command_paths(c)))
-        .filter(|(c, bare)| c != bare)
-        .map(|(_, bare)| {
+        .flatten();
+    let readings = command.map(as_a_shell_reads).unwrap_or_default();
+    let read_as: Vec<Permission> = readings
+        .iter()
+        .filter(|other| command.is_some_and(|c| c != other.as_str()))
+        .map(|other| {
             let mut q = p.clone();
-            q.input["command"] = serde_json::Value::String(bare);
+            q.input["command"] = other.as_str().into();
             q
-        });
+        })
+        .collect();
     rules
         .iter()
-        .any(|rule| rule_covers(rule, p) || bare.as_ref().is_some_and(|q| rule_covers(rule, q)))
-        || (p.tool == "Bash"
-            && p.input
-                .get("command")
-                .and_then(|c| c.as_str())
-                .is_some_and(rewrites_remote))
+        .any(|rule| rule_covers(rule, p) || read_as.iter().any(|q| rule_covers(rule, q)))
+        || command.is_some_and(rewrites_remote)
+        || readings.iter().any(|c| rewrites_remote(c))
 }

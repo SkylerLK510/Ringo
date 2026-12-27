@@ -126,21 +126,44 @@ impl StepMeta {
     }
 }
 
-/// An agent asking before it acts (Claude's `can_use_tool` control request; verified with Claude Code 2.1.316).
+/// Protocol flavor of a waiting [`Permission`] request, so responses and policy checks never rely
+/// on string heuristics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PermissionKind {
+    #[default]
+    Claude,
+    CodexElicitation,
+    CodexCommandApproval,
+    CodexFileApproval,
+    Question,
+}
+
+/// An agent asking before it acts (Claude's `can_use_tool`, Codex approvals, or a structured question card).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Permission {
     /// The id the answer must carry.
     pub id: String,
+    pub kind: PermissionKind,
     pub tool: String,
-    /// The tool's input exactly as sent: an allow answer returns it unchanged.
+    /// The tool's input exactly as sent: an allow answer returns it unchanged (or with `answers` for questions).
     pub input: Value,
     /// What it wants to do, for the prompt: the command, the file, the address, or the connector tool and input.
     pub what: String,
     /// The permission rule an "allow for this session" answer adds, as Claude writes rules: `Bash(git status)`, a
     /// tool name.
     pub rule: String,
+    /// Files touched by a Codex `fileChange` approval request (checked against always-ask rules for every file).
+    pub files: Vec<String>,
+    /// Structured questions when `kind == PermissionKind::Question`.
+    pub questions: Option<Vec<crate::questions::Question>>,
     /// For a call to Ringo's own tool, what is in it that the owner has a say in.
     pub wants: Box<crate::workbench::gate::Wants>,
+}
+
+impl Permission {
+    pub fn is_question(&self) -> bool {
+        self.kind == PermissionKind::Question && self.questions.is_some()
+    }
 }
 
 /// Whose total a reported reasoning-token count belongs to.
@@ -237,6 +260,8 @@ pub enum Note {
     Fail(String),
     /// The agent waits for the owner's answer before it acts.
     Permission(Permission),
+    /// A pending server request (its id) was withdrawn before the owner answered it.
+    Withdraw(String),
     /// A control request Ringo does not serve (its id): it is refused at once, so the turn never waits on it.
     Unserved(String),
     /// Codex: the thread and the turn now running, which a `turn/steer` names.

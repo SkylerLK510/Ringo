@@ -3,14 +3,15 @@
 Before: [alerts and mentions](2-ALERTS-AND-MENTIONS.md) · [Back to the plan](../CODING-APP-PARITY-PLAN.md) ·
 Next: [more agents and one MCP list](4-MORE-AGENTS-AND-MCP.md)
 
-**Status:** not built. **Needs:** nothing first, but see [the desktop plan](#beside-the-desktop-plan).
+**Status:** built, except the parts under [Not built yet](#not-built-yet). **Needs:** nothing first, but see
+[the desktop plan](#beside-the-desktop-plan).
 
 **Goal:** the owner agrees to a plan before anything is built, agents can ask a real question, and a conversation can be
 taken in a second direction without losing the first.
 
 "Fork" here means a conversation. It has nothing to do with forking a repository.
 
-## What is there today
+## What was there before
 
 | Thing | Where |
 | --- | --- |
@@ -35,6 +36,8 @@ One card, for one to four questions, each with its choices, "something else" as 
 | Claude | A permission request for `AskUserQuestion`: `questions`, each with `question`, `header`, `options` and `multiSelect` | Allow, with `updatedInput` holding the same `questions` and `answers`, a map from the question's text to the label ([reference](https://code.claude.com/docs/en/agent-sdk/user-input)) |
 | Codex | `item/tool/requestUserInput`: `questions`, each with `id`, `header`, `question`, `options`, `isOther` and `isSecret` | `answers`, a map from the question's `id` |
 
+- Known shapes: codex-cli 0.179.0 and 0.180.0 (`SUPPORTED_CODEX_QUESTION_VERSIONS`), whose schemas are the same here. Two
+  questions with one name, or more than eight choices, are refused.
 - Codex marks this as experimental. Read its shape from `codex app-server generate-json-schema` for each version that is
   supported, and turn the tool off for a version whose shape is not known.
 - Refuse a question with `isSecret` until [file 5](5-SECRETS-AND-SCHEDULES.md) is built. Its answer would be in the
@@ -56,6 +59,11 @@ In ask mode, start the thread with `approvalPolicy: "on-request"` and serve `ite
   cannot be found, decline.
 - Auto mode keeps Codex's own reviewer. Read mode keeps `never`.
 - Codex's sandbox stays on. A yes covers one action outside it.
+- Codex sends a command as `/bin/zsh -lc 'sudo ls'`. The always-ask rules read what is inside the quotes, for every agent.
+- An approval for a host, for typing into a program that runs, or for deleting a file says so and has no "for this
+  session". One of a kind that Ringo does not know, that leaves out a file or a host, or that names another thread or
+  turn is declined.
+- Codex 0.180.0 may let its own reviewer answer unless told otherwise, so ask mode also sends `approvalsReviewer: "user"`.
 - Check whether a turn that waits a long time keeps its connection. This has not been tried.
 
 ## Pull request 3.4: plan, approve, build
@@ -70,9 +78,13 @@ In ask mode, start the thread with `approvalPolicy: "on-request"` and serve `ite
 | `/plan drop` | Puts it away |
 
 - The plan is a file in Ringo's state, not in the project. When a task is selected it belongs to that task.
-- Approval holds the digest of the text that was on screen. If the text changed since, show it again.
+- Approval holds the digest of the text that was on screen. If the text changed since, show it again. A yes to a warning
+  covers what the warning named, not what changed after it.
 - Building uses the session's mode and never raises it. In read mode, say so and start nothing.
-- If the project changed since the plan was written, name the files of the plan that changed, and ask.
+- If the project changed since the plan was written, name the files of the plan that changed, and ask. A plan that was
+  approved before can be built again, after a yes: a build can fail half way.
+- An agent's plan never goes over one that another shell or the editor wrote since that agent began.
+- A plan of no task's goes on with its conversation after a restart.
 - Any agent can build another's plan. The approved text is sent whole.
 - `ringo check` decides whether it is done, not the plan's own list.
 
@@ -92,8 +104,13 @@ the input. The first conversation is kept and is in `ringo --resume`.
   goes back in files.
 - Do not count tokens twice. Codex reports a thread's total so far, so the fork must start from the total at the fork
   (`usage_so_far` in `cli/src/lib.rs`). When that is not known, the first turn is unknown, not zero.
-- Approvals given "for this session", a plan's approval and queued lines do not come along.
+- Approvals given "for this session", a plan's approval and queued lines do not come along. A plan of no task's comes
+  along as a draft. A plan of a task's is the task's: every shell that selects the task sees the same one, a fork too, and
+  building it a second time asks first.
+- Turns are numbered again after a restart. When that changes a number, the shell says which became which.
 - A failed fork leaves the first conversation in use.
+- Copies that wait to be applied stay with the first conversation, and the shell names them. A fork is refused while a
+  yes or no, a check, a git command or a background command of the conversation is open: they name its jobs by number.
 
 ## Pull request 3.6: a talk survives a restart
 
@@ -118,10 +135,20 @@ The [desktop plan](../DESKTOP-APP.md#taking-the-core-out-of-the-terminal) moves 
 - Token totals after a fork equal the sum of the turns.
 - A restart at each step of a talk.
 
+## Not built yet
+
+- The cost of the question tools was not measured, so they are on only in a `/plan` turn.
+- No question and no command approval has come from a real turn of either agent. They were tried with stand-ins that
+  follow the schemas. `thread/fork` was tried with the real codex-cli 0.180.0 and a copy of a saved conversation: the fork
+  had two of its three turns, and the first was unchanged. `--fork-session` was not tried for real.
+- How long Codex waits for an answer is not known.
+- The shell draws nothing while Codex forks a conversation. It took 1.6 s here, and is given up after 10.
+- The first turn after a fork from a turn whose total was not kept is unknown, as planned.
+
 ## What I will check
 
-- [ ] A late key press cannot answer a newer question
-- [ ] The always-ask list holds for Codex, also after "for this session"
-- [ ] What is built is the text that was approved, and approval raises no permission
-- [ ] A fork changes neither the first conversation nor any file, and counts nothing twice
+- [x] A late key press cannot answer a newer question
+- [x] The always-ask list holds for Codex, also after "for this session"
+- [x] What is built is the text that was approved, and approval raises no permission
+- [x] A fork changes neither the first conversation nor any file, and counts nothing twice
 - [ ] The cost of the question tools is measured and written down before they are on for every turn
