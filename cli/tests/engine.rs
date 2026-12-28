@@ -2465,6 +2465,38 @@ fn a_picked_record_reaches_the_agent_with_the_command_and_the_lines_to_open() {
 }
 
 #[test]
+fn a_fresh_start_can_open_what_its_earlier_commands_printed_and_so_can_the_next_turn() {
+    let r = repo("kept-outputs");
+    let talks = CLAUDE_TALKS.replace(r#""content":"ok""#, r#""content":"42 rows late""#);
+    let claude = fake(&root(), "claude-kept-outputs", &talks);
+    for on in [false, true] {
+        let mut s = session(&r, agent("claude"), &claude);
+        s.record_outputs = on;
+        let argv = || fs::read_to_string(format!("{}.argv", claude.display())).unwrap();
+        said(&mut s, "claude", "BASH");
+        said(&mut s, "claude", "GROW"); // its window passes the handoff size
+        assert!(
+            !argv().contains("outputs.md"),
+            "a conversation that goes on has its output"
+        );
+        let id = said(&mut s, "claude", "then");
+        let file = s.job(id).unwrap().dir.join("outputs.md");
+        let (heard, resumed) = claude_heard(&claude);
+        assert!(!resumed && heard.ends_with("The owner's new message:\nthen"), "{heard}");
+        assert_eq!((file.exists(), heard.contains("outputs.md")), (on, on), "{heard}");
+        let rule = format!("Read(/{})", file.display());
+        assert_eq!(argv().lines().any(|a| a == rule), on, "{}", argv());
+        if on {
+            assert!(fs::read_to_string(&file).unwrap().contains("$ true\n42 rows late\n"));
+        }
+        said(&mut s, "claude", "again");
+        let (heard, resumed) = claude_heard(&claude);
+        assert_eq!((heard.as_str(), resumed), ("again", true), "told once");
+        assert_eq!(argv().lines().any(|a| a == rule), on, "{}", argv());
+    }
+}
+
+#[test]
 fn a_long_conversation_starts_fresh_after_a_restart_and_keeps_the_turns_before_it() {
     let r = repo("restart-long");
     let (codex, claude) = (

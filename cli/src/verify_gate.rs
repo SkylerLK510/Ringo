@@ -378,7 +378,7 @@ fn is_sensitive_env_key(key: &str) -> bool {
         || upper == "AWS_SECRET_ACCESS_KEY"
 }
 
-fn strip_ansi_and_controls(s: &str) -> String {
+pub(crate) fn strip_ansi_and_controls(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {

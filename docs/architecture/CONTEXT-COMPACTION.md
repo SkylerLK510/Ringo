@@ -18,6 +18,32 @@ On recorded sessions it held 53% of the details agents went back to in the next 
 and 12 points fewer of the ordinary words. See [Picking what a fresh agent is told](../research/SELECTED-RECORD.md) for
 the method, sources and limits. It has not been compared in live use.
 
+## Experimental command output for a fresh start
+
+Ringo's record names the commands of a conversation and leaves out what they printed, which the conversation it replaces
+held. Set `RINGO_RECORD_OUTPUTS=1` before starting Ringo to have a fresh start of Claude or Codex write that output to
+`outputs.md` in the new turn's job folder and add one paragraph after the record that says where it is. With the option
+off, no log is read, no file is written and the text sent is the same as before. No model call is added.
+
+- The file is made from the raw logs of that agent's own turns in this conversation: Claude's `Bash` and `PowerShell`
+  calls and Codex's shell commands. Other agents' output, subagents' output, file reads, connectors, web results and
+  commands run with Ringo's own tool are not in it. Turns before a restart, `/fork` or `/clear` are not in it either.
+- Only that file is opened to the turn and to the turns that go on from it, not the raw logs or the job folder. On Unix
+  only you can read it. It stays with the session, as the logs it comes from do. After a restart or in a fork it is no
+  longer opened.
+- Lines that may hold a credential are left out. So is all output of a command that shows the environment, prints a
+  variable whose name says it is a secret, names an `.env` file or a known secrets file, or is known to print a
+  credential (`gh auth token`). This filter is heuristic: it can miss a secret, for one a script prints without a name,
+  and it hides some harmless output. Keep the file private.
+- A Codex command whose log does not say which conversation ran it is left out, as it may be a subagent's.
+- At most 32 MiB of logs are read, newest turn first. The file keeps at most 32,000 bytes of one output (its start and
+  end) and about 2 MB in all, and says so when something is missing.
+- The output is what a command printed then. It can be out of date, and the agent is not told to trust it over the files.
+- When nothing was printed, the file cannot be written, or the agent runs in a container or over SSH, the turn starts as
+  it does without the option.
+
+It has not been compared in live use through Ringo.
+
 ## Experimental repeated lines in Adaptive handoffs
 
 Set `RINGO_COMPACT_REPEATS=1` when starting a build containing this experiment to try it
