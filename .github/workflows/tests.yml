@@ -4,6 +4,11 @@ on:
   pull_request:
   workflow_call:
 
+concurrency:
+  # Cancel superseded PR runs; never cancel release.yml workflow_call checks.
+  group: tests-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -12,9 +17,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install pinned Rust style tools
         run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: cli -> target
+          prefix-key: rust-style-1.99.1
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
       - name: Check Rust formatting
         run: cargo +1.99.1 fmt --manifest-path cli/Cargo.toml --all --check
       - name: Lint all Rust targets
@@ -24,8 +34,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.11'
       - name: Install the pinned Python linter
@@ -37,7 +47,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Provision Linux worker containment
         run: |
           sudo apt-get update
@@ -52,10 +62,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.11'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: cli -> target
+          prefix-key: containment-scenariorun
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+      - name: Cache pinned Codex archive and model catalog
+        id: codex-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/codex-downloads
+          key: codex-rust-v0.169.0-9af4d751fce183fa-1384625c0b6b3e67
       - name: Resolve the offline test image to an immutable local ID
         run: |
           docker pull python:3.11
@@ -84,13 +105,18 @@ jobs:
         run: cargo build --manifest-path cli/Cargo.toml --locked --features turnrun --bin scenariorun
       - name: Build the pinned Codex subscription profile without inference
         run: |
-          curl --fail --location --max-time 300 --output "$RUNNER_TEMP/codex.tar.gz" \
-            https://github.com/openai/codex/releases/download/rust-v0.169.0/codex-x86_64-unknown-linux-musl.tar.gz
-          curl --fail --location --max-time 60 --output "$RUNNER_TEMP/models.json" \
-            https://raw.githubusercontent.com/openai/codex/rust-v0.169.0/codex-rs/models-manager/models.json
-          python src/turnrun_codex_image.py --archive "$RUNNER_TEMP/codex.tar.gz" \
+          mkdir -p "$RUNNER_TEMP/codex-downloads"
+          if [ ! -f "$RUNNER_TEMP/codex-downloads/codex.tar.gz" ]; then
+            curl --fail --location --max-time 300 --output "$RUNNER_TEMP/codex-downloads/codex.tar.gz" \
+              https://github.com/openai/codex/releases/download/rust-v0.169.0/codex-x86_64-unknown-linux-musl.tar.gz
+          fi
+          if [ ! -f "$RUNNER_TEMP/codex-downloads/models.json" ]; then
+            curl --fail --location --max-time 60 --output "$RUNNER_TEMP/codex-downloads/models.json" \
+              https://raw.githubusercontent.com/openai/codex/rust-v0.169.0/codex-rs/models-manager/models.json
+          fi
+          python src/turnrun_codex_image.py --archive "$RUNNER_TEMP/codex-downloads/codex.tar.gz" \
             --archive-sha256 9af4d751fce183faedea629437d5252dbf458eeb04130cf4f97be844621ea985 \
-            --catalog "$RUNNER_TEMP/models.json" \
+            --catalog "$RUNNER_TEMP/codex-downloads/models.json" \
             --catalog-sha256 1384625c0b6b3e67d3c60da29becea2b017f2c283fc1e2d05b8edafb4698eb10 \
             --platform x86_64-unknown-linux-musl --base "$RINGO_TEST_IMAGE" \
             --work "$RUNNER_TEMP/ringo-codex-image"
@@ -123,11 +149,12 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python: ['3.11', '3.14']
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m unittest discover -s tests -t . -q
+      - name: Run Python test suite in parallel
+        run: python scripts/run_python_tests.py --slowest 10
         env:
           RINGO_RELEASE_HOME: ${{ runner.temp }}/ringo-ci-state
 
@@ -138,33 +165,43 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        # gate_context took 10 of the 16 minutes on macOS, so it runs beside the others
+        # gate_context replays large differential context fixtures at opt-level 1, so it runs beside the others.
         group: [context, rest]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0  # the context gate replays this repository's own history
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.14'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: cli -> target
+          prefix-key: cli-${{ matrix.group }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
+        with:
+          tool: nextest
       - if: matrix.group == 'context'
-        run: cargo test --locked --all-features --test gate_context
+        run: cargo nextest run --locked --profile ci --all-features --test gate_context
         working-directory: cli
         env:
           RINGO_RELEASE_HOME: ${{ runner.temp }}/ringo-cli-state
           # Light optimization reduces the time to replay the large context fixtures.
           CARGO_PROFILE_TEST_OPT_LEVEL: '1'
-      # every other target, listed by cargo so a new test cannot be left out; every failing one, not just the first.
-      # The feature adds the turn runner.
+      # Every other target, discovered dynamically by nextest so a new test cannot be left out; every failure runs.
+      # The turnrun feature adds the measurement runner binaries and gate tests.
       - if: matrix.group == 'rest'
         shell: bash
         run: |
-          # written with no newline: Windows would leave a carriage return on the last name
+          # Written with no newline: Windows would leave a carriage return on the last name.
           tests=$(cargo metadata --no-deps --format-version 1 | python -c 'import json, sys; sys.stdout.write(" ".join("--test " + t["name"] for t in json.load(sys.stdin)["packages"][0]["targets"] if t["kind"] == ["test"] and t["name"] != "gate_context"))')
           status=0
-          cargo test --locked --no-fail-fast --all-features --lib --bins $tests || status=1
+          cargo nextest run --locked --profile ci --all-features --lib --bins $tests || status=1
           cargo build --locked --all-features --examples || status=1  # compiled, as plain `cargo test` does
-          cargo test --locked --no-fail-fast --all-features --doc || status=1
+          if grep -rnq '/// ```' src/; then
+            cargo test --locked --no-fail-fast --all-features --doc || status=1
+          fi
           exit $status
         working-directory: cli
         env:

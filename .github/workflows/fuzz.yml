@@ -1,0 +1,103 @@
+name: Fuzz and extended property tests
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'libFuzzer target to run (or "all")'
+        required: false
+        default: 'all'
+      duration_seconds:
+        description: 'Max seconds per libFuzzer target'
+        required: false
+        default: '120'
+      fuzz_iters:
+        description: 'Iterations per deterministic property-fuzz target'
+        required: false
+        default: '25000'
+
+permissions:
+  contents: read
+
+jobs:
+  property-fuzz:
+    name: Extended deterministic fuzz (Rust + Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.14'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: cli -> target
+          prefix-key: property-fuzz
+      - name: Compute daily fuzz seed
+        id: seed
+        run: echo "value=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+      - name: Run extended Rust property fuzz suite
+        working-directory: cli
+        run: cargo test --locked --all-features --test fuzz_properties -- --nocapture
+        env:
+          RINGO_FUZZ_SEED: ${{ steps.seed.outputs.value }}
+          RINGO_FUZZ_ITERS: ${{ inputs.fuzz_iters || '25000' }}
+          CARGO_PROFILE_TEST_OPT_LEVEL: '1'
+      - name: Run extended Python property fuzz suite
+        run: python -m unittest tests.test_fuzz_properties -v
+        env:
+          RINGO_FUZZ_SEED: ${{ steps.seed.outputs.value }}
+          RINGO_FUZZ_ITERS: ${{ inputs.fuzz_iters || '25000' }}
+
+  libfuzzer:
+    name: Coverage-guided fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_framing
+          - fuzz_parser
+          - fuzz_pyjson
+          - fuzz_redactor
+          - fuzz_copy_patch
+          - fuzz_strip_ansi
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Skip unselected target on manual dispatch
+        id: run-check
+        run: |
+          if [ "${{ inputs.target || 'all' }}" = "all" ] || [ "${{ inputs.target }}" = "${{ matrix.target }}" ]; then
+            echo "active=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "active=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install nightly Rust and cargo-fuzz
+        if: steps.run-check.outputs.active == 'true'
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly install cargo-fuzz --locked
+      - name: Restore fuzz corpus cache
+        if: steps.run-check.outputs.active == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: cli/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.sha }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Run libFuzzer target
+        if: steps.run-check.outputs.active == 'true'
+        working-directory: cli
+        run: |
+          cargo +nightly fuzz run "${{ matrix.target }}" "fuzz/corpus/${{ matrix.target }}" -- \
+            -max_total_time="${{ inputs.duration_seconds || '120' }}" \
+            -max_len=16384
+      - name: Upload crash artifacts on failure
+        if: failure() && steps.run-check.outputs.active == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: cli/fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore

@@ -40,7 +40,7 @@ PASS_KEYS = {'id', 'prompt', 'reply', 'inputs', 'batch', 'when', 'model'}
 PLAN_KEYS = {'version', 'kind', 'role', 'passes', 'prompts_dir'}
 ID = r'[A-Za-z][\w-]*'
 MAX_FINDINGS = 50  # per findings reply in a batched plan: its checker makes at most ceil(readers x 50 / batch) calls
-HEAD = re.compile(r'^#{2,4}\s*\**\s*[A-Za-z]{0,2}(\d+)\s*[.):]\s*(.*)$', re.M)
+HEAD = re.compile(r'^#{2,4}[ \t]*\**[ \t]*[A-Za-z]{0,2}(\d+)[ \t]*[.):][ \t]*(.*)$', re.M)
 SECTION = re.compile(r'^#{2,4}[ \t]*\**[ \t]*(open questions|not checked)'
                      r'(?:[ \t]*\([^\n)]*\))?[ \t]*\**[ \t]*:?[ \t]*$', re.M | re.I)
 VERDICT = re.compile(rf'^[^\w\n]*({ID}\.\d+)[^\w\n]+(KEEP|REFUTED|DUP|OPEN)\b(.*)$', re.M)
