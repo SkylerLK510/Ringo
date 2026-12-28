@@ -1484,14 +1484,14 @@ mod tests {
         ] {
             assert_eq!(pick(author, installed), want, "{author} {installed:?}");
         }
-        // the same table as check.py's, which is the one that counts
-        let check = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/check.py")).unwrap();
+        // the same table as the one `ringo check` uses, which is the one that counts
+        let vendors = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/vendors.py")).unwrap();
+        let bare = |text: &str| text.split_whitespace().collect::<String>();
         let table = "OTHER_VENDOR = {'claude': ['codex-chatgpt'], 'codex': ['claude'], 'agy': ['claude', 'codex-chatgpt'], \
-                     'grok': ['claude', 'codex-chatgpt'], 'unknown': ['codex-chatgpt', 'claude']}";
-        let check = check.split_whitespace().collect::<Vec<_>>().join(" ");
+                     'grok': ['claude', 'codex-chatgpt'], 'unknown': ['codex-chatgpt', 'claude'],}";
         assert!(
-            check.contains(table),
-            "check.py picks others now: change usual_reviewer too"
+            bare(&vendors).contains(&bare(table)),
+            "vendors.py picks others now: change usual_reviewer too"
         );
     }
 
