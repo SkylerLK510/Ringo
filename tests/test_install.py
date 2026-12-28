@@ -193,6 +193,9 @@ cp "$FIXTURE_RELEASE/$7" "$9"
         self.assertIn("--source-ref refs/heads/main", flags)
         self.assertIn("--source-digest " + COMMIT, flags)
         self.assertIn("--signer-workflow SkylerLK510/Ringo/.github/workflows/release.yml", flags)
+        # the same repository in another case is no way around the signature
+        options["RINGO_RELEASE_REPO"] = "skylerlk510/ringo"
+        self.assertNotEqual(self.install(VERIFY_STATUS="1", **options).returncode, 0)
 
     def install_with_ringo_first_on_path(self, existing_dir):
         env = dict(

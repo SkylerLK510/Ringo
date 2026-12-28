@@ -992,6 +992,28 @@ impl StagedUpdate {
             bundle: false,
         })
     }
+
+    /// Whether what is staged is still what was verified or built.
+    pub fn is_intact(&self) -> bool {
+        let (Some(parent), Some(digest)) = (self.path.parent(), self.files.get(bin_name())) else {
+            return false;
+        };
+        !self.path.is_symlink()
+            && match self.bundle {
+                true => bundle_files(parent).is_ok_and(|files| files == self.files),
+                false => verify_file_sha256(&self.path, digest),
+            }
+    }
+
+    /// What `/restart` runs once `installed` says how putting this in the place of `exe` went. One that could not go
+    /// there (a folder the owner cannot write to, a full disk) runs from where it is staged, or every restart would
+    /// come back to the old version. One that changed after it was verified never runs.
+    pub fn restart_target(&self, exe: &Path, installed: &Result<(), String>) -> PathBuf {
+        match installed {
+            Err(_) if self.is_intact() => self.path.clone(),
+            _ => exe.to_path_buf(),
+        }
+    }
 }
 
 /// Hash regular files without following links. Unexpected files also invalidate a
@@ -1535,10 +1557,7 @@ pub fn install(exe: &Path, staged: &StagedUpdate) -> Result<(), String> {
     let parent = new.parent().ok_or("missing update directory")?;
     let _lock = ringo_cli::state_file::lock(parent).map_err(|err| err.to_string())?;
     let digest = staged.files.get(bin_name()).ok_or("missing binary checksum")?;
-    if new.is_symlink()
-        || (staged.bundle && !bundle_files(parent).is_ok_and(|files| files == staged.files))
-        || (!staged.bundle && !verify_file_sha256(new, digest))
-    {
+    if !staged.is_intact() {
         return Err("the staged update changed after verification. Run the update again".into());
     }
     let say = |e: std::io::Error| {
@@ -3348,7 +3367,9 @@ shift 5 && test "$*" = "--repo SkylerLK510/Ringo --signer-workflow SkylerLK510/R
         // Reject changes between staging and restart, even with a matching local receipt.
         let runtime = install.join(new_commit).join("ringo.py");
         fs::write(&runtime, "changed").unwrap();
-        assert!(super::install(&exe, &staged).is_err());
+        let refused = super::install(&exe, &staged);
+        assert!(refused.is_err());
+        assert_eq!(staged.restart_target(&exe, &refused), exe, "a changed copy never runs");
         assert_eq!(fs::read(&exe).unwrap(), b"old-binary");
         fs::write(&runtime, "# runtime").unwrap();
         let extra = install.join(new_commit).join("extra.py");
@@ -3358,6 +3379,13 @@ shift 5 && test "$*" = "--repo SkylerLK510/Ringo --signer-workflow SkylerLK510/R
         std::os::unix::fs::symlink(&runtime, &extra).unwrap();
         assert!(super::install(&exe, &staged).is_err());
         fs::remove_file(&extra).unwrap();
+
+        // An install that cannot be written to leaves /restart the verified copy, not the old version again.
+        let nowhere = dir.join("missing").join("ringo");
+        let unwritten = super::install(&nowhere, &staged);
+        assert!(unwritten.is_err());
+        assert_eq!(staged.restart_target(&nowhere, &unwritten), staged.path);
+        assert_eq!(staged.restart_target(&exe, &Ok(())), exe);
 
         // 4. Atomic install swaps the binary in place; subsequent check at same commit returns None.
         super::install(&exe, &staged).unwrap();

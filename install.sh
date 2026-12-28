@@ -152,8 +152,9 @@ set -- $manifest_entry
 COMMIT="$1"
 ASSET="$2"
 EXPECTED="$3"
-case "$BASE_URL" in
-  https://github.com/SkylerLK510/Ringo/releases/download/*)
+# GitHub takes a repository name in any case, so any spelling of the official one is verified.
+case "$(printf '%s' "$BASE_URL" | tr '[:upper:]' '[:lower:]')" in
+  https://github.com/skylerlk510/ringo/releases/download/*)
     release_tag="${BASE_URL##*/}"
     if [ "$release_tag" = latest ]; then
       source_ref=refs/heads/main

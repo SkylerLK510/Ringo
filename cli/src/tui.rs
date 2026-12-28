@@ -9177,9 +9177,12 @@ pub fn run(start: Start) -> ExitCode {
         let _ = writeln!(std::io::stderr(), "ringo: the update was not installed: {e}");
     }
     if app.restart {
-        // Never execute a rejected staging path. The installed binary is still the safe restart target.
+        let next = match (&installed, &app.staged) {
+            (Some(installed), Some(staged)) => staged.restart_target(&exe, installed),
+            _ => exe.clone(),
+        };
         return match kept {
-            Some(kept) => restart(&exe, &kept),
+            Some(kept) => restart(&next, &kept),
             None => {
                 eprintln!("ringo: could not restart (this conversation could not be kept); run ringo --resume");
                 ExitCode::from(1)
