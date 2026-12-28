@@ -13776,6 +13776,24 @@ sleep 10 & wait $!"#;
             let log = s.jobs[id - 1].log.iter().cloned().collect::<Vec<_>>().join("\n");
             assert_eq!(log.contains("printed could not be kept"), blocked, "{log}");
         }
+        // an agent in a container cannot open a file here
+        let (mut s, agent) = ctx_session("claude", HANDOFF_AT + 1);
+        s.record_outputs = true;
+        printed(&mut s, agent, "42 rows late");
+        s.workspace = Some(workspace::WorkspaceTarget {
+            name: "box".into(),
+            kind: workspace::TargetKind::Docker {
+                container: "ringo-no-such-container".into(),
+                path: "/w".into(),
+                user: None,
+                preview_url: None,
+            },
+            local_url: None,
+            notes: None,
+        });
+        assert!(ctx_next(&mut s, agent, "go on").0);
+        let job = s.jobs.last().unwrap();
+        assert!(job.outputs.is_none() && !job.dir.join("outputs.md").exists());
         // a conversation that goes on already holds its output
         let (mut s, agent) = ctx_session("claude", 1_000);
         s.record_outputs = true;

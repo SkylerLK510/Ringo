@@ -372,7 +372,11 @@ impl Session {
             .filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
             .map(|j| (j.id, j.dir.clone()))
             .collect();
-        let with_outputs = self.record_outputs && !own.is_empty() && command_outputs::is_covered(agent.spec().adapter);
+        // An agent on another machine or in a container cannot open a file here.
+        let with_outputs = self.record_outputs
+            && !self.is_remote()
+            && !own.is_empty()
+            && command_outputs::is_covered(agent.spec().adapter);
         let brief = self.epoch_brief_enabled(agent.spec().adapter);
         let build = |fresh: bool, rich: usize, limit: usize| -> Option<Candidate> {
             let turns = if fresh { &lane[..] } else { &unheard[..] };

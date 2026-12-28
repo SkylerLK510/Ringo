@@ -27,16 +27,18 @@ off, no log is read, no file is written and the text sent is the same as before.
 
 - The file is made from the raw logs of that agent's own turns in this conversation: Claude's `Bash` calls and Codex's
   shell commands. Other agents' output, subagents' output, file reads, connectors, web results and commands run with
-  Ringo's own tool are not in it. Turns before a restart or `/clear` are not in it either.
+  Ringo's own tool are not in it. Turns before a restart, `/fork` or `/clear` are not in it either.
 - Only that file is opened to the turn and to the turns that go on from it, not the raw logs or the job folder. On Unix
-  only you can read it. It stays with the session, as the logs it comes from do. After a restart it is no longer opened.
+  only you can read it. It stays with the session, as the logs it comes from do. After a restart or in a fork it is no
+  longer opened.
 - Lines that may hold a credential are left out, and so is all output of a command that shows the environment, or names
   an `.env` file or a known secrets file. This filter is heuristic: it can miss a secret, and it hides some harmless
   lines. Keep the file private.
 - At most 32 MiB of logs are read, newest turn first. The file keeps at most 32,000 bytes of one output (its start and
   end) and about 2 MB in all, and says so when something is missing.
 - The output is what a command printed then. It can be out of date, and the agent is not told to trust it over the files.
-- When nothing was printed, or the file cannot be written, the turn starts as it does without the option.
+- When nothing was printed, the file cannot be written, or the agent runs in a container or over SSH, the turn starts as
+  it does without the option.
 
 It has not been compared in live use through Ringo.
 
