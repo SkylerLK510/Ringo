@@ -13683,6 +13683,7 @@ sleep 10 & wait $!"#;
         let id = ctx_turn(s, agent, Status::Done, 5);
         let events = match agent.spec().adapter {
             Adapter::Codex => vec![
+                serde_json::json!({"method": "turn/started", "params": {"threadId": "t", "turn": {}}}),
                 serde_json::json!({"method": "item/completed", "params": {"threadId": "t", "item": {
                 "type": "commandExecution", "command": "make report", "aggregatedOutput": output, "exitCode": 0}}}),
             ],

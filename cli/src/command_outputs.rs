@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 
 /// The most read of the turns' logs, newest turn first, and the most kept of one output and of them all.
 const LOG_BYTES: u64 = 32 << 20;
+/// The most read of the start of a log whose end alone fits, to learn whose thread it is.
+const HEAD_BYTES: u64 = 256 << 10;
 const OUTPUT_BYTES: usize = 32_000;
 const OUTPUTS_BYTES: usize = 2_000_000;
 
@@ -61,14 +63,22 @@ pub(crate) fn collect(adapter: Adapter, turns: &[(usize, PathBuf)]) -> Option<Ke
             partial = true;
             break;
         }
-        let Some((log, cut)) = tail(&dir.join("events.jsonl"), left) else {
+        let path = dir.join("events.jsonl");
+        let Some((log, cut, read)) = tail(&path, left) else {
             continue;
         };
-        left = left.saturating_sub(log.len() as u64);
+        left = left.saturating_sub(read);
         partial |= cut || log.trim_end().ends_with(crate::EVENTS_LOG_MARKER);
         let ran = match adapter {
             Adapter::Claude => claude(&log),
-            Adapter::Codex => codex(&log),
+            Adapter::Codex => {
+                // the end of a log does not say which thread is the agent's own: its start does
+                let own = match cut {
+                    true => head(&path).and_then(|start| own_thread(&start)),
+                    false => own_thread(&log),
+                };
+                own.map_or_else(Vec::new, |own| codex(&log, &own))
+            }
             _ => return None,
         };
         for ran in ran.iter().rev().filter(|r| !r.output.trim().is_empty()) {
@@ -95,8 +105,16 @@ pub(crate) fn collect(adapter: Adapter, turns: &[(usize, PathBuf)]) -> Option<Ke
     })
 }
 
-/// The last `most` bytes of a log, from the start of a line, and whether that is less than all of it.
-fn tail(path: &Path, most: u64) -> Option<(String, bool)> {
+/// The start of a log, `HEAD_BYTES` at most.
+fn head(path: &Path) -> Option<String> {
+    let mut bytes = Vec::new();
+    File::open(path).ok()?.take(HEAD_BYTES).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The last `most` bytes of a log, from the start of a line, whether that is less than all of it, and how many bytes
+/// were read for it (a line cut off at the start is read too).
+fn tail(path: &Path, most: u64) -> Option<(String, bool, u64)> {
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     let cut = len > most;
@@ -104,11 +122,15 @@ fn tail(path: &Path, most: u64) -> Option<(String, bool)> {
         file.seek(SeekFrom::Start(len - most)).ok()?;
     }
     let mut bytes = Vec::new();
-    file.take(most).read_to_end(&mut bytes).ok()?;
+    let read = file.take(most).read_to_end(&mut bytes).ok()? as u64;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     Some(match cut {
-        true => (text.split_once('\n').map_or("", |(_, rest)| rest).to_string(), true),
-        false => (text, false),
+        true => (
+            text.split_once('\n').map_or("", |(_, rest)| rest).to_string(),
+            true,
+            read,
+        ),
+        false => (text, false, read),
     })
 }
 
@@ -158,32 +180,47 @@ fn claude(log: &str) -> Vec<Ran> {
     out
 }
 
-/// The commands of a Codex turn, in its own thread.
-fn codex(log: &str) -> Vec<Ran> {
+/// The thread a Codex turn ran in: the one Ringo opened or resumed, or, on a process kept warm, whose log starts at the
+/// turn, that of the first turn. `None` when the log does not say: its commands may then be a subagent's.
+fn own_thread(log: &str) -> Option<String> {
     let mut thread: Option<String> = None;
-    let mut out = Vec::new();
     for line in log.lines() {
-        let names_thread = line.contains("turn/started") || line.contains("\"result\"") && line.contains("\"thread\"");
-        if !names_thread && !line.contains("commandExecution") {
+        if !(line.contains("turn/started") || line.contains("\"result\"") && line.contains("\"thread\"")) {
             continue;
         }
         let Ok(event) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let params = event.get("params").unwrap_or(&Value::Null);
-        // the thread Ringo opened or resumed; on a process kept warm the log starts at the turn, which is its own
         if let Some(id) = event.pointer("/result/thread/id").and_then(Value::as_str) {
             thread = Some(id.to_string());
         } else if thread.is_none() && str_of(&event, "method") == "turn/started" {
-            thread = params.get("threadId").and_then(Value::as_str).map(str::to_string);
+            thread = event
+                .pointer("/params/threadId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
         }
+    }
+    thread
+}
+
+/// The commands of a Codex turn in its `own` thread; those of another are a subagent's.
+fn codex(log: &str, own: &str) -> Vec<Ran> {
+    let mut out = Vec::new();
+    for line in log.lines().filter(|l| l.contains("commandExecution")) {
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let params = event.get("params").unwrap_or(&Value::Null);
         let item = params.get("item").unwrap_or(&Value::Null);
         if str_of(&event, "method") != "item/completed" || str_of(item, "type") != "commandExecution" {
             continue;
         }
-        let other = |t: &str| params.get("threadId").and_then(Value::as_str).is_some_and(|of| of != t);
-        if thread.as_deref().is_some_and(other) {
-            continue; // a subagent's
+        if params
+            .get("threadId")
+            .and_then(Value::as_str)
+            .is_some_and(|of| of != own)
+        {
+            continue;
         }
         let how = match (item.get("exitCode").and_then(Value::as_i64), str_of(item, "status")) {
             (Some(0), _) | (None, "" | "completed") => String::new(),
@@ -212,19 +249,32 @@ fn entry(id: usize, ran: &Ran) -> String {
 
 /// Whether a command shows the environment, or names a file that holds secrets: what those print need not look like it.
 fn may_print_secrets(command: &str) -> bool {
-    let whole = |part: &str| matches!(part.trim(), "env" | "set" | "export" | "export -p" | "declare -x");
+    let whole = |part: &str| matches!(part.trim(), "set" | "export" | "export -p" | "declare -x") || shows_env(part);
     let home = || sight::home().unwrap_or_default();
     command.split([';', '|', '&', '\n']).any(whole)
         || command
             .split(|c: char| c.is_whitespace() || "'\"`=;|&()<>".contains(c))
             .any(|word| {
-                let name = word.rsplit('/').next().unwrap_or(word);
+                let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
                 let under_home = ["~/", "$HOME/", "${HOME}/"].iter().find_map(|h| word.strip_prefix(h));
                 name == "printenv"
                     || name.starts_with(".env")
                     || under_home.is_some_and(|rest| sight::is_secret(&home().join(rest)))
-                    || word.starts_with('/') && sight::is_secret(Path::new(word))
+                    || Path::new(word).is_absolute() && sight::is_secret(Path::new(word))
             })
+}
+
+/// Whether a command is `env`, by whatever path, with no command to run: it then prints the environment.
+fn shows_env(part: &str) -> bool {
+    let mut words = part
+        .split(|c: char| c.is_whitespace() || "()`".contains(c))
+        .filter(|w| !w.is_empty() && *w != "$")
+        .skip_while(|w| w.contains('=')); // `A=1 env`
+    let is_env = words
+        .next()
+        .is_some_and(|w| w.rsplit(['/', '\\']).next() == Some("env"));
+    // an option, a variable or a redirection is not a command
+    is_env && words.all(|w| w.starts_with('-') || w.contains(['=', '<', '>']))
 }
 
 /// `STRIPE_KEY=…` and the like, which the filter for commands does not name.
@@ -296,6 +346,10 @@ mod tests {
                "command": command, "aggregatedOutput": output, "exitCode": exit, "status": status}}})
     }
 
+    fn turn_started(thread: &str) -> Value {
+        json!({"method": "turn/started", "params": {"threadId": thread, "turn": {}}})
+    }
+
     #[test]
     fn a_claude_turn_gives_its_own_bash_output_and_nothing_else() {
         let mut log = String::from("not json tool_use\n{\"type\": \"assistant\", \"tool_use\": \n");
@@ -336,8 +390,7 @@ mod tests {
     #[test]
     fn a_codex_turn_gives_the_output_of_its_own_thread() {
         let opened = json!({"id": 2, "result": {"thread": {"id": "t"}}});
-        let started = json!({"method": "turn/started", "params": {"threadId": "t", "turn": {}}});
-        for first in [opened, started] {
+        for first in [opened, turn_started("t")] {
             let log = lines(&[
                 first,
                 json!({"method": "item/started", "params": {"threadId": "t", "item": {"type": "commandExecution"}}}),
@@ -365,6 +418,30 @@ mod tests {
             );
             fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn a_codex_log_that_does_not_say_whose_thread_it_is_gives_nothing() {
+        let own = shell("t", "make report", json!("42 rows late"), json!(0), "completed");
+        let sub = shell("child", "make sub", json!("a subagent's own"), json!(0), "completed");
+        let (root, unknown) = turns("no-thread", &[lines(&[sub.clone(), own.clone()])]);
+        assert!(collect(Adapter::Codex, &unknown).is_none());
+        fs::remove_dir_all(root).unwrap();
+
+        // a log longer than what is read of it: the first turn in its end is the subagent's
+        let filler = json!({"method": "x", "params": "word ".repeat(1 << 20)}).to_string() + "\n";
+        let log = lines(&[turn_started("t")])
+            + &filler.repeat(LOG_BYTES as usize / filler.len() + 1)
+            + &lines(&[turn_started("child"), sub, own]);
+        let (root, cut) = turns("cut-thread", &[log]);
+        let kept = collect(Adapter::Codex, &cut).unwrap();
+        assert!(
+            kept.text.contains(PARTIAL) && kept.text.contains("42 rows late"),
+            "{}",
+            kept.text
+        );
+        assert!(!kept.text.contains("a subagent's own"), "{}", kept.text);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -408,8 +485,12 @@ mod tests {
         for command in [
             "cat .env",
             "cat app/.env.local | head",
+            "type app\\.env",
             "printenv HOME",
             "cd x && env",
+            "/usr/bin/env",
+            "A=1 env -0 2>&1 | sort",
+            "(env)",
             "export -p",
             "cat ~/.netrc",
             "cat \"$HOME/.ssh/id_rsa\"",
@@ -420,6 +501,7 @@ mod tests {
         }
         for command in [
             "env RUST_LOG=1 cargo test",
+            "/usr/bin/env python3 a.py",
             "cat src/env.rs",
             "ls ~/work",
             "set -e; make",
@@ -438,13 +520,10 @@ mod tests {
         let block = "word ".repeat(6_000);
         let logs: Vec<String> = (0..80)
             .map(|n| {
-                lines(&[shell(
-                    "t",
-                    &format!("make part-{n}"),
-                    json!(block),
-                    json!(0),
-                    "completed",
-                )])
+                lines(&[
+                    turn_started("t"),
+                    shell("t", &format!("make part-{n}"), json!(block), json!(0), "completed"),
+                ])
             })
             .collect();
         let (root, turns) = turns("long", &logs);
@@ -459,14 +538,21 @@ mod tests {
     #[test]
     fn a_log_past_its_limits_is_read_from_a_whole_line_and_a_missing_one_is_no_error() {
         let one = |n: usize| lines(&[shell("t", &format!("make {n}"), json!("ok"), json!(0), "completed")]);
-        let (root, mut turns) = turns("tail", &[format!("{}{}", one(1), one(2)), one(3)]);
+        let started = lines(&[turn_started("t")]);
+        let (root, mut turns) = turns(
+            "tail",
+            &[format!("{}{}", one(1), one(2)), format!("{started}{}", one(3))],
+        );
         let log = turns[0].1.join("events.jsonl");
-        let (text, cut) = tail(&log, one(2).len() as u64 + 5).unwrap();
-        assert_eq!((text, cut), (one(2), true));
-        assert_eq!(tail(&log, 10_000).unwrap(), (format!("{}{}", one(1), one(2)), false));
+        let most = one(2).len() as u64 + 5;
+        assert_eq!(tail(&log, most).unwrap(), (one(2), true, most));
+        // what is read and dropped, here a line longer than the limit, counts too
+        assert_eq!(tail(&log, 5).unwrap(), (String::new(), true, 5));
+        let whole = format!("{}{}", one(1), one(2));
+        assert_eq!(tail(&log, 10_000).unwrap(), (whole.clone(), false, whole.len() as u64));
 
         assert!(!collect(Adapter::Codex, &turns).unwrap().text.contains(PARTIAL));
-        fs::write(&log, format!("{}{}\n", one(1), crate::EVENTS_LOG_MARKER)).unwrap();
+        fs::write(&log, format!("{started}{}{}\n", one(1), crate::EVENTS_LOG_MARKER)).unwrap();
         assert!(collect(Adapter::Codex, &turns).unwrap().text.contains(PARTIAL));
 
         turns.push((3, root.join("gone")));
