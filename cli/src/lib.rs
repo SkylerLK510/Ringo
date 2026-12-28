@@ -1784,7 +1784,13 @@ pub fn release_home(exe: Option<&Path>, state: &Path, commit: &str) -> PathBuf {
 }
 
 fn release_runtime_home(exe: Option<&Path>, state: &Path, commit: &str) -> (PathBuf, &'static str) {
-    if let Some(dir) = exe.and_then(Path::parent).filter(|dir| dir.join("ringo.py").is_file()) {
+    // A hand-unpacked install can still have the previous release's runtime beside the replaced binary.
+    if let Some(dir) = exe.and_then(Path::parent).filter(|dir| dir.join("ringo.py").is_file())
+        && std::fs::read_to_string(dir.join(".ringo-commit")).map_or_else(
+            |err| err.kind() == std::io::ErrorKind::NotFound,
+            |id| id.trim() == commit,
+        )
+    {
         return (dir.to_path_buf(), "beside executable");
     }
     (state.join("install").join(commit), "installed runtime bundle")
@@ -15071,6 +15077,9 @@ mod release_home_tests {
         );
         std::fs::write(dir.join("ringo.py"), "").unwrap();
         assert_eq!(super::release_home(Some(&exe), &dir, "commit"), dir);
+        std::fs::write(dir.join(".ringo-commit"), "commit\n").unwrap();
+        assert_eq!(super::release_home(Some(&exe), &dir, "commit"), dir);
+        assert_eq!(super::release_home(Some(&exe), &dir, "new"), dir.join("install/new"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
