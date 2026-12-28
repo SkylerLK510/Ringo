@@ -438,6 +438,7 @@ fn status_label(status: &Status) -> String {
         Status::Done => "done".into(),
         Status::Failed(_) => "failed".into(),
         Status::Cancelled => "stopped".into(),
+        Status::Lost(_) => "lost".into(),
     }
 }
 
@@ -1349,7 +1350,10 @@ struct App {
     streams: std::collections::HashMap<usize, Stream>,
     /// The agent plain lines go to, and lines waiting for the turn running in this folder: (agent, task, as typed).
     main: Agent,
-    queue: VecDeque<(Agent, String, String)>,
+    /// Queued owner turns: `(agent, task, raw_line, target_name_when_queued)`.
+    queue: VecDeque<(Agent, String, String, Option<String>)>,
+    /// A queued turn held because the active `/env use` target changed before dispatch; waits for `y`/`n`.
+    held_target_queue: Option<(Agent, String, String, Option<String>)>,
     /// Texts Ringo sends for the owner that are not their words alone, and the owner's own words in each: a
     /// workflow's prompt (the task they typed after its name) and an /ask question with `{#N}` inlined (as they typed
     /// it). Only the owner's part reaches the owner-rules ledger (`turn_with_model`), and only it can mention a file.
@@ -1788,6 +1792,7 @@ impl App {
             streams: Default::default(),
             main: first_choice(&agents),
             queue: VecDeque::new(),
+            held_target_queue: None,
             owner_part: Default::default(),
             owner_said: Default::default(),
             pick: 0,
@@ -2109,7 +2114,7 @@ impl App {
     }
 
     fn handle_schedule_cmd(&mut self, args: &str) -> Result<String, String> {
-        use ringo_cli::schedules::{self, ScheduleMode, ScheduleSpec, ScheduleStatus, TimerBackend};
+        use ringo_cli::schedules::{self, ScheduleSpec, TimerBackend};
         schedules::refuse_if_nested()?;
         let state = self.s.state().to_path_buf();
         let (home, exe) = timer_place();
@@ -2198,48 +2203,8 @@ impl App {
                     msg
                 }
             }
-            ScheduleSpec::Create {
-                cadence,
-                due_at,
-                agent,
-                text,
-                max_runs,
-                ends_at,
-            } => {
-                let chosen = match agent {
-                    Some(name) => Agent::from_name(&name).ok_or_else(|| format!("unknown agent `{name}`"))?,
-                    None => self.main,
-                };
-                let mode = ScheduleMode::from_session(self.s.mode);
-                let created = schedules::add_schedule(
-                    &state,
-                    schedules::Schedule {
-                        id: 0,
-                        repo: self.s.repo.clone(),
-                        agent: chosen.name().to_string(),
-                        text,
-                        cadence,
-                        mode,
-                        status: ScheduleStatus::Active,
-                        created_at: now,
-                        due_at,
-                        max_runs,
-                        ends_at,
-                        runs_started: 0,
-                        runs_finished: 0,
-                        skipped: 0,
-                        consecutive_failures: 0,
-                        tokens_used: None,
-                        tokens_partial: false,
-                        last_fired_at: None,
-                        last_note: None,
-                        running_pid: None,
-                        last_late: false,
-                        saved_path: None,
-                        agent_paths: schedules::snapshot_agent_paths(),
-                        closed_timeout_secs: schedules::DEFAULT_CLOSED_TIMEOUT_SECS,
-                    },
-                )?;
+            spec @ ScheduleSpec::Create { .. } => {
+                let created = schedules::create(&state, &self.s.repo, self.main, self.s.mode, spec)?;
                 let store = schedules::load_store(&state)?;
                 let closed_note = match self.rearm_schedules() {
                     Err(e) => format!("Ringo must be open, as the system timer could not be set: {e}"),
@@ -2252,12 +2217,13 @@ impl App {
                     ""
                 };
                 format!(
-                    "  schedule #{} set: {} · @{} · {} mode{mode_note} · next {} · limit {max_runs} run(s) · {closed_note}",
+                    "  schedule #{} set: {} · @{} · {} mode{mode_note} · next {} · limit {} run(s) · {closed_note}",
                     created.id,
                     created.cadence.describe(),
                     created.agent,
                     created.mode.name(),
                     schedules::fmt_local(&schedules::SystemTz, created.due_at),
+                    created.max_runs,
                 )
             }
         };
@@ -2696,6 +2662,7 @@ impl App {
         let (mark, style, what) = match &job.status {
             Status::Done => ("✓", t.ok, "done"),
             Status::Failed(_) => ("✗", t.fail, "failed"),
+            Status::Lost(_) => ("!", t.fail, "connection lost"),
             Status::Cancelled => ("■", t.cancelled, "stopped"),
             Status::Running => return Vec::new(),
         };
@@ -3049,7 +3016,7 @@ impl App {
                     return Ok(Some(format!("  ↳ #{id} takes this as it works")));
                 }
             }
-            self.queue.push_back((agent, task, line));
+            self.queue.push_back((agent, task, line, self.s.active_target_name()));
             return Ok(None);
         }
         self.turn(agent, &task)
@@ -3063,18 +3030,23 @@ impl App {
             || self.s.taken() >= self.s.max_jobs
             || self.s.hold.is_some()
             || self.checking.is_some()
+            || self.held_target_queue.is_some()
     }
 
     /// Starts the oldest waiting line whose agent is free (each agent's lines go in order); true when it did.
     fn dispatch(&mut self) -> bool {
-        if self.s.taken() >= self.s.max_jobs || self.s.hold.is_some() || self.checking.is_some() {
+        if self.s.taken() >= self.s.max_jobs
+            || self.s.hold.is_some()
+            || self.checking.is_some()
+            || self.held_target_queue.is_some()
+        {
             return false;
         }
         let free = (0..self.queue.len()).find(|&i| {
             let agent = self.queue[i].0;
             self.s.busy_for(agent).is_none() && !self.queue.iter().take(i).any(|(a, ..)| *a == agent)
         });
-        let Some((agent, task, line)) = free.and_then(|i| self.queue.remove(i)) else {
+        let Some((agent, task, line, queued_target)) = free.and_then(|i| self.queue.remove(i)) else {
             // Owner-typed lines always go before scheduled turns.
             if let Some(idx) = (0..self.schedule_queue.len()).find(|&i| {
                 let agent = self.schedule_queue[i].0;
@@ -3105,6 +3077,16 @@ impl App {
             }
             return false;
         };
+        let now_target = self.s.active_target_name();
+        if queued_target != now_target {
+            let was = queued_target.as_deref().unwrap_or("local");
+            let now = now_target.as_deref().unwrap_or("local");
+            self.say(format!(
+                "  target changed from `{was}` to `{now}` while a queued turn waited; send to `{now}`? (y/n)"
+            ));
+            self.held_target_queue = Some((agent, task, line, queued_target));
+            return false;
+        }
         let revision = self.revision.as_deref() == Some(task.as_str());
         let auto_retry = self.auto_retry.as_deref() == Some(task.as_str());
         let check_root = self
@@ -3235,7 +3217,8 @@ impl App {
                         agent.name()
                     ));
                     self.revision = Some(task.clone());
-                    self.queue.push_front((agent, task.clone(), task));
+                    self.queue
+                        .push_front((agent, task.clone(), task, self.s.active_target_name()));
                 }
                 _ => self.say(format!(
                     "  review #{review} did not finish, so #{turn}'s change stands unreviewed"
@@ -3265,7 +3248,8 @@ impl App {
             ));
             self.keep_owner_words(id, &task);
             self.auto_retry = Some(task.clone());
-            self.queue.push_front((agent, task.clone(), task));
+            self.queue
+                .push_front((agent, task.clone(), task, self.s.active_target_name()));
             return;
         }
         if matches!(job.status, Status::Failed(_))
@@ -3319,23 +3303,27 @@ impl App {
                 ));
             } else {
                 let mut gate = self.s.verify_gate.clone();
-                let repo = self.s.repo.clone();
+                let (repo, state) = (self.s.repo.clone(), self.s.state().to_path_buf());
+                let remote_runner = self.s.is_remote().then(|| self.s.runner());
                 let (author_model, author_cost_usd) = (job.model.clone(), job.cost_usd);
                 self.s.jobs[id - 1].activity = "check: running ringo check...".into();
                 self.bg.spawn_verify(id, root_turn_id, agent, move || {
-                    let rec = gate.evaluate(
-                        ringo_cli::verify_gate::GateRequest {
-                            root_turn_id,
-                            author: agent,
-                            author_model,
-                            author_cost_usd,
-                            repo: &repo,
-                            files_changed: &changed,
-                            // Ultra reviews this turn itself, so the gate runs the checks alone
-                            review_allowed: !is_ultra,
-                        },
-                        ringo_cli::verify_gate::run_ringo_check,
-                    );
+                    let req = ringo_cli::verify_gate::GateRequest {
+                        root_turn_id,
+                        author: agent,
+                        author_model,
+                        author_cost_usd,
+                        repo: &repo,
+                        files_changed: &changed,
+                        // Ultra reviews this turn itself, so the gate runs the checks alone
+                        review_allowed: !is_ultra,
+                        reviewer: None,
+                    };
+                    let rec = if let Some(runner) = &remote_runner {
+                        gate.evaluate_remote(req, runner, &state)
+                    } else {
+                        ringo_cli::verify_gate::evaluate_and_bill(&mut gate, &state, req)
+                    };
                     (gate, rec)
                 });
             }
@@ -4014,7 +4002,8 @@ impl App {
                         if record.verdict == ringo_cli::verify_gate::GateVerdict::Blocked {
                             let prompt = record.retry_prompt();
                             self.check_retry = Some((prompt.clone(), root_turn_id));
-                            self.queue.push_front((author, prompt.clone(), prompt));
+                            self.queue
+                                .push_front((author, prompt.clone(), prompt, self.s.active_target_name()));
                         }
                     }
                     Err(msg) => {
@@ -4816,7 +4805,7 @@ impl App {
             self.queue.drain(..).partition(|(a, ..)| whose.is_none_or(|w| *a == w));
         self.queue = keep;
         let agents: Vec<Agent> = back.iter().map(|(a, ..)| *a).collect();
-        let queued: Vec<String> = back.into_iter().map(|(_, _, line)| line).collect();
+        let queued: Vec<String> = back.into_iter().map(|(_, _, line, _)| line).collect();
         let mut unsent = Vec::new();
         if !queued.is_empty() {
             // Back to the agent they were for, though another may have spoken since (see `feed`). A plain line being
@@ -4971,6 +4960,25 @@ impl App {
                     return self.say("  closed-Ringo timer cancelled; nothing was written.");
                 }
                 _ => {}
+            }
+        }
+        // A queued line held across a `/env use` target switch waits for an explicit `y` or `n`.
+        if let Some((agent, task, queued_line, _old_target)) = self.held_target_queue.take() {
+            match line.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" => {
+                    self.queue
+                        .push_front((agent, task, queued_line, self.s.active_target_name()));
+                    self.dispatch();
+                    return;
+                }
+                "n" | "no" => {
+                    self.echo(line);
+                    return self.say("  cancelled the held queued turn.");
+                }
+                _ => {
+                    self.held_target_queue = Some((agent, task, queued_line, _old_target));
+                    self.say("  queued turn still held. Answer y to run it here or n to cancel.");
+                }
             }
         }
         // A limit offer is answered by a whole line of `y` or `n`, so a message that merely starts with y or n
@@ -5585,7 +5593,8 @@ impl App {
                 Some(format!("  {}", said.replace('\n', "\n  ")))
             }
             Cmd::Billing(args) => {
-                let said = ringo_cli::billing::handle(self.s.state(), &crate::setup::words(&args)?)?;
+                let claude = Agent::from_name("claude").map_or("claude".into(), |claude| self.s.program(claude));
+                let said = ringo_cli::billing::handle(self.s.state(), &claude, &crate::setup::words(&args)?)?;
                 Some(format!("  {}", said.replace('\n', "\n  ")))
             }
             Cmd::Connect(args) => {
@@ -5594,16 +5603,7 @@ impl App {
                 self.s.paused_connectors = self.access.paused_keywords();
                 Some(out)
             }
-            Cmd::Env(args) => {
-                let state = self.s.state().to_path_buf();
-                let repo = self.s.repo.clone();
-                Some(ringo_cli::workspace::handle_command(
-                    &args,
-                    &state,
-                    &repo,
-                    &mut self.s.workspace,
-                )?)
-            }
+            Cmd::Env(args) => Some(self.s.switch_workspace(&args)?),
             Cmd::Schedule(args) => Some(self.handle_schedule_cmd(&args)?),
             Cmd::Dev(DevCmd::Toggle) => {
                 self.s.dev_mode = !self.s.dev_mode;
@@ -5634,7 +5634,10 @@ impl App {
             Cmd::Show(id) => {
                 let job = self.s.job(id)?;
                 let (who, _) = self.who(job);
-                let log: Vec<String> = job.log.iter().map(|l| format!("  {l}")).collect();
+                let mut log: Vec<String> = job.log.iter().map(|l| format!("  {l}")).collect();
+                if matches!(job.status, Status::Lost(_)) {
+                    log.push(format!("  {}", self.s.check_lost_turn(id).unwrap_or_else(|e| e)));
+                }
                 let wt = job
                     .worktree
                     .as_ref()
@@ -6221,6 +6224,7 @@ impl App {
         };
         let req_id = p.id.clone();
         let is_secret = !p.wants.secrets.is_empty();
+        let plans = !p.wants.schedules.is_empty();
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && matches!(k.code, KeyCode::Char('c' | 'd')) {
             return false; // Ctrl-C still quits
@@ -6368,8 +6372,18 @@ impl App {
         };
         if let Some(i) = chosen {
             // the job's own lines say what was answered
-            if let Err(e) = self.s.decide(id, &req_id, choices[i].0) {
-                self.say(format!("  #{id}: {e}"));
+            match self.s.decide(id, &req_id, choices[i].0) {
+                Err(e) => self.say(format!("  #{id}: {e}")),
+                Ok(said) if plans && choices[i].0 != Decision::Deny => {
+                    self.say(format!("  {said}"));
+                    if let Err(e) = self.rearm_schedules() {
+                        self.say(format!(
+                            "  Ringo must be open for it, as the system timer could not be set: {e}"
+                        ));
+                    }
+                    self.refresh_schedule_deadline();
+                }
+                Ok(_) => {}
             }
             self.choice = 0;
         }
@@ -7319,7 +7333,7 @@ impl App {
                 .queue
                 .iter()
                 .take(3)
-                .map(|(agent, task, _)| {
+                .map(|(agent, task, _, _)| {
                     let head = format!("   ↳ next for {}: ", agent.name());
                     let text = one_row(&clean(task).replace('\n', " "), w.saturating_sub(cols(&head)));
                     Line::from(vec![Span::styled(head, t.dim), Span::styled(text, t.selected)])
@@ -7634,6 +7648,7 @@ impl App {
                         }
                     }
                     Status::Failed(_) => "failed".into(),
+                    Status::Lost(_) => "lost".into(),
                     Status::Cancelled => "stopped".into(),
                 };
                 let name = match job.kind {
@@ -7649,7 +7664,7 @@ impl App {
         if !self.queue.is_empty() {
             out.push(Line::default());
             out.push(head("NEXT"));
-            for (agent, task, _) in &self.queue {
+            for (agent, task, _, _) in &self.queue {
                 out.push(Line::styled(
                     fit(&format!("↳ {}: {}", agent.name(), clean(task).replace('\n', " "))),
                     t.selected,
@@ -7729,7 +7744,13 @@ impl App {
         .filter(|r| r.is_empty() || !r.trim().is_empty())
         .find(|r| 10 + 8 + cols(r) <= w)
         .unwrap_or_default(); // a narrow head keeps the folder's start
-        let left = one_row(&self.label, w.saturating_sub(12 + cols(&right)));
+        let env_badge = self
+            .s
+            .active_target_label()
+            .map(|lbl| format!("[{lbl}] "))
+            .unwrap_or_default();
+        let header_label = format!("{env_badge}{}", self.label);
+        let left = one_row(&header_label, w.saturating_sub(12 + cols(&right)));
         // A newer Ringo stays in the head until it is applied: the line that said so scrolls away, and the input's
         // hint gives way to others while a turn runs. Built, /restart applies it; else /update says how to get it.
         let news = match (&self.staged, &self.updated) {
@@ -8725,6 +8746,7 @@ pub fn run(start: Start) -> ExitCode {
                             }
                         }
                         Status::Failed(msg) => format!("failed ({msg})"),
+                        Status::Lost(msg) => format!("lost ({msg})"),
                         Status::Cancelled => "stopped".to_string(),
                         Status::Running => "running".to_string(),
                     };
@@ -8921,7 +8943,8 @@ pub fn run(start: Start) -> ExitCode {
                 .collect();
                 app.cursor = app.input.len();
             } else {
-                app.queue.push_front((agent, text.clone(), text));
+                app.queue
+                    .push_front((agent, text.clone(), text, app.s.active_target_name()));
             }
         }
         dirty |= app.drain_bg_events();
@@ -10436,7 +10459,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         // #2 ends before taking it in: the shell's loop puts the returned line first in the queue, as it is
         a.s.kill(2).unwrap();
         settle(&mut a, &|a| a.s.running() == 0);
-        a.queue.push_front((claude, steered.clone(), steered));
+        a.queue.push_front((claude, steered.clone(), steered, None));
         assert!(a.dispatch());
         let ledger = ringo_cli::state_ledger::StateLedger::load(&a.s.dir);
         let active: Vec<&str> = ledger.active_constraints().iter().map(|c| c.text.as_str()).collect();
@@ -12007,7 +12030,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         let id = a.s.launch_agent(claude, false, "work").unwrap();
         let shown = |a: &mut App, text: &str| screen(a, 80, 24).iter().any(|r| r.contains(text));
         assert!(shown(&mut a, " claude ❯ type more; it goes into this turn as it works"));
-        a.queue.push_back((claude, "next".into(), "next".into()));
+        a.queue.push_back((claude, "next".into(), "next".into(), None));
         assert!(shown(&mut a, " claude ❯ type what comes next; it waits for this turn"));
         // stopped, the turn's waiting line comes back for claude, though agy is the one plain lines went to since
         a.main = agy;
@@ -12019,7 +12042,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
         // a plain line being typed for that agent stays, and the waiting line comes back above it (it was dropped)
         a.input = "half typed".chars().collect();
         a.cursor = 4;
-        a.queue.push_back((claude, "later".into(), "later".into()));
+        a.queue.push_back((claude, "later".into(), "later".into(), None));
         a.stop(id);
         assert_eq!(
             (a.main, a.input.iter().collect::<String>(), a.cursor),
@@ -12034,6 +12057,7 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
                 claude,
                 format!("for claude, not {typed}"),
                 format!("for claude, not {typed}"),
+                None,
             ));
             a.stop(id);
             assert_eq!((a.main, a.input.iter().collect::<String>()), (main, typed.to_string()));
@@ -12276,7 +12300,7 @@ echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
         );
         // Esc stops ultra's review as it would a turn, and gives the waiting lines back
         a.checking = Some((7, 6, a.main));
-        a.queue.push_back((a.main, "next".into(), "next".into()));
+        a.queue.push_back((a.main, "next".into(), "next".into(), None));
         assert_eq!(a.holding(), Some(7));
         a.key(KeyEvent::from(KeyCode::Esc));
         assert_eq!(a.input.iter().collect::<String>(), "next");
@@ -12977,7 +13001,7 @@ echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
         let codex = Agent::from_name("codex").unwrap();
         a.agents.push(codex);
         a.s.programs.insert(codex, script.clone());
-        a.queue.push_back((claude, "queued".into(), "queued".into()));
+        a.queue.push_back((claude, "queued".into(), "queued".into(), None));
         assert!(
             a.run(Cmd::Task(TaskCmd::Start), "/task start")
                 .unwrap_err()
@@ -14111,6 +14135,7 @@ echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
                     repo: Path::new("/r"),
                     files_changed: &changed,
                     review_allowed: true,
+                    reviewer: None,
                 },
                 |_| {
                     Ok(
@@ -14132,7 +14157,7 @@ echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
         assert!(retry.contains("test parse ... FAILED"), "{retry}");
         assert!(a.ringos_own(&retry), "the retry is Ringo's words, not the owner's");
         assert_eq!(
-            a.queue.front().map(|(ag, t, _)| (*ag, t.clone())),
+            a.queue.front().map(|(ag, t, _, _)| (*ag, t.clone())),
             Some((claude, retry.clone()))
         );
 

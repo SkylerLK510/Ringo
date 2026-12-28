@@ -58,6 +58,8 @@ pub struct Wants {
     pub typing: Vec<Typing>,
     /// Secret commands requested via `run --secret NAME: COMMAND` (always asked, never "for this session").
     pub secrets: Vec<crate::secrets::SecretAsk>,
+    /// Turns at a set time it suggests, as `/schedule` takes them.
+    pub schedules: Vec<String>,
     /// Files and folders outside, by their full path.
     pub reads: Vec<String>,
     pub writes: Vec<String>,
@@ -115,6 +117,7 @@ pub fn wants(args: &Value, root: &Path, state: Option<&Path>) -> Wants {
         match step {
             Step::Run(command) => wants.commands.push(Asked { command, free: false }),
             Step::Secret(ask) => wants.secrets.push(ask),
+            Step::Schedule(asked) => wants.schedules.push(asked),
             Step::Free { command, start: false } => wants.commands.push(Asked { command, free: true }),
             Step::Start(command) | Step::Term { command, free: false } => {
                 latest = Some(Asked { command, free: false });
@@ -180,6 +183,7 @@ impl Wants {
     pub fn is_empty(&self) -> bool {
         self.commands.is_empty()
             && self.secrets.is_empty()
+            && self.schedules.is_empty()
             && self.typing.is_empty()
             && self.reads.is_empty()
             && self.writes.is_empty()
@@ -195,6 +199,7 @@ impl Wants {
             let why = s.why.as_deref().map(|w| format!("\nwhy: {w}")).unwrap_or_default();
             format!("secret {}: {}{why}", s.name, s.command)
         });
+        let schedules = self.schedules.iter().map(|s| format!("schedule {s}"));
         let typing = self.typing.iter().map(|t| {
             let what = match &t.typed {
                 Typed::Text(text) => format!("type into {}: {text}", t.program),
@@ -206,6 +211,7 @@ impl Wants {
         let writes = self.writes.iter().map(|p| format!("change {p}"));
         commands
             .chain(secrets)
+            .chain(schedules)
             .chain(typing)
             .chain(reads)
             .chain(writes)
@@ -214,9 +220,9 @@ impl Wants {
     }
 
     /// The rules "allow for this session" adds. None at all when a part of the call has none: a yes to it would then
-    /// allow less than was shown. Secret commands never allow "for this session".
+    /// allow less than was shown. Secret commands and schedules never allow "for this session".
     pub fn rules(&self) -> Vec<String> {
-        if !self.secrets.is_empty() {
+        if !(self.secrets.is_empty() && self.schedules.is_empty()) {
             return Vec::new();
         }
         let commands: Vec<String> = self.commands.iter().map(|c| c.command.clone()).collect();

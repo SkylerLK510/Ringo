@@ -20,6 +20,8 @@ pub struct Offer<'a> {
     pub leave: bool,
     /// `run --secret NAME: COMMAND` can be put to the owner's hidden box in this interactive shell turn.
     pub secret: bool,
+    /// `schedule WHEN TEXT` can be put to the owner in this turn.
+    pub schedule: bool,
     /// Agents that take tasks, the one that asks first.
     pub helpers: &'a [String],
     /// The agent has file tools and a shell of its own beside this one.
@@ -37,6 +39,7 @@ pub fn steps(offer: Offer) -> String {
         keep,
         leave,
         secret,
+        schedule,
         helpers,
         ..
     } = offer;
@@ -83,6 +86,11 @@ pub fn steps(offer: Offer) -> String {
     if secret {
         out.push_str(
             "run --secret NAME: COMMAND    Ringo asks the owner in a hidden box, runs it itself, and hides the value from output\n",
+        );
+    }
+    if schedule {
+        out.push_str(
+            "schedule WHEN TEXT    ask the owner for a turn at a set time, told TEXT: in 20m, at 18:00, every 2h, every weekday 09:00\n",
         );
     }
     if let [_, others @ ..] = helpers {

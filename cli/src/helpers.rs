@@ -267,6 +267,7 @@ impl Session {
         let end = match status {
             Status::Done => "is done".into(),
             Status::Failed(why) => format!("failed: {why}"),
+            Status::Lost(why) => format!("connection lost: {why}"),
             _ => "was stopped".into(),
         };
         let line = format!(

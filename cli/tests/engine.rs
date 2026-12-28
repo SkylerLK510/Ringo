@@ -74,8 +74,18 @@ fn root() -> PathBuf {
     let root = std::env::temp_dir().join(format!("ringo-cli-test-{}", std::process::id()));
     ONCE.call_once(|| {
         fs::create_dir_all(&root).unwrap();
-        // SAFETY: set once, before any test reads it.
-        unsafe { std::env::set_var("RINGO_RELEASE_HOME", root.join("state")) };
+        // a review asks the claude on PATH how it is signed in: not this machine's own
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let claude = "#!/bin/sh\n[ \"$1\" = auth ] && echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}'\n";
+        fs::write(bin.join("claude"), claude).unwrap();
+        fs::set_permissions(bin.join("claude"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        // SAFETY: set once, before any test reads them.
+        unsafe {
+            std::env::set_var("RINGO_RELEASE_HOME", root.join("state"));
+            std::env::set_var("PATH", path);
+        }
     });
     root
 }
@@ -6581,10 +6591,10 @@ for line in sys.stdin:
     s.programs.insert(agent("codex"), codex.clone());
     s.workspace = Some(ringo_cli::workspace::WorkspaceTarget {
         name: "staging".into(),
-        kind: ringo_cli::workspace::TargetKind::Ssh {
-            host: "staging.example.com".into(),
-            user: Some("deploy".into()),
-            port: None,
+        // This tests prompt placement with local fake agents. An SSH target would execute them remotely.
+        kind: ringo_cli::workspace::TargetKind::Cloud {
+            provider: "example".into(),
+            endpoint: "https://staging.example.com".into(),
             path: "/srv/app".into(),
             preview_url: None,
         },

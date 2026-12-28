@@ -943,6 +943,7 @@ fn driver() {
         codex_home: flag("codex_home"),
         lean: flag("lean"),
         uncached: flag("uncached"),
+        api_key: req["kw"].get("api_key").and_then(Value::as_str).map(str::to_string),
         watch: watch.clone().map(|w| w as Arc<dyn Watch>),
     };
     let mut res = serde_json::Map::new();
@@ -1414,6 +1415,39 @@ fn run_isolated_environment_stdin_and_working_folder() {
         assert!(keys.contains(&kept.to_string()), "{kept} was removed");
     }
 
+    // a call that bills a key gets that one back, and nothing else of the same kind
+    let key = |case: Case| same(case.kw(json!({"subscription_auth": true, "api_key": "ANTHROPIC_API_KEY"})));
+    let seen = key(Case::new("api-key", &["{bin}/claude", "-p"]).env("ANTHROPIC_API_KEY", "k"));
+    let keys = env_keys(&seen);
+    assert!(keys.contains(&"ANTHROPIC_API_KEY".to_string()), "{keys:?}");
+    for gone in [
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "MY_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+    ] {
+        assert!(!keys.contains(&gone.to_string()), "{gone} reached the child");
+    }
+    // a CLI that prints the key it was refused with prints it to no trace or error
+    let seen = key(Case::new("api-key-said", &["{bin}/claude", "-p"])
+        .env("ANTHROPIC_API_KEY", "sk-ant-said")
+        .env("FAKE_STDERR", "401: incorrect key sk-ant-said")
+        .env("FAKE_EXIT", "1"));
+    let said = seen.result["msg"].as_str().unwrap();
+    assert!(said.ends_with("401: incorrect key [key]"), "{said}");
+    // and without it there is no call: not on the login either
+    for (name, blank) in [("api-key-unset", None), ("api-key-blank", Some("  "))] {
+        let case = Case::new(name, &["{bin}/claude", "-p"]);
+        let seen = key(match blank {
+            Some(value) => case.env("ANTHROPIC_API_KEY", value),
+            None => case,
+        });
+        assert_eq!(seen.result["exc"], json!("JudgeError"));
+        assert_eq!(seen.result["fatal"], json!(true));
+        assert_eq!(seen.report, Value::Null, "the command did not run");
+    }
+
     // Claude's switch for sending a prompt without writing it to the cache; the caller's own value is kept
     let caching = |seen: &Seen| -> Vec<Value> {
         let env = seen.env.as_array().unwrap().iter();
@@ -1679,6 +1713,30 @@ fn private_codex_home_and_login_write_back() {
             .env("FAKE_LOCKDOWN", "1")
             .env("FAKE_REFRESH", "r2"),
     );
+    // one that bills a key gets no copy of the login, and what it writes there does not reach the owner's
+    let billed = || json!({"codex_home": true, "subscription_auth": true, "api_key": "CODEX_API_KEY"});
+    for (name, own, want) in [("codex-api-key", "c", "c"), ("codex-api-key-other-name", "", "o")] {
+        let seen = same(
+            codex_case(name)
+                .env("CODEX_API_KEY", own)
+                .env("FAKE_REFRESH", "r2")
+                .kw(billed()),
+        );
+        assert!(seen.report["codex_home"].get("auth.json").is_none(), "{}", seen.report);
+        let held = |k: &str| {
+            seen.env
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p[0] == k)
+                .map(|p| p[1].clone())
+        };
+        assert_eq!(
+            (held("CODEX_API_KEY"), held("OPENAI_API_KEY")),
+            (Some(json!(want)), None)
+        );
+        assert!(seen.owner[".codex/auth.json"]["data"].as_str().unwrap().contains("r1"));
+    }
     same(codex_case("plain-preset-keeps-keys").kw(json!({"codex_home": true, "subscription_auth": false})));
     let mut missing = codex_case("codex-missing-program");
     missing.argv = vec!["{bin}/nonexistent".into(), "exec".into()];

@@ -207,6 +207,28 @@ pub trait SnapshotStore: Send + Sync {
         run_git(self.git_command(), args)
     }
 
+    /// Runs a git command against this store with bytes piped to stdin.
+    fn run_git_with_stdin(&self, args: &[&str], stdin: &[u8]) -> Result<Vec<u8>, String> {
+        use std::io::Write;
+        let mut cmd = self.git_command();
+        cmd.args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("git: {e}"))?;
+        if let Some(mut pipe) = child.stdin.take() {
+            let data = stdin.to_vec();
+            std::thread::spawn(move || {
+                let _ = pipe.write_all(&data);
+            });
+        }
+        let out = child.wait_with_output().map_err(|e| format!("git: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(out.stdout)
+    }
+
     /// Runs a git command against this store and returns trimmed stdout text.
     fn run_git(&self, args: &[&str]) -> Result<String, String> {
         self.run_git_raw(args).map(trimmed)
@@ -348,6 +370,85 @@ impl SnapshotStore for DisabledSnapshotStore {
 
     fn review_repo_dir(&self) -> PathBuf {
         self.repo.clone()
+    }
+}
+
+/// Snapshot store for a remote git repository (Docker, Podman, or SSH) executed via [`crate::runner::Runner`].
+/// Uses a temporary remote index file so the remote user's git index, stash, and HEAD are never modified.
+/// Non-git remote folders use [`DisabledSnapshotStore`] instead.
+#[derive(Debug, Clone)]
+pub struct RemoteGitSnapshotStore {
+    runner: crate::runner::Runner,
+    local_fallback: PathBuf,
+}
+
+impl RemoteGitSnapshotStore {
+    pub fn new(runner: crate::runner::Runner, local_fallback: PathBuf) -> Self {
+        Self { runner, local_fallback }
+    }
+
+    fn git_spec(&self, args: &[&str]) -> crate::runner::CommandSpec {
+        crate::runner::CommandSpec::new("git")
+            .args(args.iter().copied())
+            .cwd(self.runner.target().root_str())
+    }
+}
+
+impl SnapshotStore for RemoteGitSnapshotStore {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
+    fn snapshot(&self, _index: &Path, _reuse_index: bool) -> Result<String, String> {
+        // Run in a single remote sh call: create a private temp index, copy HEAD/index, add -A, write-tree, clean up.
+        let script = "set -e; \
+            tmp=\"$(mktemp /tmp/ringo-idx.XXXXXX)\"; \
+            trap 'rm -f \"$tmp\"' EXIT; \
+            git_dir=\"$(git rev-parse --git-dir)\"; \
+            if [ -f \"$git_dir/index\" ]; then cp \"$git_dir/index\" \"$tmp\"; else rm -f \"$tmp\"; fi; \
+            GIT_INDEX_FILE=\"$tmp\" git add -A; \
+            GIT_INDEX_FILE=\"$tmp\" git write-tree";
+        let spec = crate::runner::CommandSpec::new("sh")
+            .args(["-c", script])
+            .cwd(self.runner.target().root_str());
+        let out = self.runner.run_ok(&spec)?;
+        Ok(trimmed(out))
+    }
+
+    fn git_command(&self) -> Command {
+        git_in(&self.local_fallback)
+    }
+
+    fn run_git_raw(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        self.runner.run_ok(&self.git_spec(args))
+    }
+
+    fn run_git_with_stdin(&self, args: &[&str], stdin: &[u8]) -> Result<Vec<u8>, String> {
+        self.runner.run_ok(&self.git_spec(args).stdin(stdin.to_vec()))
+    }
+
+    fn review_repo_dir(&self) -> PathBuf {
+        self.local_fallback.clone()
+    }
+}
+
+/// Constructs the appropriate [`SnapshotStore`] for a remote target.
+/// Enables [`RemoteGitSnapshotStore`] when the remote folder is a git repo; disables `/undo` otherwise.
+pub fn open_remote_snapshot_store(runner: crate::runner::Runner, local_repo: &Path) -> (Box<dyn SnapshotStore>, bool) {
+    if runner.is_git_repo() {
+        (
+            Box::new(RemoteGitSnapshotStore::new(runner, local_repo.to_path_buf())),
+            true,
+        )
+    } else {
+        let label = runner.target().label();
+        (
+            Box::new(DisabledSnapshotStore::new(
+                local_repo.to_path_buf(),
+                format!("remote target `{label}` is not a git repository (run `git init` there to enable /undo)"),
+            )),
+            false,
+        )
     }
 }
 

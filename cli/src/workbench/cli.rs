@@ -107,6 +107,7 @@ fn parse_with_env(args: &[OsString], env: impl Fn(&str) -> Option<OsString>) -> 
                 }));
             }
             "--secret-socket" => o.cfg.secret_socket = Some(PathBuf::from(value()?)),
+            "--schedules" => o.cfg.schedules = true,
             "--note" => o.cfg.note = value()?.to_string_lossy().into_owned(),
             "--uses" => {
                 let agent = value()?.to_string_lossy().into_owned();
@@ -198,6 +199,7 @@ pub fn run(args: &[OsString]) -> i32 {
                 keep: true,
                 leave: super::cage::available(),
                 secret: false,
+                schedule: false,
                 helpers: &[],
                 beside: false,
                 note: "",

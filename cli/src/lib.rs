@@ -41,6 +41,7 @@ pub mod record_select;
 pub mod registry;
 pub mod routing;
 pub mod rt;
+pub mod runner;
 pub mod schedules;
 pub mod secrets;
 pub mod session_evidence;
@@ -441,6 +442,8 @@ pub enum Status {
     Done,
     Failed(String),
     Cancelled,
+    /// Remote SSH transport dropped; remote work may still be running and is never auto-restarted.
+    Lost(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -504,6 +507,11 @@ pub struct Job {
     pub dir: PathBuf,
     pub worktree: Option<PathBuf>,
     pub base: Option<String>,
+    /// Captured remote process/group ID for container or SSH turns (used by `/kill` and reconnect checks).
+    pub remote_pgid: Arc<Mutex<Option<u32>>>,
+    /// Remote target label (e.g. `docker:dev`, `ssh:staging`) if this job ran on a non-local target.
+    pub remote_target: Option<String>,
+    execution_target: Option<runner::ExecutionTarget>,
     /// The commit `HEAD` pointed at when the job began (for copies and in-folder turns; used by `/commit`).
     pub head_then: Option<String>,
     pub applied: AppliedSet,
@@ -2417,8 +2425,131 @@ impl Session {
         self.trial_broker = Some(socket);
     }
 
+    /// Returns a [`runner::Runner`] bound to the active workspace target (local, container, or SSH).
+    pub fn runner(&self) -> runner::Runner {
+        runner::Runner::from_workspace(&self.repo, self.workspace.as_ref())
+    }
+
+    /// True when agents execute on Docker, Podman or SSH. Cloud only adds prompt context.
+    pub fn is_remote(&self) -> bool {
+        self.workspace.as_ref().is_some_and(|w| {
+            !matches!(
+                w.kind,
+                workspace::TargetKind::Local { .. } | workspace::TargetKind::Cloud { .. }
+            )
+        })
+    }
+
+    /// Name of the active non-local target (e.g. `staging`), or `None` when running locally.
+    pub fn active_target_name(&self) -> Option<String> {
+        self.workspace
+            .as_ref()
+            .filter(|w| {
+                !matches!(
+                    w.kind,
+                    workspace::TargetKind::Local { .. } | workspace::TargetKind::Cloud { .. }
+                )
+            })
+            .map(|w| w.name.clone())
+    }
+
+    /// Compact display label for the active non-local target (e.g. `ssh:staging`, `docker:dev`), or `None` locally.
+    pub fn active_target_label(&self) -> Option<String> {
+        self.is_remote().then(|| self.runner().target().label())
+    }
+
+    /// Handles `/env` commands, switching targets cleanly: clears per-target agent thread IDs, drops the warm pool,
+    /// rebinds the snapshot store (`RemoteGitSnapshotStore` on remote git repos, disabled on remote non-git folders),
+    /// and emits a one-time ownership notice when attaching to a container without an explicit user.
+    pub fn switch_workspace(&mut self, args: &str) -> Result<String, String> {
+        let prev = self.workspace.clone();
+        let state = self.state().to_path_buf();
+        let repo = self.repo.clone();
+        // Removing the active target also changes the saved registry. Refuse before writing it.
+        let mut words = args.split_whitespace();
+        if matches!(
+            words.next().unwrap_or_default().to_ascii_lowercase().as_str(),
+            "remove" | "rm" | "delete"
+        ) && let Some(active) = &prev
+            && words.next() == Some(active.name.as_str())
+            && self.running() != 0
+        {
+            return Err("wait for running jobs to finish before removing the active workspace".into());
+        }
+        let mut next = prev.clone();
+        let mut out = workspace::handle_command(args, &state, &repo, &mut next)?;
+        if next != prev && self.running() != 0 {
+            return Err("wait for running jobs to finish before switching workspaces".into());
+        }
+        self.workspace = next;
+        if self.workspace != prev {
+            self.threads.clear();
+            self.thread_models.clear();
+            self.warm.shutdown_all();
+            if self.is_remote() {
+                let (store, is_git) = snapshot::open_remote_snapshot_store(self.runner(), &self.repo);
+                self.snapshot_store = store;
+                self.git = is_git;
+                if let Some(ws) = &self.workspace
+                    && let Some(notice) = workspace::container_ownership_notice(ws)
+                {
+                    out.push('\n');
+                    out.push_str(&format!("  {notice}"));
+                }
+            } else {
+                let git_index = git(&self.repo, &["rev-parse", "--show-toplevel", "--git-path", "index"])
+                    .ok()
+                    .and_then(|info| {
+                        let (top, index) = info.split_once('\n')?;
+                        (self.home.as_os_str().is_empty() || !self.home.starts_with(resolved(Path::new(top))))
+                            .then(|| index.to_string())
+                    })
+                    .map(|p| {
+                        let path = PathBuf::from(p);
+                        if path.is_absolute() { path } else { self.repo.join(path) }
+                    });
+                self.git = git_index.is_some();
+                self.snapshot_store = snapshot::open_snapshot_store(&self.root, &self.repo, &self.home, git_index);
+            }
+            self.no_undo = self.snapshot_store.disabled_reason().map(str::to_owned);
+        }
+        Ok(out)
+    }
+
+    /// Checks whether a remote turn whose SSH connection dropped (`Status::Lost`) is still running on the remote host.
+    pub fn check_lost_turn(&self, id: usize) -> Result<String, String> {
+        let job = self.job(id)?;
+        if !matches!(job.status, Status::Lost(_)) {
+            return Err(format!("#{id} is not a lost remote turn"));
+        }
+        let pgid = *job.remote_pgid.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pgid) = pgid else {
+            return Ok(format!(
+                "#{id} has no recorded remote process ID (the connection dropped before startup completed)"
+            ));
+        };
+        let runner = runner::Runner::new(job.execution_target.clone().ok_or("missing remote target")?);
+        let alive = runner.is_remote_pgid_alive(pgid)?;
+        if alive {
+            Ok(format!(
+                "#{id} (remote pgid {pgid}) is still running on {}; use `/kill {id}` to stop it",
+                job.remote_target.as_deref().unwrap_or("remote target")
+            ))
+        } else {
+            Ok(format!(
+                "#{id} (remote pgid {pgid}) has already exited on {}",
+                job.remote_target.as_deref().unwrap_or("remote target")
+            ))
+        }
+    }
+
     pub fn installed(&self, agent: Agent) -> bool {
-        installed(&self.program(agent))
+        let prog = self.program(agent);
+        if self.is_remote() {
+            self.runner().command_exists(&prog.to_string_lossy())
+        } else {
+            installed(&prog)
+        }
     }
 
     /// The agent turn running in the owner's folder, if one is: one at a time, since it may edit the folder and
@@ -2933,7 +3064,7 @@ impl Session {
                 };
                 let status = match &j.status {
                     Status::Done => KeptStatus::Done,
-                    Status::Failed(msg) => KeptStatus::Failed(msg.clone()),
+                    Status::Failed(msg) | Status::Lost(msg) => KeptStatus::Failed(msg.clone()),
                     Status::Cancelled | Status::Running => KeptStatus::Cancelled,
                 };
                 let so_far = (j.so_far.total() > 0).then_some([
@@ -3270,7 +3401,8 @@ impl Session {
             idle_s,
             ttl_s,
             price,
-            previous_ended_badly: last.is_some_and(|j| matches!(j.status, Status::Failed(_) | Status::Cancelled)),
+            previous_ended_badly: last
+                .is_some_and(|j| matches!(j.status, Status::Failed(_) | Status::Cancelled | Status::Lost(_))),
             continuation: false,
             fresh_last_turn: last.is_some_and(|j| j.started_fresh),
         };
@@ -3832,7 +3964,12 @@ impl Session {
     /// /undo goes one turn further back). Any of them edited since that turn, anywhere in it, makes it refuse,
     /// leaving everything as is.
     pub fn undo(&mut self) -> Result<String, String> {
-        let job = self.jobs.iter().rev().find(|j| j.can_be_undone());
+        let target = self.is_remote().then(|| self.runner().target().clone());
+        let job = self
+            .jobs
+            .iter()
+            .rev()
+            .find(|j| j.execution_target == target && j.can_be_undone());
         if let (None, Some(why)) = (job, &self.no_undo) {
             return Err(format!("/undo is off here: {why}"));
         }
@@ -3941,6 +4078,9 @@ impl Session {
             dir,
             worktree: None,
             base: None,
+            remote_pgid: Arc::new(Mutex::new(None)),
+            remote_target: self.active_target_label(),
+            execution_target: self.is_remote().then(|| self.runner().target().clone()),
             head_then: None,
             applied: AppliedSet::default(),
             restored: false,
@@ -4158,6 +4298,9 @@ impl Session {
             By::FollowUp { from, mark_notes_sent } => (Some(*from), *mark_notes_sent),
             _ => (None, false),
         };
+        if write && self.is_remote() {
+            return Err("remote copies cannot be applied yet; use an in-place turn or /env local".into());
+        }
         let copy = write && !matches!(by, By::Helper(_) | By::FollowUp { .. });
         let touches_copy = write && !matches!(by, By::Helper(_));
         // the owner's words are this launch's alone: one refused below never hands them to a later launch
@@ -4171,7 +4314,20 @@ impl Session {
         if owner_words.as_deref().is_some_and(billing::typed_key) {
             return Err(billing::NOT_SENT.into());
         }
+        // a password manager could ask to be unlocked with nobody there, and a yes to a cost was given in the shell
+        if self.scheduled_closed && billing::bills_key(&self.root, agent) {
+            return Err(format!(
+                "{} bills an API key, and that needs Ringo to be open",
+                agent.name()
+            ));
+        }
         let key = billing::for_turn(&self.root, agent)?;
+        if self.is_remote() && key.is_some() {
+            return Err(
+                "API-key billing is disabled on remote targets (Ringo never copies keys or tokens to containers or SSH hosts); sign into the agent on the remote target or turn off API-key billing"
+                    .into(),
+            );
+        }
         if let Some(model) = model
             && let Some(problem) = routing::model_problem(agent, model)
         {
@@ -4341,7 +4497,10 @@ impl Session {
             // The copy starts from the folder as it is now, uncommitted changes included, so its change applies
             // back onto it.
             let wt = dir.join("wt");
-            let head = git(&self.repo, &["rev-parse", "--verify", "-q", "HEAD"]).ok();
+            let head = self
+                .snapshot_store
+                .run_git(&["rev-parse", "--verify", "-q", "HEAD"])
+                .ok();
             let base = self
                 .snapshot(&dir.join("index"))
                 .and_then(|tree| {
@@ -4352,11 +4511,9 @@ impl Session {
                     )
                 })
                 .and_then(|base| {
-                    git(
-                        &self.repo,
-                        &["worktree", "add", "--detach", &wt.to_string_lossy(), &base],
-                    )
-                    .map(|_| base)
+                    self.snapshot_store
+                        .run_git(&["worktree", "add", "--detach", &wt.to_string_lossy(), &base])
+                        .map(|_| base)
                 });
             let base = match base {
                 Ok(base) => base,
@@ -4377,7 +4534,10 @@ impl Session {
                 // Kept for /undo; a turn whose before cannot be taken still runs, without an undo. Taken anew even
                 // right behind another turn: an /undo or an edit of yours in between belongs to neither.
                 if self.git {
-                    self.jobs[id - 1].head_then = git(&self.repo, &["rev-parse", "--verify", "-q", "HEAD"]).ok();
+                    self.jobs[id - 1].head_then = self
+                        .snapshot_store
+                        .run_git(&["rev-parse", "--verify", "-q", "HEAD"])
+                        .ok();
                 }
                 match self.snapshot(&dir.join("index")) {
                     Ok(tree) => self.jobs[id - 1].before = Some(tree),
@@ -4387,10 +4547,13 @@ impl Session {
             if let Some(from) = followup_from {
                 self.jobs[id - 1].push_log(format!("continuing #{from} in its copy (/show {id}: where)"));
             }
-            followup_wt
-                .clone()
-                .or_else(|| self.copy_of(id))
-                .unwrap_or_else(|| self.repo.clone())
+            followup_wt.clone().or_else(|| self.copy_of(id)).unwrap_or_else(|| {
+                if self.is_remote() {
+                    PathBuf::from(self.runner().target().root_str())
+                } else {
+                    self.repo.clone()
+                }
+            })
         };
         let mut resume = if write {
             going_on
@@ -4411,9 +4574,13 @@ impl Session {
             true => Some(prompt),
             false => owner_words.as_deref().or(retry_names.as_deref()),
         };
-        let mut servers = match line.filter(|l| l.trim() != "/compact" && self.mode != Mode::Read) {
-            Some(line) => mcp_list::for_turn(&self.root, &self.repo, &self.paused_connectors, agent, line),
-            None => Vec::new(),
+        let mut servers = if self.is_remote() {
+            Vec::new()
+        } else {
+            match line.filter(|l| l.trim() != "/compact" && self.mode != Mode::Read) {
+                Some(line) => mcp_list::for_turn(&self.root, &self.repo, &self.paused_connectors, agent, line),
+                None => Vec::new(),
+            }
         };
         if !matches!(spec.adapter, Adapter::Claude | Adapter::Codex | Adapter::Acp) {
             for (server, _) in servers.drain(..) {
@@ -4421,6 +4588,17 @@ impl Session {
                     "@{name} takes no MCP server from Ringo: it goes without {server}"
                 ));
             }
+        }
+        if self.scheduled_closed {
+            // nobody is there to unlock a password manager
+            servers.retain(|(server, spec)| {
+                if !spec.secrets.is_empty() {
+                    self.jobs[id - 1].push_log(format!(
+                        "this turn goes without {server}: its secret is read only while Ringo is open"
+                    ));
+                }
+                spec.secrets.is_empty()
+            });
         }
         if let Some(line) = line {
             for server in mcp_list::waiting(&self.root, &self.repo, line) {
@@ -4431,12 +4609,16 @@ impl Session {
         }
         for (server, spec) in &servers {
             self.jobs[id - 1].push_log(format!("this turn has the MCP server {server}"));
+            for (var, from) in &spec.secrets {
+                self.jobs[id - 1].push_log(format!("{server} gets {var} from {from} when it starts"));
+            }
             for var in spec.env.iter().filter(|v| std::env::var_os(v).is_none()) {
                 self.jobs[id - 1].push_log(format!(
                     "{server} goes without {var}: it is not set where Ringo was started"
                 ));
             }
         }
+        mcp_list::through_ringo(&mut servers, &self.asker, &self.root);
         let job = &mut self.jobs[id - 1];
         job.servers = servers.iter().map(|(server, _)| server.clone()).collect();
         job.billed = key.as_ref().map(|k| k.account);
@@ -4725,7 +4907,7 @@ impl Session {
                 let (home, chosen) = (self.codex_home.clone(), chosen_model.clone());
                 move |model: Option<&str>| limits::codex_default_effort(&home, model.or(chosen.as_deref()))
             });
-        let mut parser = Parser::new(style).billing_key(key.is_some());
+        let mut parser = Parser::new(style).billing_key(key.as_ref().map(billing::Key::claude_source));
         parser.capture_commands = self.select_record;
         if let Some(prompt) = acp_prompt {
             parser = parser.with_acp(
@@ -4759,7 +4941,8 @@ impl Session {
         // configuration, and the task grant and usage log it is bound to are this turn's.
         // One that bills a key stays cold: its `--max-budget-usd` is for what one process spends, and no process that
         // holds the key is to outlive its turn.
-        let warm_eligible = !write
+        let warm_eligible = !self.is_remote()
+            && !write
             && key.is_none()
             && !broker_active
             && !self.jobs[id - 1].can_ask
@@ -4795,19 +4978,27 @@ impl Session {
             if !write && let Some(note) = self.warm.recycle(agent, "this turn runs in its own process") {
                 self.jobs[id - 1].push_log(note);
             }
-            self.spawn(id, cmd, parser, input, None)
+            let spawn_cmd = if self.is_remote() {
+                let spec = runner::CommandSpec::from_std_command(&cmd, Some(cwd.to_string_lossy().into_owned()), true);
+                match self.runner().build_command(&spec, true) {
+                    Ok(wrapped) => wrapped,
+                    Err(why) => {
+                        self.roll_back_turn(id, agent, heard, untold);
+                        self.end(id, Status::Failed(why.clone()));
+                        return Err(why);
+                    }
+                }
+            } else {
+                cmd
+            };
+            self.spawn(id, spawn_cmd, parser, input, None)
         };
         if let Err(e) = launched {
             // the agent never got this turn's handoff, so its next turn is told those turns again
             self.roll_back_turn(id, agent, heard, untold);
             return Err(e);
         }
-        if let Some(account) = self.jobs[id - 1].billed {
-            let turn = self.jobs[id - 1].dir.display().to_string();
-            if let Err(why) = billing::turn_started(&self.root, account, &turn) {
-                self.jobs[id - 1].push_log(format!("this turn is not counted in /billing: {why}"));
-            }
-        }
+        self.count_started(id);
         if let Some(from) = followup_from {
             // Ownership of the copy transfers to the new follow-up job only after spawn succeeds so COPIES, /quit,
             // overlaps, /drop, and resume.json never see two active owners for one worktree.
@@ -4868,7 +5059,18 @@ impl Session {
             .first()
             .map(|a| a.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.launch_ringo_as(&command, title, args, trace)
+        self.launch_ringo_as(&command, title, args, trace, None)
+    }
+
+    /// Counts a job that has started and bills a key, until its cost is recorded.
+    fn count_started(&mut self, id: usize) {
+        let Some(account) = self.jobs[id - 1].billed else {
+            return;
+        };
+        let turn = self.jobs[id - 1].dir.display().to_string();
+        if let Err(why) = billing::turn_started(&self.root, account, &turn) {
+            self.jobs[id - 1].push_log(format!("this turn is not counted in /billing: {why}"));
+        }
     }
 
     fn launch_ringo_as(
@@ -4877,7 +5079,12 @@ impl Session {
         title: &str,
         args: Vec<OsString>,
         trace: PathBuf,
+        key: Option<billing::Key>,
     ) -> Result<usize, String> {
+        let backend = args.iter().skip_while(|a| *a != "--backend").nth(1);
+        if let (None, Some(backend)) = (&key, backend) {
+            billing::on_the_plan(&backend.to_string_lossy())?;
+        }
         let id = self.new_job(
             Kind::Ringo {
                 command: command.into(),
@@ -4890,7 +5097,12 @@ impl Session {
             .unwrap_or_else(|| vec![python(), self.ringo_home.join("ringo.py").into()]);
         let mut cmd = Command::new(&prefix[0]);
         cmd.args(&prefix[1..]).args(args).current_dir(&self.repo);
+        if let Some((var, value)) = key.as_ref().and_then(billing::Key::give_review) {
+            cmd.env(var, value);
+        }
+        self.jobs[id - 1].billed = key.as_ref().map(|k| k.account);
         self.spawn(id, cmd, Parser::new(Style::Trace), None, Some(trace))?;
+        self.count_started(id);
         Ok(id)
     }
 
@@ -4963,11 +5175,18 @@ impl Session {
                 }
             }
         }
+        let review = billing::for_review(&self.root, &effective_backend)?;
         let dir = self.next_dir()?;
         let pr = dir.join("pr.txt");
         fs::write(&pr, &pr_body).map_err(|e| e.to_string())?;
-        let args = self.review_args(&wt, &base, &head, &dir, Some(&pr), &effective_backend);
-        self.launch_ringo(&format!("review of #{of}"), args, dir.join("trace"))
+        let args = self.review_args(&wt, &base, &head, &dir, Some(&pr), &review.backend);
+        self.launch_ringo_as(
+            "review",
+            &format!("review of #{of}"),
+            args,
+            dir.join("trace"),
+            review.key,
+        )
     }
 
     /// The folder the next job will use.
@@ -4982,9 +5201,16 @@ impl Session {
         if !self.git {
             return Err("/review BASE [HEAD] reviews a git project's commits: start ringo inside one".into());
         }
+        let review = billing::for_review(&self.root, &self.backend)?;
         let dir = self.next_dir()?;
-        let args = self.review_args(&self.repo, base, head, &dir, None, &self.backend);
-        self.launch_ringo(&format!("review {base}..{head}"), args, dir.join("trace"))
+        let args = self.review_args(&self.repo, base, head, &dir, None, &review.backend);
+        self.launch_ringo_as(
+            "review",
+            &format!("review {base}..{head}"),
+            args,
+            dir.join("trace"),
+            review.key,
+        )
     }
 
     /// The review context mode the owner opted into with RINGO_REVIEW_CONTEXT_MODE, if it names one; otherwise
@@ -5088,7 +5314,7 @@ impl Session {
             "--out".into(),
             dir.join("reply.md").into(),
         ]);
-        let id = self.launch_ringo_as("ask", question, args, dir.join("trace"))?;
+        let id = self.launch_ringo_as("ask", question, args, dir.join("trace"), None)?;
         Ok(id)
     }
 
@@ -5256,6 +5482,9 @@ impl Session {
         let (tx, cancel, pid) = (self.tx.clone(), self.jobs[id - 1].cancel.clone(), child.id());
         let gate = self.jobs[id - 1].gate.clone();
         let watch = self.jobs[id - 1].retry.clone();
+        let remote_pgid = self.jobs[id - 1].remote_pgid.clone();
+        let remote_runner = self.is_remote().then(|| self.runner());
+        let is_remote_ssh = self.runner().target().is_ssh();
         if style == Style::Acp {
             watch.lock().unwrap_or_else(|e| e.into_inner()).since = Some(Instant::now());
         }
@@ -5318,6 +5547,7 @@ impl Session {
                     }
                 }
             };
+            let mut violated = false;
             if let Some(out) = stdout {
                 // Bounded framing: a frame over the cap or not UTF-8 fails the turn closed (the child is stopped), and
                 // the pipe is still drained so nothing blocks on it. A cut final frame goes to the parser, which
@@ -5326,10 +5556,19 @@ impl Session {
                 if style == Style::Plain {
                     frames = frames.lossy(); // free text speaks no protocol: still capped, never refused for its bytes
                 }
-                let mut violated = false;
+                let mut pgid_seen = remote_runner.is_none();
                 while let Some(frame) = frames.next_frame() {
                     match frame {
-                        framing::Frame::Line { text, .. } if !violated => handle(text.trim_end(), &mut parser),
+                        framing::Frame::Line { text, .. } if !violated => {
+                            let trimmed = text.trim_end();
+                            if !pgid_seen && let Some(pgid) = runner::parse_pgid_line(trimmed) {
+                                pgid_seen = true;
+                                *remote_pgid.lock().unwrap_or_else(|e| e.into_inner()) = Some(pgid);
+                                continue;
+                            }
+                            pgid_seen = true;
+                            handle(trimmed, &mut parser);
+                        }
                         framing::Frame::Line { .. } => {}
                         framing::Frame::Oversized { bytes } if !violated => {
                             violated = true;
@@ -5428,10 +5667,33 @@ impl Session {
                 style == Style::Claude
                     && (code.code() == Some(SIGTERM_EXIT_CODE) || exit_signal(code) == Some(SIGTERM_NUMBER))
             });
+            if !cancelled
+                && (violated || stalled.is_some())
+                && let Some(runner) = &remote_runner
+            {
+                let pgid = *remote_pgid.lock().unwrap_or_else(|e| e.into_inner());
+                let confirmed = pgid.is_some_and(|id| runner.kill_remote_pgid(id, Duration::from_secs(3)) == Ok(true));
+                if !confirmed {
+                    let _ = tx.send(Event::Note(
+                        id,
+                        Note::Log("remote stop unconfirmed; check the target before retrying".into()),
+                    ));
+                }
+            }
             let result = parser.finish();
             let result_valid = result.is_ok();
+            let ssh_dropped = is_remote_ssh && !cancelled && exit.as_ref().ok().and_then(|c| c.code()) == Some(255);
             let status = if cancelled {
                 Status::Cancelled
+            } else if ssh_dropped {
+                let pgid_note = remote_pgid
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .map(|p| format!(" (remote pgid {p})"))
+                    .unwrap_or_default();
+                Status::Lost(format!(
+                    "SSH connection dropped (exit 255){pgid_note}; remote work may still be running and was not auto-restarted"
+                ))
             } else if let Some(reason) = stalled {
                 Status::Failed(reason)
             } else if let Err(reason) = result {
@@ -5685,8 +5947,10 @@ impl Session {
                 "claude" => job.cost_usd,
                 _ => (used.total() > 0).then_some(used.total() as f64),
             };
+            // a pipeline that was stopped may have had a call running, which says nothing of itself
+            let whole = matches!(job.kind, Kind::Agent { .. }) || (job.uncounted == 0 && status == Status::Done);
             let kept = match cost {
-                Some(cost) => billing::turn_cost(&self.root, account, &job.dir.display().to_string(), cost),
+                Some(cost) => billing::add_cost(&self.root, account, &job.dir.display().to_string(), cost, whole),
                 None => Err("the agent did not say what it used".into()),
             };
             if let Err(why) = kept {
@@ -6162,6 +6426,7 @@ impl Session {
             Status::Failed(_) => "failed",
             Status::Cancelled => "stopped",
             Status::Running => "running",
+            Status::Lost(_) => "lost",
         }
         .to_string();
         let lane = match job.lane {
@@ -6738,6 +7003,18 @@ impl Session {
                             job.activity = format!("waiting for secret: {}", ask.name);
                             job.asks.push_back(p);
                         }
+                    } else if !p.wants.schedules.is_empty() {
+                        match self.schedule_shown(id, &p) {
+                            Err(why) => self.refuse_schedule(id, &p, &why),
+                            Ok(shown) => {
+                                p.what = shown;
+                                p.rule.clear();
+                                let job = &mut self.jobs[id - 1];
+                                job.push_log(format!("suggests a schedule: {}", parse::short(&p.wants.said(), 200)));
+                                job.activity = "waiting for you: a schedule".into();
+                                job.asks.push_back(p);
+                            }
+                        }
                     } else if self.has_full() && p.tool == parse::WORK && p.wants.is_empty() {
                         // looking, and edits the tool holds to the workspace: nothing to ask, and its steps are logged
                         self.send_answer(id, &p, true);
@@ -7140,6 +7417,9 @@ impl Session {
                                         self.cost_so_far.insert((agent, session), total);
                                     }
                                 }
+                            } else {
+                                // a pipeline's: of one call, and each call has its own
+                                job.cost_usd = Some(job.cost_usd.unwrap_or(0.0) + total);
                             }
                         }
                         Note::Permission(_) | Note::Withdraw(_) | Note::Unserved(_) => {} // handled above
@@ -7263,6 +7543,9 @@ impl Session {
         if !self.jobs[id - 1].asks[pos].wants.secrets.is_empty() && decision != Decision::Deny {
             return Err("enter the secret in the hidden box (or decline with Esc)".into());
         }
+        if !self.jobs[id - 1].asks[pos].wants.schedules.is_empty() && decision != Decision::Deny {
+            return self.agree_to_schedule(id, pos);
+        }
         let p = self.jobs[id - 1]
             .asks
             .remove(pos)
@@ -7320,6 +7603,132 @@ impl Session {
             }
         }
         Ok(format!("{said}: {}", parse::short(&p.what, 120)))
+    }
+
+    /// Whether job `id` is a turn the owner asked for in this shell, and not a helper's, another agent's or a schedule's.
+    fn is_owners_turn(&self, id: usize) -> bool {
+        let job = &self.jobs[id - 1];
+        !(self.scheduled_closed || job.scheduled || job.helper.is_some() || job.asked_by.is_some())
+    }
+
+    /// What a turn's `schedule WHEN TEXT` would make, or why the owner is not asked about it.
+    fn schedule_wanted(&self, id: usize, p: &Permission) -> Result<(Agent, Mode, schedules::ScheduleSpec), String> {
+        let job = &self.jobs[id - 1];
+        let steps = workbench::script::parse(&workbench::gate::steps_of(&p.input)).len();
+        let ([asked], 1) = (p.wants.schedules.as_slice(), steps) else {
+            return Err("a `schedule` step must be the only step in its `do` call".into());
+        };
+        if !self.is_owners_turn(id) {
+            return Err("helpers, peer turns and scheduled runs cannot suggest a schedule".into());
+        }
+        let mode = peer_handoff::restrict(job.launch_mode, self.mode);
+        let Kind::Agent { agent, .. } = job.kind else {
+            return Err("only an agent's turn can suggest a schedule".into());
+        };
+        if mode == Mode::Read || job.leave.is_none() {
+            return Err("this turn cannot suggest a schedule".into());
+        }
+        if billing::typed_key(asked) {
+            return Err(billing::NOT_SENT.into());
+        }
+        let spec = schedules::parse_schedule_args(asked, &schedules::SystemTz, schedules::now_unix())?;
+        match &spec {
+            schedules::ScheduleSpec::Create { agent: Some(name), .. } if Agent::from_name(name).is_none() => {
+                Err(format!("unknown agent `{}`", parse::short(name, 40)))
+            }
+            schedules::ScheduleSpec::Create { .. } => Ok((agent, mode, spec)),
+            _ => Err("only a new schedule can be suggested: schedule in|at|every TIME TEXT".into()),
+        }
+    }
+
+    /// The question about a suggested schedule. What the agent wrote comes last, so that nothing in it passes for Ringo's
+    /// words, and a character that would hide or move text is written out.
+    fn schedule_shown(&self, id: usize, p: &Permission) -> Result<String, String> {
+        let (asker, mode, spec) = self.schedule_wanted(id, p)?;
+        let schedules::ScheduleSpec::Create {
+            cadence,
+            due_at,
+            agent,
+            text,
+            max_runs,
+            ends_at,
+        } = spec
+        else {
+            return Err(schedules::SCHEDULE_USAGE.into());
+        };
+        let at = |unix| schedules::fmt_local(&schedules::SystemTz, unix);
+        let runs_on = agent.as_deref().and_then(Agent::from_name).unwrap_or(asker);
+        // one that bills a key does not run with Ringo closed (`schedules::closed`), and a yes to it costs money
+        let billed = billing::bills_key(&self.root, runs_on);
+        let closed = !billed && schedules::load_store(&self.root).is_ok_and(|store| store.closed_timer_enabled);
+        let ends = ends_at.map_or(String::new(), |t| format!(", none after {}", at(t)));
+        Ok(format!(
+            "schedule: {} · first run {}, if you say yes now · {max_runs} run{} at most{ends}\nagent: @{} · mode: {} · {}\n\
+             Each run is sent this as your own words, and {}:\n{}",
+            cadence.describe(),
+            at(due_at),
+            if max_runs == 1 { "" } else { "s" },
+            runs_on.name(),
+            schedules::ScheduleMode::from_session(mode).name(),
+            match closed {
+                true => "runs with Ringo closed too",
+                false => "runs only while Ringo is open here",
+            },
+            match billed {
+                true => "bills your API key",
+                false => "uses your plan",
+            },
+            mcp_list::plain(&text),
+        ))
+    }
+
+    /// Makes the schedule the owner said yes to, as this shell and not as the agent. Its time counts from the yes.
+    fn agree_to_schedule(&mut self, id: usize, pos: usize) -> Result<String, String> {
+        let p = self.jobs[id - 1].asks[pos].clone();
+        // The mode or the billing may have changed since the question: a yes is only to what was shown. All but the first
+        // line, whose times move with the clock.
+        let terms = |what: &str| what.lines().skip(1).map(str::to_string).collect::<Vec<_>>();
+        if let Ok(now) = self.schedule_shown(id, &p)
+            && terms(&now) != terms(&p.what)
+        {
+            self.jobs[id - 1].asks[pos].what = now;
+            return Err(
+                "its mode, what it bills, or whether it runs with Ringo closed changed since you were asked: look \
+                        again"
+                    .into(),
+            );
+        }
+        self.jobs[id - 1].asks.remove(pos);
+        let made = self
+            .schedule_wanted(id, &p)
+            .and_then(|(agent, mode, spec)| schedules::create(&self.root, &self.repo, agent, mode, spec));
+        match made {
+            Ok(made) => {
+                self.answer_by(id, &p, "you allowed");
+                Ok(format!(
+                    "schedule #{} set: {} · @{} · next {} · /schedule drop {} takes it back",
+                    made.id,
+                    made.cadence.describe(),
+                    made.agent,
+                    schedules::fmt_local(&schedules::SystemTz, made.due_at),
+                    made.id,
+                ))
+            }
+            Err(why) => {
+                self.refuse_schedule(id, &p, &why);
+                Err(why)
+            }
+        }
+    }
+
+    /// Turns a suggested schedule away and says why: told that the owner declined, an agent would not write it right.
+    fn refuse_schedule(&mut self, id: usize, p: &Permission, why: &str) {
+        self.send_said(id, p, false, &format!("not scheduled: {why}"));
+        let mut p = p.clone();
+        if billing::typed_key(&p.what) {
+            p.what = "a schedule, not shown because it holds what looks like an API key".into();
+        }
+        self.note_answer(id, &p, false, &format!("refused ({why})"));
     }
 
     /// Answer a `run --secret` request identified by `request_id` (3.1, 5.1, 5.2).
@@ -7599,8 +8008,9 @@ impl Session {
         if p.is_question() {
             return None;
         }
-        // Secret commands always require the owner's hidden box and never auto-approve through any rule, mode, or session grant.
-        if !p.wants.secrets.is_empty() {
+        // Secret commands always require the owner's hidden box, and schedules their yes: neither auto-approves through any
+        // rule, mode, or session grant.
+        if !(p.wants.secrets.is_empty() && p.wants.schedules.is_empty()) {
             return None;
         }
         let job = &self.jobs[id - 1];
@@ -7806,6 +8216,10 @@ impl Session {
     /// Writes an answer to the agent, logs it in the job, and keeps it in the session's action log.
     fn answer(&mut self, id: usize, p: &Permission, allow: bool, said: &str) {
         self.send_answer(id, p, allow);
+        self.note_answer(id, p, allow, said);
+    }
+
+    fn note_answer(&mut self, id: usize, p: &Permission, allow: bool, said: &str) {
         let job = &mut self.jobs[id - 1];
         job.push_log(format!("{said}: {}", p.what));
         if job.asks.is_empty() {
@@ -7883,6 +8297,23 @@ impl Session {
             broker.cancel();
         }
         let job = self.job(id)?;
+        let remote_pgid = *job.remote_pgid.lock().unwrap_or_else(|e| e.into_inner());
+        let is_lost = matches!(job.status, Status::Lost(_));
+        let is_ringo = matches!(job.kind, Kind::Ringo { .. });
+        if is_lost {
+            if let Some(pgid) = remote_pgid {
+                let runner = runner::Runner::new(job.execution_target.clone().ok_or("missing remote target")?);
+                let confirmed = runner.kill_remote_pgid(pgid, Duration::from_secs(3))?;
+                let note = if confirmed {
+                    format!("confirmed remote pgid {pgid} stopped")
+                } else {
+                    format!("warning: remote pgid {pgid} still responded after SIGKILL")
+                };
+                self.jobs[id - 1].push_log(note);
+                return Ok(());
+            }
+            return Err(format!("#{id} has no recorded remote process ID to stop"));
+        }
         let pid = job
             .pid
             .filter(|_| job.running())
@@ -7897,7 +8328,21 @@ impl Session {
             self.jobs[id - 1].asks.clear();
             return Ok(());
         }
-        stop_group(pid, Duration::from_secs(3), matches!(job.kind, Kind::Ringo { .. }));
+        if let Some(pgid) = remote_pgid
+            && let Some(target) = job.execution_target.clone()
+        {
+            let runner = runner::Runner::new(target);
+            match runner.kill_remote_pgid(pgid, Duration::from_secs(3)) {
+                Ok(true) => self.jobs[id - 1].push_log(format!("confirmed remote pgid {pgid} stopped")),
+                Ok(false) => self.jobs[id - 1].push_log(format!(
+                    "warning: remote pgid {pgid} may still be running after SIGKILL"
+                )),
+                Err(e) => {
+                    self.jobs[id - 1].push_log(format!("warning: could not verify remote pgid {pgid} stopped: {e}"))
+                }
+            }
+        }
+        stop_group(pid, Duration::from_secs(3), is_ringo);
         Ok(())
     }
 
@@ -8722,50 +9167,40 @@ pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
     if adapter == Adapter::Local {
         return SignIn::Yes("local".into());
     }
-    if let Some(key) = billing::signed_in(&state_root(), agent) {
-        return key.map_or_else(SignIn::No, |()| SignIn::Yes("your API key".into()));
-    }
+    let console = match billing::signed_in(&state_root(), agent) {
+        Some(Err(why)) => return SignIn::No(why),
+        Some(Ok(billing::SignedIn::Key(which))) => return SignIn::Yes(which),
+        Some(Ok(billing::SignedIn::Login)) => true,
+        None => false,
+    };
     let Some(args) = adapter.protocol().sign_in_status_args() else {
         return SignIn::Unknown;
     };
-    let mut cmd = Command::new(program);
-    cmd.args(args).stdin(Stdio::null());
-    agent_env(&mut cmd);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let Ok(child) = cmd.spawn() else {
-        return SignIn::No("its status command did not run".into());
+    let (ok, text) = match sign_in_status(program, args) {
+        Ok(said) => said,
+        Err(why) => return SignIn::No(why),
     };
-    let pid = child.id();
-    let (tx, rx) = std::sync::mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-    let out = match rx.recv_timeout(Duration::from_secs(3)) {
-        Ok(Ok(out)) => out,
-        _ => {
-            stop_group(pid, Duration::from_millis(100), false);
-            return SignIn::No("status probe timed out or failed; retry /task capabilities".into());
-        }
-    };
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
     match adapter {
-        Adapter::Codex if out.status.success() && text.contains("ChatGPT") => SignIn::Yes("ChatGPT".into()),
-        Adapter::Codex if out.status.success() => SignIn::No(format!("{} (Ringo uses the ChatGPT login)", text.trim())),
+        Adapter::Codex if ok && text.contains("ChatGPT") => SignIn::Yes("ChatGPT".into()),
+        Adapter::Codex if ok => SignIn::No(format!("{} (Ringo uses the ChatGPT login)", text.trim())),
         Adapter::Claude => {
             let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
             match (
                 v.get("loggedIn").and_then(|b| b.as_bool()),
                 v.get("authMethod").and_then(|m| m.as_str()),
             ) {
+                (Some(true), _) if console && billing::is_console_login(&v) => {
+                    SignIn::Yes("Claude Console, your API credits".into())
+                }
+                (Some(true), Some(method)) if console => SignIn::No(format!(
+                    "signed in with {method}, and /billing chose a Console login: `claude auth login --console`, or /billing \
+                     claude plan"
+                )),
+                (Some(true), _) if billing::is_console_login(&v) => SignIn::No(
+                    "signed in to the Claude Console, which bills API credits. To choose that: /billing claude api DOLLARS \
+                     from login. For the plan: `claude auth login`"
+                        .into(),
+                ),
                 (Some(true), Some("claude.ai")) => SignIn::Yes(format!(
                     "claude.ai{}",
                     v.get("subscriptionType")
@@ -8781,6 +9216,47 @@ pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
         }
         _ => SignIn::No(parse::short(&text, 120)),
     }
+}
+
+/// What `claude auth status` says, without the API keys of Ringo's own environment.
+pub(crate) fn claude_status(program: &Path) -> Result<serde_json::Value, String> {
+    let args = Adapter::Claude.protocol().sign_in_status_args();
+    let (_, text) = sign_in_status(program, args.ok_or("it has no status command")?)?;
+    serde_json::from_str(&text).map_err(|_| "its status was not understood".into())
+}
+
+/// Runs an agent's own status command: whether it went well, and all it said.
+fn sign_in_status(program: &Path, args: &[&str]) -> Result<(bool, String), String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::null());
+    agent_env(&mut cmd);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let Ok(child) = cmd.spawn() else {
+        return Err("its status command did not run".into());
+    };
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let out = match rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(Ok(out)) => out,
+        _ => {
+            stop_group(pid, Duration::from_millis(100), false);
+            return Err("status probe timed out or failed; retry /task capabilities".into());
+        }
+    };
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok((out.status.success(), text))
 }
 
 // --- The owner's subscription plans: how much of each limit is used, asked of the agents with no model call -----
@@ -11444,6 +11920,130 @@ sleep 10 & wait $!"#;
             said.contains("must be the only step") && !said.contains("owner"),
             "{said}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_schedule_an_agent_suggests_is_made_only_by_the_owners_yes() {
+        let mut s = record_session();
+        (s.native_strict, s.native_tools, s.mode) = (true, true, Mode::Auto);
+        s.max_jobs = 20;
+        let agent = Agent::from_name("claude").unwrap();
+        // a turn of the owner's that may change files, and what it hears back
+        let turn = |s: &mut Session| {
+            let id = s.new_job(Kind::Agent { agent, write: false }, "x").unwrap();
+            s.jobs[id - 1].launch_mode = s.mode;
+            s.jobs[id - 1].leave = Some(Leave {
+                file: s.dir.join(format!("access-{id}.json")),
+                edit: true,
+                boxed: true,
+                access: Default::default(),
+            });
+            let (input, heard) = std::sync::mpsc::channel();
+            s.jobs[id - 1].input = Some(input);
+            (id, heard)
+        };
+        let ask = |s: &mut Session, id: usize, steps: &str| {
+            let input = serde_json::json!({ "steps": steps });
+            let p = parse::work_permission("0".into(), &input, Path::new(""), None);
+            s.tx.send(Event::Note(id, Note::Permission(p))).unwrap();
+            s.pump();
+            s.jobs[id - 1].asks.back().map(|p| p.what.clone())
+        };
+        let kept = |s: &Session| schedules::load_store(&s.root).unwrap().schedules;
+        const STEP: &str = "schedule in 45m look at the build\u{202e} again";
+
+        // in auto mode too it is asked about, with all that it would be
+        let (id, heard) = turn(&mut s);
+        let what = ask(&mut s, id, STEP).unwrap_or_else(|| panic!("{:?} {:?}", s.jobs[id - 1].log, heard.try_recv()));
+        for said in [
+            "1 run at most",
+            "@claude · mode: auto",
+            "runs only while Ringo is open",
+            "your own words",
+        ] {
+            assert!(what.contains(said), "{said}: {what}");
+        }
+        assert!(what.ends_with("\nlook at the build\\u{202e} again"), "{what}");
+        assert!(kept(&s).is_empty() && heard.try_recv().is_err());
+        // no makes none
+        s.decide(id, "0", Decision::Deny).unwrap();
+        assert!(kept(&s).is_empty());
+        assert!(heard.try_recv().unwrap().unwrap().contains("deny"));
+        // a yes makes the one, and `for the session` does not cover the next
+        ask(&mut s, id, STEP).expect("asked again");
+        let said = s.decide(id, "0", Decision::Session).unwrap();
+        assert!(said.contains("/schedule drop"), "{said}");
+        assert_eq!(kept(&s).len(), 1);
+        assert_eq!((kept(&s)[0].agent.as_str(), kept(&s)[0].max_runs), ("claude", 1));
+        assert!(heard.try_recv().unwrap().unwrap().contains("allow"));
+        assert!(ask(&mut s, id, STEP).is_some(), "a yes covers one schedule");
+
+        // the shell's mode changed since the question: a yes is not to a mode that was never shown
+        s.mode = Mode::Ask;
+        let why = s.decide(id, "0", Decision::Once).unwrap_err();
+        assert!(why.contains("look again") && kept(&s).len() == 1, "{why}");
+        assert!(s.jobs[id - 1].asks[0].what.contains("mode: ask"));
+        s.decide(id, "0", Decision::Once).unwrap();
+        assert_eq!(kept(&s).len(), 2);
+        while heard.try_recv().is_ok() {}
+        // one that would cost money says so
+        fs::write(
+            s.root.join("billing.json"),
+            r#"{"agents":{"claude":{"daily_limit":5}}}"#,
+        )
+        .unwrap();
+        let what = ask(&mut s, id, STEP).unwrap();
+        assert!(
+            what.contains("bills your API key") && !what.contains("your plan"),
+            "{what}"
+        );
+        // and does not start with Ringo closed
+        s.scheduled_closed = true;
+        s.programs.insert(agent, std::env::current_exe().unwrap());
+        let why = s.launch_agent(agent, true, "x").unwrap_err();
+        assert!(why.contains("needs Ringo to be open"), "{why}");
+        s.scheduled_closed = false;
+        // the plan again since that question: a yes to a bill is not a yes to this, and the other way round
+        fs::remove_file(s.root.join("billing.json")).unwrap();
+        let why = s.decide(id, "0", Decision::Once).unwrap_err();
+        assert!(why.contains("what it bills") && kept(&s).len() == 2, "{why}");
+        assert!(s.jobs[id - 1].asks[0].what.contains("uses your plan"));
+        s.decide(id, "0", Decision::Deny).unwrap();
+        while heard.try_recv().is_ok() {}
+
+        // what is not a schedule to suggest is refused with the reason, and the owner is not asked
+        let no =
+            |s: &mut Session, id: usize, heard: &std::sync::mpsc::Receiver<Option<String>>, steps: &str, why: &str| {
+                assert_eq!(ask(s, id, steps), None, "{steps}");
+                let said = heard.try_recv().unwrap().unwrap();
+                assert!(said.contains(why), "{steps}: {said}");
+            };
+        no(&mut s, id, &heard, "run ls\nschedule in 1h x", "must be the only step");
+        no(&mut s, id, &heard, "schedule drop 1", "only a new schedule");
+        no(
+            &mut s,
+            id,
+            &heard,
+            "schedule in 1h use sk-ant-test-0123456789abcdefghijklmnop",
+            "not sent",
+        );
+        type Change = fn(&mut Session, usize);
+        let not_owners: [(Change, &str); 4] = [
+            (|s, id| s.jobs[id - 1].scheduled = true, "scheduled runs"),
+            (
+                |s, id| s.jobs[id - 1].asked_by = Some((id, PathBuf::from("x"))),
+                "peer turns",
+            ),
+            (|s, id| s.jobs[id - 1].launch_mode = Mode::Read, "this turn cannot"),
+            (|s, id| s.jobs[id - 1].leave = None, "this turn cannot"),
+        ];
+        for (change, why) in not_owners {
+            let (id, heard) = turn(&mut s);
+            change(&mut s, id);
+            no(&mut s, id, &heard, STEP, why);
+        }
+        assert_eq!(kept(&s).len(), 2);
     }
 
     #[test]

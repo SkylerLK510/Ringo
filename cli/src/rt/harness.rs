@@ -88,9 +88,9 @@ pub const CLAUDE_WEIGHTS: [(&str, [i128; 4]); 20] = [
 /// Which provider surface a backend spec runs on.
 pub fn surface(backend: &str) -> &'static str {
     let base = preset(backend).0;
-    if base == "claude" || backend.starts_with("claude:") {
+    if ["claude", "claude-api"].contains(&base) || backend.starts_with("claude:") {
         "cli:claude"
-    } else if ["codex", "codex-chatgpt", "codex-search"].contains(&base) || backend.starts_with("codex:") {
+    } else if ["codex", "codex-chatgpt", "codex-search", "codex-api"].contains(&base) || backend.starts_with("codex:") {
         "cli:codex"
     } else if backend == "openai-plan" || backend.starts_with("openai-plan:") {
         "api:openai-plan"
@@ -106,6 +106,8 @@ pub fn billing(backend: &str) -> &'static str {
     let base = preset(backend).0;
     if ["claude", "codex-chatgpt", "codex-search"].contains(&base) {
         "subscription"
+    } else if ["claude-api", "codex-api"].contains(&base) {
+        "api"
     } else if backend == "openai-plan" || backend.starts_with("openai-plan:") {
         "subscription_sharing"
     } else if backend.starts_with("ollama:") {
@@ -491,6 +493,8 @@ pub struct Backend {
     pub subscription_auth: Option<bool>,
     pub lean: Option<bool>,
     pub tools: Option<Vec<String>>,
+    /// The variable of the API key the call bills (`claude-api`, `codex-api`); None leaves it on its own login.
+    pub api_key: Option<String>,
     /// Nothing will read this call's prompt again, so Claude does not write it to its cache (see for_plan).
     pub uncached: bool,
 }
@@ -527,6 +531,9 @@ impl Backend {
                 "tools".into(),
                 Value::Array(t.iter().cloned().map(Value::String).collect()),
             );
+        }
+        if let Some(name) = &self.api_key {
+            m.insert("api_key".into(), Value::String(name.clone()));
         }
         if self.uncached {
             m.insert("uncached".into(), Value::Bool(true));
@@ -708,7 +715,14 @@ pub fn shlex_split(s: &str, escape: Option<char>) -> Result<Vec<String>> {
 }
 
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-pub const OPTION_PRESETS: [&str; 4] = ["claude", "codex", "codex-chatgpt", "codex-search"];
+pub const OPTION_PRESETS: [&str; 6] = [
+    "claude",
+    "codex",
+    "codex-chatgpt",
+    "codex-search",
+    "claude-api",
+    "codex-api",
+];
 
 /// `with_options(backend, opts)`: backend with a role's model and reasoning effort applied (Python's
 /// workflow.role_backend is this function).
@@ -1035,6 +1049,8 @@ pub fn tool_access(name: &str) -> &'static str {
     if name == "claude"
         || name == "codex-chatgpt"
         || name == "openai-plan"
+        || name == "claude-api"
+        || name == "codex-api"
         || name.starts_with("ollama:")
         || name.starts_with("openai-plan:")
     {
@@ -2095,10 +2111,10 @@ pub fn backend(spec: &str) -> Result<Backend> {
             )));
         }
         if let Some(Value::String(effort)) = opts.get("effort")
-            && (name == "claude" || !EFFORTS.contains(&effort.as_str()))
+            && (matches!(name, "claude" | "claude-api") || !EFFORTS.contains(&effort.as_str()))
         {
             return Err(Error::value(match name {
-                "claude" => format!("backend {}: the claude preset takes a model only", py::repr(spec)),
+                "claude" | "claude-api" => format!("backend {}: the claude preset takes a model only", py::repr(spec)),
                 _ => format!(
                     "backend {}: the effort is one of {}",
                     py::repr(spec),
@@ -2112,14 +2128,16 @@ pub fn backend(spec: &str) -> Result<Backend> {
         });
     }
     let preset = |name: &str| split_command(backends::judge_preset(name).expect("a preset"));
-    let (mut subscription_auth, mut lean, mut tools) = (None, None, None);
-    let (argv, style) = if spec == "claude" {
+    let (mut subscription_auth, mut lean, mut tools, mut api_key) = (None, None, None, None);
+    let (argv, style) = if spec == "claude" || spec == "claude-api" {
+        api_key = (spec == "claude-api").then(|| "ANTHROPIC_API_KEY".to_string());
         subscription_auth = Some(true); // the preset uses the subscription login: API keys and overrides are removed
-        (preset("claude")?, "claude")
+        (preset(spec)?, "claude")
     } else if let Some(rest) = spec.strip_prefix("claude:") {
         (split_command(rest)?, "claude")
-    } else if spec == "codex" || spec == "codex-chatgpt" || spec == "codex-search" {
+    } else if ["codex", "codex-chatgpt", "codex-search", "codex-api"].contains(&spec) {
         let login = spec != "codex"; // codex-chatgpt and codex-search use the subscription login, lean
+        api_key = (spec == "codex-api").then(|| "CODEX_API_KEY".to_string());
         (subscription_auth, lean) = (Some(login), Some(login));
         tools = Some(match spec {
             "codex" => vec!["command_execution".to_string()],
@@ -2173,6 +2191,7 @@ pub fn backend(spec: &str) -> Result<Backend> {
         subscription_auth,
         lean,
         tools,
+        api_key,
         uncached: false,
     })
 }
@@ -2294,6 +2313,7 @@ pub fn call(
             subscription_auth: backend.subscription_auth.unwrap_or(true),
             codex_home: true,
             lean: backend.lean.unwrap_or(false),
+            api_key: backend.api_key.clone(),
             watch,
             ..Isolated::default()
         };
@@ -2345,6 +2365,7 @@ pub fn call(
             Isolated {
                 subscription_auth,
                 uncached: backend.uncached,
+                api_key: backend.api_key.clone(),
                 watch,
                 ..Isolated::default()
             },
