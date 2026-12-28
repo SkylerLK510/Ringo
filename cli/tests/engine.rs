@@ -6559,10 +6559,10 @@ for line in sys.stdin:
     s.programs.insert(agent("codex"), codex.clone());
     s.workspace = Some(ringo_cli::workspace::WorkspaceTarget {
         name: "staging".into(),
-        kind: ringo_cli::workspace::TargetKind::Ssh {
-            host: "staging.example.com".into(),
-            user: Some("deploy".into()),
-            port: None,
+        // This tests prompt placement with local fake agents. An SSH target would execute them remotely.
+        kind: ringo_cli::workspace::TargetKind::Cloud {
+            provider: "example".into(),
+            endpoint: "https://staging.example.com".into(),
             path: "/srv/app".into(),
             preview_url: None,
         },

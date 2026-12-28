@@ -507,7 +507,7 @@ or a file name.
 | `/billing` | what each agent bills: your plan, or an API key with a limit for each day, when you choose that. The key can stay in [a password manager](../reference/SHELL.md#an-api-key-in-place-of-a-plan) |
 | `/doctor` | check connected subscriptions, billing hygiene, unknown vendor event canary, and Python/git readiness |
 | `/status` | alias for `/doctor` |
-| `/env [COMMAND]` | manage workspace targets and select prompt context. Agent processes run in the local project or job worktree |
+| `/env [COMMAND]` | SSH, Docker and Podman run agents and edit files on the selected target. Cloud adds prompt context only. Remote turns support in-place edits and checks. Copies and automatic model review require a local workspace |
 | `/dev` | toggle prompt-assembly diagnostics |
 | `/update` | update the agents that are out of date, with no tokens; `/update auto on` installs only tested versions with a version-pinned package manager when Ringo opens. If you use releases, it also checks whether the pipelines' release is behind this Ringo |
 | `/update check` | re-check Ringo, connected agents, and pipelines for updates right now |

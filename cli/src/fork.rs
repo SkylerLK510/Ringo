@@ -208,7 +208,7 @@ impl Session {
                 }
                 let (ok, failed, cancelled) = match &j.status {
                     Status::Done => (true, None, false),
-                    Status::Failed(msg) => (false, Some(msg.clone()), false),
+                    Status::Failed(msg) | Status::Lost(msg) => (false, Some(msg.clone()), false),
                     Status::Cancelled => (false, None, true),
                     Status::Running => return None,
                 };

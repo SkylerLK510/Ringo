@@ -646,6 +646,177 @@ pub fn evaluate_and_bill(gate: &mut VerificationGate, root: &Path, req: GateRequ
     evaluate_billed(gate, root, req, run_ringo_check_as)
 }
 
+/// Runs project verification checks on a remote target via [`crate::runner::Runner`] and writes a local receipt
+/// tagged with the remote target label.
+pub fn run_remote_check(
+    runner: &crate::runner::Runner,
+    state: &Path,
+    custom_command: Option<&str>,
+) -> Result<Value, String> {
+    let target_label = runner.target().label();
+    let root = runner.target().root_str();
+    // Commands already start in the target root, including SSH paths relative to $HOME.
+    let project = if runner.is_remote() { "." } else { root.as_str() };
+    let checks_path = format!("{project}/.ringo/checks.json");
+
+    // Resolve check commands: custom > remote .ringo/checks.json > remote project detection.
+    let mut commands: Vec<(String, String)> = Vec::new();
+    let mut limits = Vec::new();
+    if let Some(cmd) = custom_command.map(str::trim).filter(|s| !s.is_empty()) {
+        commands.push(("custom".to_string(), cmd.to_string()));
+    } else if let Ok(bytes) = runner.read_file(&checks_path) {
+        // A turn must not get to write its own verification commands. Use the same
+        // branch boundary as local checks, and execute only the bytes we compared.
+        let git = |args: &[&str]| runner.run_ok(&crate::runner::CommandSpec::new("git").args(args.iter().copied()));
+        let mut base = "HEAD".to_string();
+        for reference in ["origin/HEAD", "origin/main", "origin/master", "main", "master"] {
+            if git(&["rev-parse", "--verify", "--quiet", &format!("{reference}^{{commit}}")]).is_ok() {
+                let common = git(&["merge-base", "HEAD", reference])?;
+                base = String::from_utf8_lossy(&common).trim().to_owned();
+                break;
+            }
+        }
+        if git(&["show", &format!("{base}:./.ringo/checks.json")]).as_deref() != Ok(bytes.as_slice()) {
+            return Err("remote .ringo/checks.json is new or changed; review it before running checks".into());
+        }
+        let val: Value = serde_json::from_slice(&bytes).map_err(|e| format!("remote .ringo/checks.json: {e}"))?;
+        let checks = val
+            .get("checks")
+            .and_then(Value::as_array)
+            .ok_or("remote checks must be an array")?;
+        for (idx, item) in checks.iter().enumerate() {
+            let cmd = item
+                .get("run")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| format!("remote check {} needs a run command", idx + 1))?;
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("check-{}", idx + 1));
+            let timeout = match item.get("timeout_s") {
+                None => CHECK_TIMEOUT,
+                Some(value) => value
+                    .as_f64()
+                    .and_then(|n| Duration::try_from_secs_f64(n).ok())
+                    .filter(|d| !d.is_zero() && Instant::now().checked_add(*d).is_some())
+                    .ok_or_else(|| format!("remote check {} has an invalid timeout_s", idx + 1))?,
+            };
+            limits.push(timeout);
+            commands.push((name, cmd.to_owned()));
+        }
+    } else if runner
+        .read_file(&format!("{}/Cargo.toml", project.trim_end_matches('/')))
+        .is_ok()
+        && runner.command_exists("cargo")
+    {
+        commands.push(("cargo".to_string(), "cargo test --offline".to_string()));
+    } else if runner
+        .read_file(&format!("{}/package.json", project.trim_end_matches('/')))
+        .is_ok()
+        && runner.command_exists("npm")
+    {
+        commands.push(("npm".to_string(), "npm test --silent".to_string()));
+    } else if (runner
+        .read_file(&format!("{}/pyproject.toml", project.trim_end_matches('/')))
+        .is_ok()
+        || runner
+            .read_file(&format!("{}/pytest.ini", project.trim_end_matches('/')))
+            .is_ok())
+        && runner.command_exists("pytest")
+    {
+        commands.push(("pytest".to_string(), "pytest -q".to_string()));
+    }
+
+    if commands.is_empty() {
+        return Ok(serde_json::json!({
+            "verdict": "unverified",
+            "reason": format!("no project check found on {target_label} (add .ringo/checks.json)"),
+            "target": target_label,
+            "checks": []
+        }));
+    }
+
+    let mut results = Vec::new();
+    let mut all_passed = true;
+    let mut first_fail_reason = None;
+    for (idx, (name, cmd)) in commands.iter().enumerate() {
+        let limit = limits.get(idx).copied().unwrap_or(CHECK_TIMEOUT);
+        // Bound the process on the target as well as the local transport.
+        let spec = if runner.is_remote() {
+            crate::runner::CommandSpec::new("timeout").args([
+                "-k",
+                "5",
+                &limit.as_secs_f64().to_string(),
+                "sh",
+                "-c",
+                cmd.as_str(),
+            ])
+        } else {
+            crate::runner::CommandSpec::new("sh").args(["-c", cmd.as_str()])
+        }
+        .cwd(root.clone());
+        let transport = runner.build_command(&spec, false)?;
+        let args: Vec<String> = transport.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let cwd = transport.get_current_dir().unwrap_or(state);
+        let out = run_bounded(
+            transport.get_program(),
+            &args,
+            cwd,
+            &[],
+            limit.saturating_add(Duration::from_secs(20)),
+        )?;
+        let passed = out.code == Some(0);
+        if !passed && all_passed {
+            all_passed = false;
+            first_fail_reason = Some(format!(
+                "remote check `{name}` failed on {target_label} (exit {:?})",
+                out.code
+            ));
+        }
+        results.push(serde_json::json!({
+            "name": name,
+            "run": cmd,
+            "exit_code": out.code,
+            "passed": passed,
+            "timed_out": out.code == Some(124),
+            "output_tail": tail_chars(&strip_ansi_and_controls(&format!("{}\n{}", out.stdout, out.stderr)), 4000),
+        }));
+    }
+
+    let verdict = if all_passed { "done" } else { "not_done" };
+    let reason = first_fail_reason.unwrap_or_else(|| {
+        format!(
+            "{} remote check{} passed on {target_label}",
+            commands.len(),
+            if commands.len() == 1 { "" } else { "s" }
+        )
+    });
+    let mut receipt = serde_json::json!({
+        "verdict": verdict,
+        "reason": reason,
+        "target": target_label,
+        "checks": results,
+    });
+
+    let receipts_dir = state.join("verify-receipts");
+    if fs::create_dir_all(&receipts_dir).is_ok() {
+        let receipt_path = receipts_dir.join(format!("remote-{}.json", crate::task::request_id()));
+        if let Ok(body) = serde_json::to_string_pretty(&receipt)
+            && fs::write(&receipt_path, body).is_ok()
+            && let Some(obj) = receipt.as_object_mut()
+        {
+            obj.insert(
+                "receipt".to_string(),
+                Value::String(receipt_path.to_string_lossy().into_owned()),
+            );
+        }
+    }
+
+    Ok(receipt)
+}
+
 /// Deterministic hollow-test scan over a unified diff of test files. Zero model calls.
 pub fn scan_hollow_tests(diff: &str) -> Vec<HollowTestFinding> {
     let mut findings = Vec::new();
@@ -1066,6 +1237,53 @@ impl VerificationGate {
         rec
     }
 
+    /// Evaluates the post-turn verification gate on a remote target (container or SSH) via [`crate::runner::Runner`].
+    pub fn evaluate_remote(
+        &mut self,
+        req: GateRequest<'_>,
+        runner: &crate::runner::Runner,
+        state: &Path,
+    ) -> GateRecord {
+        let blocks = self.blocks_by_root.get(&req.root_turn_id).copied().unwrap_or(0);
+        let mut rec = if !self.enabled {
+            GateRecord::new(&req, blocks, GateVerdict::Skipped, "auto-check is off")
+        } else if req.files_changed.is_empty() {
+            GateRecord::new(&req, blocks, GateVerdict::Skipped, "no files changed")
+        } else {
+            match run_remote_check(runner, state, self.custom_command.as_deref()) {
+                Ok(receipt) => {
+                    let mut r = self.read_receipt(&req, &receipt);
+                    if self.review && req.review_allowed {
+                        r.check_summary
+                            .push_str(" (automatic review unavailable on remote targets)");
+                    }
+                    r.check_command = Some(format!("remote check ({})", runner.target().label()));
+                    r
+                }
+                Err(why) => GateRecord::new(
+                    &req,
+                    blocks,
+                    GateVerdict::Unverified,
+                    format!("remote check did not finish: {why}"),
+                ),
+            }
+        };
+        if self.enabled && !req.files_changed.is_empty() {
+            let mut args = vec!["diff", "--no-ext-diff", "HEAD", "--"];
+            args.extend(req.files_changed.iter().map(String::as_str));
+            let spec = crate::runner::CommandSpec::new("git")
+                .args(args)
+                .cwd(runner.target().root_str());
+            if let Ok(out) = runner.run(&spec)
+                && out.success
+            {
+                apply_hollow_scan(&mut rec, &out.stdout_string());
+            }
+        }
+        self.last = Some(rec.clone());
+        rec
+    }
+
     fn git_diff(repo: &Path, files: &[String]) -> Option<String> {
         let mut args = vec!["diff", "--no-ext-diff", "HEAD", "--"];
         args.extend(files.iter().map(String::as_str));
@@ -1162,6 +1380,39 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_checks_use_committed_run_commands_and_refuse_edits() {
+        let repo = temp_dir("remote-checks");
+        let runner = crate::runner::Runner::local(&repo);
+        let path = repo.join(".ringo/checks.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"checks":[{"name":"sample","run":"exit 7"}]}"#).unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["add", "."],
+            vec![
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "-m",
+                "checks",
+            ],
+        ] {
+            runner
+                .run_ok(&crate::runner::CommandSpec::new("git").args(args))
+                .unwrap();
+        }
+        let receipt = run_remote_check(&runner, &repo, None).unwrap();
+        assert_eq!(receipt["checks"][0]["exit_code"], 7);
+        fs::write(path, r#"{"checks":[{"run":"touch unexpected"}]}"#).unwrap();
+        assert!(run_remote_check(&runner, &repo, None).is_err());
+        assert!(!repo.join("unexpected").exists());
+        fs::remove_dir_all(repo).unwrap();
     }
 
     fn agent(name: &str) -> Agent {

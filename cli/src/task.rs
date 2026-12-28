@@ -169,6 +169,7 @@ impl JobRef {
             Status::Done => "done".to_string(),
             Status::Failed(why) => format!("failed: {why}"),
             Status::Cancelled => "cancelled".to_string(),
+            Status::Lost(why) => format!("lost ({why})"),
         };
         let evidence = ["reply.md", "events.jsonl"]
             .into_iter()
