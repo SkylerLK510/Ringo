@@ -49,6 +49,8 @@ same terminal. Quitting also applies the update. To check right away, use
 `/update check`. From outside Ringo, `ringo update --ringo-only` installs the latest
 release without updating your agents. See [Ringo's own updates](../reference/SHELL.md#ringos-own-updates).
 
+![Ringo shows “update ready” and offers /restart after verifying the download](update-ready.png)
+
 ## Use a prebuilt binary
 
 To install by hand (for example on Windows), download your platform's archive from
