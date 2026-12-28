@@ -1483,6 +1483,13 @@ impl Session {
                 cmd.env(var, value);
             }
         }
+        // Claude Code gives a server 30 s to start (2.1.357), and the owner may need them to unlock one's secret
+        if spec.adapter == Adapter::Claude
+            && servers.iter().any(|(_, s)| !s.secrets.is_empty())
+            && std::env::var_os("MCP_TIMEOUT").is_none()
+        {
+            cmd.env("MCP_TIMEOUT", mcp_list::START.as_millis().to_string());
+        }
         if let Some(key) = key.filter(|_| spec.adapter == Adapter::Claude) {
             key.give(&mut cmd);
             cmd.arg("--max-budget-usd").arg(format!("{:.2}", key.left.max(0.01)));
@@ -1733,13 +1740,12 @@ impl Session {
             }
             if judged {
                 args.push("--asked".into());
+                let owners = self.is_owners_turn(request.id);
+                if owners {
+                    args.push("--schedules".into());
+                }
                 #[cfg(unix)]
-                if !self.scheduled_closed
-                    && !self.jobs[request.id - 1].scheduled
-                    && self.jobs[request.id - 1].helper.is_none()
-                    && self.jobs[request.id - 1].asked_by.is_none()
-                    && let Ok(broker) = secrets::SecretBroker::start(&state)
-                {
+                if owners && let Ok(broker) = secrets::SecretBroker::start(&state) {
                     let sock = broker.socket().to_path_buf();
                     args.extend(["--secret-socket".into(), text(&sock)]);
                     self.jobs[request.id - 1].secret_broker = Some(broker);

@@ -16,7 +16,7 @@
 //!    an agent can never loop.
 //! 4. When no project check is configured or detected, the verdict is `Unverified`, never `Passed`.
 
-use crate::Agent;
+use crate::{Agent, billing};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -91,6 +91,22 @@ pub struct GateRequest<'a> {
     pub files_changed: &'a [String],
     /// False on a turn Ringo reviews anyway (Ultra): the gate then runs the checks alone.
     pub review_allowed: bool,
+    /// The backend that reviews; None leaves it to `ringo check`, which picks another vendor's than the author.
+    pub reviewer: Option<String>,
+}
+
+/// The backend `ringo check` picks for this author among those that are installed (`check.py`'s `OTHER_VENDOR`).
+pub fn usual_reviewer(author: Agent, installed: impl Fn(&str) -> bool) -> Option<&'static str> {
+    let order: &[(&str, &str)] = match check_author(author) {
+        "claude" => &[("codex", "codex-chatgpt")],
+        "codex" => &[("claude", "claude")],
+        "agy" | "grok" => &[("claude", "claude"), ("codex", "codex-chatgpt")],
+        _ => &[("codex", "codex-chatgpt"), ("claude", "claude")],
+    };
+    order
+        .iter()
+        .find(|(program, _)| installed(program))
+        .map(|(_, backend)| *backend)
 }
 
 /// How the gate runs `ringo check`: its arguments after `ringo.py`, extra environment, and the deadline.
@@ -460,10 +476,22 @@ pub fn run_bounded(
     env: &[(String, String)],
     timeout: Duration,
 ) -> Result<Bounded, String> {
+    run_bounded_with(program, args, cwd, env, None, timeout)
+}
+
+/// The same with a line for its stdin, where a secret is seen by no other program.
+fn run_bounded_with(
+    program: &std::ffi::OsStr,
+    args: &[String],
+    cwd: &Path,
+    env: &[(String, String)],
+    line: Option<&str>,
+    timeout: Duration,
+) -> Result<Bounded, String> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
-        .stdin(Stdio::null())
+        .stdin(if line.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
@@ -482,6 +510,10 @@ pub fn run_bounded(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not start {}: {e}", program.to_string_lossy()))?;
+    if let (Some(line), Some(mut stdin)) = (line, child.stdin.take()) {
+        // far below what a pipe holds, so this cannot block; a program that is gone says so itself
+        let _ = stdin.write_all(format!("{line}\n").as_bytes());
+    }
     let out = child.stdout.take().map(read_bounded);
     let err = child.stderr.take().map(read_bounded);
     let deadline = Instant::now() + timeout;
@@ -519,6 +551,11 @@ pub fn run_bounded(
 
 /// Runs `ringo check` as the gate invokes it and returns its receipt, or why there is none.
 pub fn run_ringo_check(inv: &CheckInvocation) -> Result<Value, String> {
+    run_ringo_check_as(inv, None)
+}
+
+/// The same with an API key that its review bills. The key is not in `inv`, which can be shown.
+fn run_ringo_check_as(inv: &CheckInvocation, key: Option<&billing::Key>) -> Result<Value, String> {
     let script = crate::ringo_home().join("ringo.py");
     if !script.is_file() {
         return Err(format!(
@@ -528,7 +565,12 @@ pub fn run_ringo_check(inv: &CheckInvocation) -> Result<Value, String> {
     }
     let mut args = vec![script.to_string_lossy().into_owned()];
     args.extend(inv.args.iter().cloned());
-    let ran = run_bounded(&crate::python(), &args, &inv.repo, &inv.env, inv.timeout)?;
+    // not in its environment, which it hands on to the checks: those are the project's own commands
+    let key = key.and_then(billing::Key::give_review).map(|(_, value)| value);
+    if key.is_some() {
+        args.push("--reviewer-key-stdin".into());
+    }
+    let ran = run_bounded_with(&crate::python(), &args, &inv.repo, &inv.env, key, inv.timeout)?;
     ran.stdout
         .lines()
         .rev()
@@ -549,6 +591,59 @@ pub fn run_ringo_check(inv: &CheckInvocation) -> Result<Value, String> {
                 crate::parse::short(&said, 160)
             )
         })
+}
+
+/// Runs the gate as `/billing` says: where the usual reviewer bills an API key, the review does too and counts toward its
+/// day. When that key cannot be used now the checks run alone, and the record says why; the review does not go to the plan
+/// instead.
+pub fn evaluate_billed(
+    gate: &mut VerificationGate,
+    root: &Path,
+    mut req: GateRequest<'_>,
+    run: impl Fn(&CheckInvocation, Option<&billing::Key>) -> Result<Value, String>,
+) -> GateRecord {
+    let mut key = None;
+    let mut why_not = None;
+    let installed = |program: &str| crate::installed(Path::new(program));
+    if gate.enabled
+        && gate.review
+        && req.review_allowed
+        && !req.files_changed.is_empty()
+        && let Some(usual) = usual_reviewer(req.author, installed)
+    {
+        match billing::for_review(root, usual) {
+            Ok(review) if review.key.is_some() => (key, req.reviewer) = (review.key, Some(review.backend)),
+            Ok(_) => {}
+            Err(why) => (req.review_allowed, why_not) = (false, Some(why)),
+        }
+    }
+    let turn = format!("check {}", crate::task::request_id());
+    let mut uncounted = None;
+    let mut record = gate.evaluate(req, |inv| {
+        let Some(key) = &key else { return run(inv, None) };
+        // not started when it could not be counted: the day's limit would not hold
+        billing::turn_started(root, key.account, &turn)?;
+        let receipt = run(inv, Some(key));
+        if let Some((cost, whole)) = receipt.as_ref().ok().and_then(|r| key.check_cost(r)) {
+            uncounted = billing::add_cost(root, key.account, &turn, cost, whole).err();
+        }
+        receipt
+    });
+    if let Some(why) = why_not {
+        record.check_summary.push_str(&format!(" (no review: {why})"));
+    }
+    if let Some(why) = uncounted {
+        record
+            .check_summary
+            .push_str(&format!(" (its review is not in today's total of /billing: {why})"));
+    }
+    gate.last = Some(record.clone());
+    record
+}
+
+/// `evaluate_billed` with the real `ringo check`.
+pub fn evaluate_and_bill(gate: &mut VerificationGate, root: &Path, req: GateRequest<'_>) -> GateRecord {
+    evaluate_billed(gate, root, req, run_ringo_check_as)
 }
 
 /// Deterministic hollow-test scan over a unified diff of test files. Zero model calls.
@@ -890,6 +985,9 @@ impl VerificationGate {
                 "--max-cost".into(),
                 format!("{REVIEW_MAX_COST_USD}"),
             ]);
+            if let Some(reviewer) = &req.reviewer {
+                args.extend(["--reviewer".into(), reviewer.clone()]);
+            }
             timeout += Duration::from_secs(REVIEW_TIMEOUT_S);
         } else {
             args.push("--no-review".into());
@@ -1079,6 +1177,7 @@ mod tests {
             repo,
             files_changed: changed,
             review_allowed: true,
+            reviewer: None,
         }
     }
 
@@ -1119,6 +1218,30 @@ mod tests {
 
         let _ = fs::remove_dir_all(&state);
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn the_usual_reviewer_is_the_one_ringo_check_picks() {
+        let pick = |author: &str, installed: &[&str]| usual_reviewer(agent(author), |p| installed.contains(&p));
+        for (author, installed, want) in [
+            ("claude", &["claude", "codex"][..], Some("codex-chatgpt")),
+            ("claude", &["claude"], None),
+            ("codex", &["claude", "codex"], Some("claude")),
+            ("agy", &["claude", "codex"], Some("claude")),
+            ("agy", &["codex"], Some("codex-chatgpt")),
+            ("ollama", &["claude", "codex"], Some("codex-chatgpt")),
+        ] {
+            assert_eq!(pick(author, installed), want, "{author} {installed:?}");
+        }
+        // the same table as check.py's, which is the one that counts
+        let check = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/check.py")).unwrap();
+        let table = "OTHER_VENDOR = {'claude': ['codex-chatgpt'], 'codex': ['claude'], 'agy': ['claude', 'codex-chatgpt'], \
+                     'grok': ['claude', 'codex-chatgpt'], 'unknown': ['codex-chatgpt', 'claude']}";
+        let check = check.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            check.contains(table),
+            "check.py picks others now: change usual_reviewer too"
+        );
     }
 
     #[test]

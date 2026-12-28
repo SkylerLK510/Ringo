@@ -92,7 +92,8 @@ choose commits.
 **Who reviews.** The author comes from `--author`, else from the environment (Claude Code and Codex set variables for
 the commands they run), else `unknown`. The reviewer is the first installed backend from another vendor: Codex
 (`codex-chatgpt`) for Claude's work, Claude for Codex's, and Codex then Claude for anyone else. `--reviewer` takes any
-`review --backend` form. A reviewer that is not installed blocks the run before any check starts, with the fix.
+`review --backend` form. The checks run with your environment, so a key that only the reviewer may have goes over stdin, with
+`--reviewer claude-api --reviewer-key-stdin`. A reviewer that is not installed blocks the run before any check starts, with the fix.
 
 **Model calls.** The review is one call of the default review plan plus at most one retry, and none when a check fails
 (`--review-on-fail` reviews anyway) or with `--no-review`. `--max-cost` stops the review from starting calls past a
@@ -330,6 +331,7 @@ run finishes and prints it, so an agent can wait with one command instead of pol
 | `claude` | Claude Code. API keys and endpoint overrides are removed, so calls stay on your subscription login |
 | `claude:<command>` | Your own Claude Code command line, with your environment kept |
 | `codex-chatgpt` | Codex CLI with native ChatGPT sign-in forced, API-key and endpoint overrides removed, and the shell off |
+| `claude-api`, `codex-api` | `claude` and `codex-chatgpt` billed to an API key: `ANTHROPIC_API_KEY`, or `CODEX_API_KEY` (else `OPENAI_API_KEY`). Never a default. Without the key the call fails and does not use the plan |
 | `codex` | Codex CLI with its shell, and with your configured authentication |
 | `codex-search` | `codex-chatgpt` with live web search, used by `research` |
 | `codex:<command>` | Your own Codex command line, which must pass `--json`. It may use web search only if it passes `--search` |

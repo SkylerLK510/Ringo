@@ -69,6 +69,11 @@ Codex, `OPENAI_API_KEY` or `CODEX_API_KEY`) before you start Ringo. Then `/billi
 `/billing claude api 5 yes` does it: Claude's turns bill the key, up to 5 dollars a day. Codex's limit is in tokens, because
 Codex does not say what a turn costs. `/billing claude plan` goes back. The choice holds in every shell and project.
 
+- The key can stay in a password manager: `/billing claude api 5 from op://VAULT/ITEM/FIELD` (1Password's `op`) or `from
+  keychain:SERVICE/ACCOUNT` (macOS). Ringo keeps the reference and reads the key again for each turn, and the shell waits up
+  to 30 seconds for you to unlock it. When it cannot be read the turn does not start.
+- `/billing claude api 5 from login` bills the Claude Console login that Claude Code has (`claude auth login --console`).
+  Without that choice such a login is turned away, because its turns bill API credits.
 - Ringo keeps the choice, the limit and the day's total in its state folder, and never the key. A line with a key in it is
   not sent, and not kept in the history of what you typed.
 - An agent of your own made from a billed one (`/agent add`) bills the key too.
@@ -87,10 +92,15 @@ Codex does not say what a turn costs. `/billing claude plan` goes back. The choi
   agents cannot ask it or hand it a task. A turn that should bill the key and says that it uses the plan fails.
 - What uses an agent that bills a key bills it too, within the limit: your schedules, automatic retries, revisions after a
   review, `/discuss`, and the helpers of its own turns.
-- `ringo check` and reviews with their usual backends stay on the plan. A review backend you name yourself as `codex`,
-  `codex:COMMAND` or `claude:COMMAND` uses a key in your environment, as it did without `/billing`, and is not counted
-  here. A schedule that runs with Ringo closed does not have the variable, so an agent that bills a key does not start
-  there.
+- The shell's reviews, and the review of `/check auto review`, bill the key when their reviewer is Claude or Codex and you
+  chose a key for it. They count toward the limit, and at the limit there is no review. The project's own tests never get the
+  key. A Console login cannot be used for a review, so there is none by Claude then.
+- `/ask`, `/design`, `/research` and `/work` stay on the plan. With the `claude` backend, these and a review look first at
+  how Claude Code is signed in, and do not start when it is the Console, or when it does not say. `/work` takes its models
+  from its spec, which is not looked at. A `ringo check` or `ringo review` that you start outside the shell is on the plan
+  too. A review backend you name yourself as `codex`, `codex:COMMAND` or `claude:COMMAND` uses a key in your environment, as
+  it did without `/billing`, and is not counted here.
+- With Ringo closed, a schedule does not start an agent that bills a key.
 - A `billing.json` that cannot be read is not taken for the plan: Claude and Codex turns do not start, and `/billing` says
   which file to fix or remove.
 - The footer shows `API`, and `/usage` counts those tokens apart.
@@ -488,8 +498,8 @@ another folder says which folder it belongs to and does not change folder. `resu
 | `/agent`, `/agent add NAME FILE [codex] [skills]`, `/agent remove NAME` | your own agents (see [Agents of your own](#agents-of-your-own)): a file of standing instructions makes Claude or Codex a specialist under its own name, talked to as `@NAME` |
 | `/model`, `/model NAME`, `/model AGENT NAME` | which model each agent's turns run on (see [Models](#models)): alone, who runs on what and the models your Codex plan offers; with a space after it, a list to pick from; with a name, that model for the agent it belongs to, from its next turn and remembered (`/model AGENT default`: its own again) |
 | `/usage` | this session's tokens by agent, the last 24 hours and 7 days from `usage.jsonl`, and each plan's limits as Claude and Codex report them (no model call). Tokens billed to an API key stay apart from the plan's |
-| `/mcp`, `/mcp add NAME [--env VARIABLE] COMMAND...`, `/mcp add NAME URL`, `/mcp remove NAME`, `/mcp on\|off NAME [@agent]` | one list of MCP servers for every agent (see Connectors under [Modes and permissions](#modes-and-permissions)); `ringo mcp` is the same |
-| `/billing`, `/billing AGENT api LIMIT [yes]`, `/billing AGENT plan` | what each agent bills: your plan, or [an API key](#an-api-key-in-place-of-a-plan) you chose for it; `ringo billing` is the same |
+| `/mcp`, `/mcp add NAME [--env VARIABLE[=REFERENCE]] COMMAND...`, `/mcp add NAME URL`, `/mcp remove NAME`, `/mcp on\|off NAME [@agent]` | one list of MCP servers for every agent (see Connectors under [Modes and permissions](#modes-and-permissions)); `ringo mcp` is the same |
+| `/billing`, `/billing AGENT api LIMIT [from REFERENCE] [yes]`, `/billing AGENT plan` | what each agent bills: your plan, or [an API key](#an-api-key-in-place-of-a-plan) you chose for it; `ringo billing` is the same |
 | `/review #N` | Ringo reviews job N's change (a copy's, or a turn's here from its before and after), with its task as the change description |
 | `/review BASE [HEAD]` | Ringo reviews `BASE...HEAD` of the repository |
 | `/design TEXT` | Ringo's one-call design pipeline on `TEXT` |
@@ -645,7 +655,12 @@ loaded in read mode, for another agent's question, or for a helper that Ringo st
 its own turn can use what that turn has. Codex knows such a server as `ringo_x_NAME`, which keeps it apart from one of the
 same name in Codex's settings; a name that starts with `ringo_` is refused.
 
-- `--env` takes the *name* of a variable that is set where Ringo was started. Its value goes to the server and is never in
+- `--env LINEAR_TOKEN=op://VAULT/ITEM/FIELD` (or `=keychain:SERVICE/ACCOUNT`) names where a password manager holds the value.
+  Ringo reads it each time the server starts and gives it to that server alone: the agent does not have it in its
+  environment. You have 30 seconds to unlock it, and a turn may go on without the server until then. A project's `.mcp.json`
+  cannot name one, and with Ringo closed a schedule goes without such a server. **What it does not stop:** an agent whose
+  commands run as you, outside a sandbox, can ask an unlocked password manager itself, as any program of yours can.
+- `--env` with a name alone takes a variable that is set where Ringo was started. Its value goes to the server and is never in
   the list, an argument or a log. The agent can use all that the server can do. A Claude or Codex turn has the variable in
   its environment, so its own commands can read it too; an ACP agent is sent it in the protocol, for the server. A variable
   of a model's provider (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GOOGLE_API_KEY` and the like) is

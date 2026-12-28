@@ -328,11 +328,12 @@ def cmd_check(a):
             except (ValueError, IndexError):
                 receipt = {'verdict': 'blocked', 'reason': proc.stderr[-300:]}
             cost = (receipt.get('cost') or {})
-            counted = budget.charge(cost.get('cost_usd') if cost.get('model_calls') else 0.0)
+            # a receipt without a cost made no call; a count that is null is not known
+            counted = budget.charge(cost.get('cost_usd') if cost.get('model_calls', 0) != 0 else 0.0)
             append(runs, {'kind': 'check', 'arm': arm, 'author': draft['author'], 'task': draft['task'],
                           'verdict': receipt.get('verdict'), 'flagged': flagged(arm, receipt),
                           'findings': len((receipt.get('review') or {}).get('findings') or []),
-                          'model_calls': cost.get('model_calls'), 'cost_usd': cost.get('cost_usd'),
+                          'model_calls': cost.get('model_calls', 0), 'cost_usd': cost.get('cost_usd'),
                           'tokens': cost.get('tokens'), 'counted_usd': counted, 'receipt': str(folder / 'receipt.json'),
                           'blocked': receipt.get('verdict') == 'blocked'})
             print(f"{arm} {draft['author']} {draft['task']}: {receipt.get('verdict')}")
@@ -448,7 +449,7 @@ def summarize(rows, bars):
         parts = [d] + ([check] if check else []) + ([fix] if fix else [])
         for i, part in enumerate(parts):
             usd, tok = part.get('cost_usd'), tokens_of(part)
-            unknown |= usd is None and (part.get('kind') != 'check' or bool(part.get('model_calls')))
+            unknown |= usd is None and (part.get('kind') != 'check' or part.get('model_calls') != 0)
             cost_all += usd or 0.0
             tok_all += tok or 0
             if i == 0:

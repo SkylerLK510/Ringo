@@ -74,8 +74,18 @@ fn root() -> PathBuf {
     let root = std::env::temp_dir().join(format!("ringo-cli-test-{}", std::process::id()));
     ONCE.call_once(|| {
         fs::create_dir_all(&root).unwrap();
-        // SAFETY: set once, before any test reads it.
-        unsafe { std::env::set_var("RINGO_RELEASE_HOME", root.join("state")) };
+        // a review asks the claude on PATH how it is signed in: not this machine's own
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let claude = "#!/bin/sh\n[ \"$1\" = auth ] && echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}'\n";
+        fs::write(bin.join("claude"), claude).unwrap();
+        fs::set_permissions(bin.join("claude"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        // SAFETY: set once, before any test reads them.
+        unsafe {
+            std::env::set_var("RINGO_RELEASE_HOME", root.join("state"));
+            std::env::set_var("PATH", path);
+        }
     });
     root
 }

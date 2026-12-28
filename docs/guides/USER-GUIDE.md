@@ -445,6 +445,7 @@ output. [What that covers and what it does not](../reference/NATIVE-TOOLS.md#a-c
 | `/schedule every 1h [@agent] [--runs N] [--days N] TEXT` | again and again: 10 runs or 7 days unless you say otherwise |
 | `/schedule every weekday 09:00 [@agent] [--runs N] [--days N] TEXT` | the same, Monday to Friday |
 | `/schedule drop N` | takes one away |
+| an agent's own suggestion | you see its text, time, end, agent and mode, and it is made only when you say yes |
 | `/schedule closed on\|off` | also with Ringo closed (macOS and Linux), once you agreed to the timer entry it shows |
 | `/schedule check` | starts that timer once, without a model call; a minute later `/schedule` says what works |
 
@@ -503,7 +504,7 @@ or a file name.
 | `/check auto on\|review\|off` | run `ringo check` after each turn that edits files, for this project (off by default). `on` runs the project's checks only (0 model calls); `review` also has a model from another vendor review a passing change (paid, at most $0.50 and 300 s a review). A failed check or review defects go back to the agent, at most twice a turn; anything Ringo can't decide is reported to you, not the agent |
 | `/check last` | inspect the last verification gate verdict, its receipt, and the review summary |
 | `/mcp`, `/mcp add NAME COMMAND` | MCP servers for Claude, Codex and ACP agents, on one list. A turn you start gets one when your line names it; helpers get none. One that a project suggests starts only after you say yes to its command |
-| `/billing` | what each agent bills: your plan, or an API key with a limit for each day, when you choose that |
+| `/billing` | what each agent bills: your plan, or an API key with a limit for each day, when you choose that. The key can stay in [a password manager](../reference/SHELL.md#an-api-key-in-place-of-a-plan) |
 | `/doctor` | check connected subscriptions, billing hygiene, unknown vendor event canary, and Python/git readiness |
 | `/status` | alias for `/doctor` |
 | `/env [COMMAND]` | manage workspace targets and select prompt context. Agent processes run in the local project or job worktree |
