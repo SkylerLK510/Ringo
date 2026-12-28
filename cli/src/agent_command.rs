@@ -1065,12 +1065,8 @@ impl Session {
                 } else {
                     Vec::new()
                 };
-                if let Some(file) = self.jobs[id - 1]
-                    .outputs
-                    .as_ref()
-                    .filter(|f| f.starts_with("/") && !strict)
-                {
-                    allowed.push(format!("Read(/{})", file.display())); // `//`: from the root of the disk
+                if let Some(file) = self.jobs[id - 1].outputs.as_ref().filter(|_| !strict) {
+                    allowed.extend(command_outputs::read_rules(file));
                 }
                 let mut mcp_servers = mcp_list::claude_config(servers);
                 if can_ask {

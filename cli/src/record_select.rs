@@ -328,7 +328,7 @@ fn is_rule(line: &str) -> bool {
 pub(crate) const HIDDEN: &str = "[a line that may hold a credential was left out]";
 
 /// Whether a line of a command may hold a credential: it names one, or has a word that looks like a key.
-fn may_hold_secret(line: &str) -> bool {
+pub(crate) fn may_hold_secret(line: &str) -> bool {
     let lower = line.to_lowercase();
     let after = |name: &str, bad: fn(char) -> bool| {
         let next = |(at, _): (usize, &str)| lower[at + name.len()..].chars().next();
