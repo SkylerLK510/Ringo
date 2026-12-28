@@ -72,19 +72,34 @@ class RunStateTest(unittest.TestCase):
         pidfile = self.root / 'model.pid'
         material = self.root / 'material.txt'
         material.write_text('fixture')
-        child = f'import os, pathlib, time; pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid())); time.sleep(60)'
+        # Publish the PID atomically so the test never reads an empty file between open() and write().
+        child = (
+            f'import os, pathlib, time; p = pathlib.Path({str(pidfile)!r}); '
+            f't = p.with_suffix(".tmp"); t.write_text(str(os.getpid())); os.replace(t, p); time.sleep(60)'
+        )
         env = {**os.environ, 'RINGO_CHILD': '1'}
         env.pop('RINGO_PIPELINE_CHILD', None)
         proc = subprocess.Popen([sys.executable, str(Path(ringo.__file__).resolve()), 'review',
                                  '--input', str(material), '--backend', shlex.join([sys.executable, '-c', child]),
                                  '--trace', str(self.root / 'cancel')], env=env,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+
+        def cleanup():
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+        self.addCleanup(cleanup)
         deadline = time.monotonic() + 10
-        while not pidfile.exists() and proc.poll() is None and time.monotonic() < deadline:
+        text = ''
+        while not text and proc.poll() is None and time.monotonic() < deadline:
+            if pidfile.exists():
+                text = pidfile.read_text().strip()
+                if text:
+                    break
             time.sleep(0.02)
-        self.assertTrue(pidfile.exists(), 'model started')
-        pid = int(pidfile.read_text())
+        self.assertTrue(text, 'model started')
+        pid = int(text)
         proc.send_signal(signal.SIGTERM)
         proc.wait(timeout=5)
         with self.assertRaises(ProcessLookupError):
