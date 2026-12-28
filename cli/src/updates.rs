@@ -152,16 +152,19 @@ fn bounded(mut cmd: Command, log: &Path, limit: Duration) -> Option<bool> {
         .spawn()
         .ok()?;
     let start = Instant::now();
+    let mut pause = Duration::from_millis(2);
     loop {
         if let Some(status) = child.try_wait().ok()? {
             return Some(status.success());
         }
-        if start.elapsed() > limit {
+        let left = limit.saturating_sub(start.elapsed());
+        if left.is_zero() {
             let _ = child.kill();
             let _ = child.wait();
             return None;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(pause.min(left));
+        pause = (pause * 2).min(Duration::from_millis(50));
     }
 }
 
@@ -232,7 +235,12 @@ fn save(state: &Path, memo: &serde_json::Value) {
 /// The program's version, from `--version` only when the program changed since the last check: a new path
 /// (Homebrew and Claude keep each version in a folder of its own) or a new modification time (an install over it).
 /// Otherwise the last answer in `memo` stands, and no process starts.
-fn version_of(memo: &mut serde_json::Value, name: &str, path: &Path, state_dir: &Path) -> Option<String> {
+fn probe_version_of(
+    memo: &serde_json::Value,
+    name: &str,
+    path: &Path,
+    state_dir: &Path,
+) -> (Option<String>, Option<String>) {
     let stamp = fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
@@ -241,12 +249,22 @@ fn version_of(memo: &mut serde_json::Value, name: &str, path: &Path, state_dir: 
     let known = memo["installed"][name]
         .as_str()
         .filter(|_| stamp.is_some() && memo["stamp"][name].as_str() == stamp.as_deref());
-    let have = known
-        .map(str::to_string)
-        .or_else(|| installed_version(path, state_dir))?;
-    memo["stamp"][name] = stamp.into();
-    memo["installed"][name] = have.clone().into();
-    Some(have)
+    let have = known.map(str::to_string).or_else(|| installed_version(path, state_dir));
+    (stamp, have)
+}
+
+fn apply_version_of(memo: &mut serde_json::Value, name: &str, stamp: Option<String>, have: Option<&str>) {
+    if let Some(have) = have {
+        memo["stamp"][name] = stamp.into();
+        memo["installed"][name] = have.into();
+    }
+}
+
+#[cfg(test)]
+fn version_of(memo: &mut serde_json::Value, name: &str, path: &Path, state_dir: &Path) -> Option<String> {
+    let (stamp, have) = probe_version_of(memo, name, path, state_dir);
+    apply_version_of(memo, name, stamp, have.as_deref());
+    have
 }
 
 /// Installed version of `agent` on PATH, or None if not installed or `--version` did not answer.
@@ -294,37 +312,72 @@ pub fn check(agents: &[Agent], state: &Path) -> (Vec<String>, Vec<Update>) {
 /// Like `check`, but when `force` is true bypasses the 24-hour feed cache so explicit `/update check` or
 /// `ringo update` queries live release feeds immediately.
 pub fn check_fresh(agents: &[Agent], state: &Path, force: bool) -> (Vec<String>, Vec<Update>) {
+    use std::collections::{BTreeSet, HashMap};
     let now = now_s();
     let mut memo = load(state);
     let releases = std::env::var_os("RINGO_NO_UPDATE_CHECK").is_none();
+    let state_dir = ringo_cli::state_root();
+    let probed: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = agents
+            .iter()
+            .map(|&agent| {
+                let memo_ref = &memo;
+                let state_dir_ref = &state_dir;
+                s.spawn(move || {
+                    let name = agent.name();
+                    let path = locate(&agent.spec().program)?;
+                    let before = memo_ref["installed"][name].as_str().map(str::to_string);
+                    let (stamp, have) = probe_version_of(memo_ref, name, &path, state_dir_ref);
+                    let have = have?;
+                    let src = source(agent, &path).filter(|_| releases);
+                    Some((name, before, stamp, have, src))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+    });
+    let stale_feeds: BTreeSet<String> = probed
+        .iter()
+        .flatten()
+        .filter_map(|(_, _, _, _, src)| src.as_ref().map(|(feed, _)| feed))
+        .filter(|feed| {
+            force
+                || memo["latest"][feed.as_str()]["checked"]
+                    .as_u64()
+                    .is_none_or(|t| now.saturating_sub(t) >= DAY_S)
+        })
+        .cloned()
+        .collect();
+    let fetched_feeds: HashMap<String, Option<String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = stale_feeds
+            .iter()
+            .map(|feed| {
+                let feed_ref = feed.as_str();
+                s.spawn(move || (feed_ref.to_string(), fetch_version(feed_ref)))
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    for (feed, res) in &fetched_feeds {
+        if let Some(out) = res {
+            memo["latest"][feed.as_str()] = serde_json::json!({"version": out, "checked": now});
+        }
+    }
     let (mut lines, mut pending) = (Vec::new(), Vec::new());
-    for &agent in agents {
-        let name = agent.name();
-        let Some(path) = locate(&agent.spec().program) else {
-            continue;
-        };
-        let before = memo["installed"][name].as_str().map(str::to_string);
-        let Some(have) = version_of(&mut memo, name, &path, &ringo_cli::state_root()) else {
-            continue;
-        };
+    for item in probed.into_iter().flatten() {
+        let (name, before, stamp, have, src) = item;
+        apply_version_of(&mut memo, name, stamp, Some(&have));
         if let Some(before) = before.filter(|b| *b != have) {
             lines.push(format!(
                 "  {name} changed {before} -> {have} since the last session; answers and token use \
                                 can change with it"
             ));
         }
-        let Some((feed, update)) = source(agent, &path).filter(|_| releases) else {
+        let Some((feed, update)) = src else {
             continue;
         };
-        if force
-            || memo["latest"][&feed]["checked"]
-                .as_u64()
-                .is_none_or(|t| now.saturating_sub(t) >= DAY_S)
-        {
-            match fetch_version(&feed) {
-                Some(out) => memo["latest"][&feed] = serde_json::json!({"version": out, "checked": now}),
-                None => continue, // offline or the feed moved: say nothing, ask this feed again next time
-            }
+        if let Some(None) = fetched_feeds.get(&feed) {
+            continue; // offline or the feed moved: say nothing, ask this feed again next time
         }
         if let Some(out) = memo["latest"][&feed]["version"]
             .as_str()
@@ -353,13 +406,71 @@ pub fn check_fresh(agents: &[Agent], state: &Path, force: bool) -> (Vec<String>,
 
 /// Detailed per-agent update status for `/update status` and `ringo update --check`.
 pub fn agent_statuses(agents: &[Agent], state: &Path, force: bool) -> Vec<AgentUpdateStatus> {
+    use std::collections::{BTreeSet, HashMap};
     let now = now_s();
     let mut memo = load(state);
     let releases = std::env::var_os("RINGO_NO_UPDATE_CHECK").is_none();
+    let state_dir = ringo_cli::state_root();
+    let probed: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = agents
+            .iter()
+            .map(|&agent| {
+                let memo_ref = &memo;
+                let state_dir_ref = &state_dir;
+                (
+                    agent.name().to_string(),
+                    s.spawn(move || {
+                        let name = agent.name().to_string();
+                        let Some(path) = locate(&agent.spec().program) else {
+                            return (name, None);
+                        };
+                        let (stamp, current) = probe_version_of(memo_ref, &name, &path, state_dir_ref);
+                        let method = install_method(agent, &path).to_string();
+                        let src = source(agent, &path);
+                        (name, Some((path, stamp, current, method, src)))
+                    }),
+                )
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|(name, h)| h.join().unwrap_or((name, None)))
+            .collect()
+    });
+    let stale_feeds: BTreeSet<String> = if releases {
+        probed
+            .iter()
+            .filter_map(|(_, details)| details.as_ref().and_then(|(_, _, _, _, src)| src.as_ref()))
+            .map(|(feed, _)| feed)
+            .filter(|feed| {
+                force
+                    || memo["latest"][feed.as_str()]["checked"]
+                        .as_u64()
+                        .is_none_or(|t| now.saturating_sub(t) >= DAY_S)
+            })
+            .cloned()
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let fetched_feeds: HashMap<String, Option<String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = stale_feeds
+            .iter()
+            .map(|feed| {
+                let feed_ref = feed.as_str();
+                s.spawn(move || (feed_ref.to_string(), fetch_version(feed_ref)))
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    for (feed, res) in &fetched_feeds {
+        if let Some(v) = res {
+            memo["latest"][feed.as_str()] = serde_json::json!({"version": v, "checked": now});
+        }
+    }
     let mut out = Vec::new();
-    for &agent in agents {
-        let name = agent.name().to_string();
-        let Some(path) = locate(&agent.spec().program) else {
+    for (name, details) in probed {
+        let Some((path, stamp, current, method, src)) = details else {
             out.push(AgentUpdateStatus {
                 name,
                 installed: false,
@@ -372,20 +483,10 @@ pub fn agent_statuses(agents: &[Agent], state: &Path, force: bool) -> Vec<AgentU
             });
             continue;
         };
-        let current = version_of(&mut memo, &name, &path, &ringo_cli::state_root());
-        let method = install_method(agent, &path).to_string();
+        apply_version_of(&mut memo, &name, stamp, current.as_deref());
         let (mut latest, mut command) = (None, None);
-        if let Some((feed, update)) = source(agent, &path) {
+        if let Some((feed, update)) = src {
             command = Some(update.command);
-            if releases
-                && (force
-                    || memo["latest"][&feed]["checked"]
-                        .as_u64()
-                        .is_none_or(|t| now.saturating_sub(t) >= DAY_S))
-                && let Some(v) = fetch_version(&feed)
-            {
-                memo["latest"][&feed] = serde_json::json!({"version": v, "checked": now});
-            }
             latest = memo["latest"][&feed]["version"].as_str().map(str::to_string);
         }
         let update_available = match (&latest, &current) {

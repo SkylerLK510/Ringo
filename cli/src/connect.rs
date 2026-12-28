@@ -256,18 +256,30 @@ fn probe_github() -> (bool, String) {
 }
 
 fn probe_git(repo: &Path) -> (bool, String) {
-    let ver = Command::new("git").arg("--version").stdin(Stdio::null()).output();
+    let (ver, remote) = std::thread::scope(|s| {
+        let h_ver = s.spawn(|| Command::new("git").arg("--version").stdin(Stdio::null()).output());
+        let h_rem = s.spawn(|| {
+            Command::new("git")
+                .args(["remote", "get-url", "origin"])
+                .current_dir(repo)
+                .stdin(Stdio::null())
+                .output()
+        });
+        (
+            h_ver
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("git version probe panicked"))),
+            h_rem
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("git remote probe panicked"))),
+        )
+    });
     let Ok(v) = ver else {
         return (false, "git not installed".into());
     };
     if !v.status.success() {
         return (false, "git not runnable".into());
     }
-    let remote = Command::new("git")
-        .args(["remote", "get-url", "origin"])
-        .current_dir(repo)
-        .stdin(Stdio::null())
-        .output();
     match remote {
         Ok(r) if r.status.success() => {
             let url = String::from_utf8_lossy(&r.stdout).trim().to_string();

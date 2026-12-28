@@ -26,6 +26,7 @@ Fetched pages and model replies are untrusted data: they are parsed, never follo
 import argparse
 import bisect
 import contextlib
+import functools
 import hashlib
 import http.client
 import ipaddress
@@ -514,11 +515,16 @@ class _HTTP(http.client.HTTPConnection):
         self.sock, self.used = self.clock.connect(self.addresses, self.port)
 
 
+@functools.lru_cache(maxsize=1)
+def _ssl_context():
+    return ssl.create_default_context()
+
+
 class _HTTPS(http.client.HTTPSConnection):
     """As _HTTP, with TLS verified against the host name (certificate and SNI), not the address."""
 
     def __init__(self, host, port, addresses, clock):
-        super().__init__(host, port, timeout=clock.left(), context=ssl.create_default_context())
+        super().__init__(host, port, timeout=clock.left(), context=_ssl_context())
         self.addresses, self.clock, self.used = addresses, clock, None
 
     def connect(self):
@@ -804,7 +810,7 @@ class Document:
         self.passages = passages  # [(raw text, source line)]
         self.normed = [norm(raw) for raw, _ in passages]
         self.joined = '\n'.join(self.normed)
-        self.folded = fold(self.joined)
+        self._folded = None
         self.starts, self.raw_starts, at, raw_at = [], [], 0, 0
         for text, (raw, _) in zip(self.normed, passages):
             self.starts.append(at)
@@ -812,6 +818,12 @@ class Document:
             at += len(text) + 1
             raw_at += len(raw) + 2  # the extracted text joins raw passages with a blank line
         self.text_sha256 = hashlib.sha256('\n\n'.join(raw for raw, _ in passages).encode('utf-8')).hexdigest()
+
+    @property
+    def folded(self):
+        if self._folded is None:
+            self._folded = fold(self.joined)
+        return self._folded
 
     def size(self):
         return len(self.joined) - max(0, len(self.normed) - 1)
