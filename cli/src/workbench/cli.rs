@@ -63,6 +63,7 @@ fn parse_with_env(args: &[OsString], env: impl Fn(&str) -> Option<OsString>) -> 
         steps: Vec::new(),
     };
     let mut repo = None;
+    let mut records: Vec<PathBuf> = Vec::new();
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let text = arg.to_string_lossy().into_owned();
@@ -97,15 +98,7 @@ fn parse_with_env(args: &[OsString], env: impl Fn(&str) -> Option<OsString>) -> 
             }
             "--outside" => o.cfg.outside = true,
             "--beside" => o.cfg.beside = true,
-            "--record" => {
-                let file = PathBuf::from(value()?);
-                o.cfg.kept = Some(std::sync::Arc::new(move |name| {
-                    if std::path::Path::new(name) != file || !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                        return None;
-                    }
-                    std::fs::read_to_string(&file).ok()
-                }));
-            }
+            "--record" => records.push(PathBuf::from(value()?)),
             "--secret-socket" => o.cfg.secret_socket = Some(PathBuf::from(value()?)),
             "--schedules" => o.cfg.schedules = true,
             "--note" => o.cfg.note = value()?.to_string_lossy().into_owned(),
@@ -133,6 +126,18 @@ fn parse_with_env(args: &[OsString], env: impl Fn(&str) -> Option<OsString>) -> 
             "-h" | "--help" => return Ok(None),
             other => return Err(format!("unknown argument {other}")),
         }
+    }
+    if !records.is_empty() {
+        o.cfg.kept = Some(std::sync::Arc::new(move |name| {
+            let path = std::path::Path::new(name);
+            if !records
+                .iter()
+                .any(|f| f == path && f.symlink_metadata().is_ok_and(|m| m.is_file()))
+            {
+                return None;
+            }
+            std::fs::read_to_string(path).ok()
+        }));
     }
     // Non-MCP CLI invocations inherit session defaults from RINGO_DO_* so an agent in Bash can run
     // `ringo do 'show path#sym'` or `ringo do 'edit ...'` without repeating --edit/--repo/--state.
@@ -309,5 +314,44 @@ mod tests {
         let opts = parse_with_env(&args, env).unwrap().unwrap();
         assert!(!opts.cfg.write);
         assert!(opts.state.is_none());
+    }
+
+    #[test]
+    fn record_flag_is_repeatable_and_serves_only_exact_regular_files() {
+        let dir = std::env::temp_dir().join(format!("ringo-cli-records-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("record.md");
+        let outputs = dir.join("outputs.md");
+        let other = dir.join("events.jsonl");
+        std::fs::write(&archive, "the record").unwrap();
+        std::fs::write(&outputs, "the output").unwrap();
+        std::fs::write(&other, "private log").unwrap();
+        let args = vec![
+            OsString::from("--mcp"),
+            OsString::from("--record"),
+            archive.as_os_str().to_os_string(),
+            OsString::from("--record"),
+            outputs.as_os_str().to_os_string(),
+        ];
+        let opts = parse_with_env(&args, |_| None).unwrap().unwrap();
+        let kept = opts.cfg.kept.unwrap();
+        assert_eq!(kept(archive.to_str().unwrap()).as_deref(), Some("the record"));
+        assert_eq!(kept(outputs.to_str().unwrap()).as_deref(), Some("the output"));
+        assert_eq!(kept(other.to_str().unwrap()), None);
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.md");
+            std::os::unix::fs::symlink(&other, &link).unwrap();
+            let args = vec![
+                OsString::from("--mcp"),
+                OsString::from("--record"),
+                link.as_os_str().to_os_string(),
+            ];
+            let opts = parse_with_env(&args, |_| None).unwrap().unwrap();
+            let kept = opts.cfg.kept.unwrap();
+            assert_eq!(kept(link.to_str().unwrap()), None);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

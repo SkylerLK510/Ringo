@@ -4636,7 +4636,7 @@ impl Session {
                 self.jobs[id - 1].push_log(note);
             }
             self.owner_words = None; // the handoff took them; a /compact has none
-            if resume.is_some() {
+            if resume.is_some() && !self.is_remote() {
                 // a conversation that goes on may still go back to the file its start was told of
                 self.jobs[id - 1].outputs = self.outputs_told(agent, id);
             }
@@ -8060,9 +8060,18 @@ impl Session {
         let writes = |w: &String| held && cage::is_temporary(Path::new(w)) || gate::reaches(&rules, "Edit", w);
         let types = |t: &gate::Typing| caged(t) || t.rule().is_some_and(|rule| rules.contains(&rule));
         let kept = |r: &String| {
-            [&job.archive, &job.outputs]
-                .iter()
-                .any(|f| f.as_deref() == Some(Path::new(r)))
+            let regular_key = |p: &Path| {
+                if !p.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    return None;
+                }
+                let parent = p.parent().and_then(|d| workbench::tree::canonical(d).ok())?;
+                Some(parent.join(p.file_name()?))
+            };
+            let asked = regular_key(Path::new(r));
+            asked.is_some()
+                && [&job.archive, &job.outputs]
+                    .iter()
+                    .any(|f| f.as_deref().and_then(regular_key) == asked)
         };
         let reads = |r: &String| kept(r) || gate::reaches(&rules, "Read", r);
         let all = p.wants.commands.iter().all(runs)
@@ -13802,6 +13811,112 @@ sleep 10 & wait $!"#;
         let (fresh, _) = ctx_next(&mut s, agent, "go on");
         let job = s.jobs.last().unwrap();
         assert!(!fresh && job.outputs.is_none() && !job.dir.join("outputs.md").exists());
+    }
+
+    #[test]
+    fn outputs_rollback_without_prior_thread_and_may_matching_and_note_removal() {
+        // Rolling back a fresh start that had no resumed thread still clears job.outputs.
+        let (mut s, agent) = ctx_session("claude", HANDOFF_AT + 1);
+        s.record_outputs = true;
+        s.threads.remove(&agent);
+        printed(&mut s, agent, "42 rows late");
+        let id = s.new_job(Kind::Agent { agent, write: false }, "go on").unwrap();
+        let mut resume = None;
+        let (text, _, _) = s.handoff(id, agent, &mut resume, "go on").unwrap();
+        assert!(text.contains("outputs.md") && s.jobs[id - 1].outputs.is_some());
+        s.roll_back_turn(id, agent, None, None);
+        assert_eq!(s.jobs[id - 1].outputs, None);
+
+        // Removing the pointer when outputs.md cannot be written removes the appended note, not an earlier quote.
+        let (mut s, agent) = ctx_session("claude", HANDOFF_AT + 1);
+        s.record_outputs = true;
+        let t1 = printed(&mut s, agent, "");
+        let id = s.new_job(Kind::Agent { agent, write: false }, "go on").unwrap();
+        let file = s.jobs[id - 1].dir.join("outputs.md");
+        let quoted = command_outputs::note(&file);
+        s.jobs[t1 - 1].title_full = format!("{quoted}tail");
+        let mut resume = s.threads.get(&agent).cloned();
+        let (text, _, _) = s.handoff(id, agent, &mut resume, "go on").unwrap();
+        assert_eq!(
+            text.matches(&quoted).count(),
+            1,
+            "the earlier quote stays intact: {text}"
+        );
+        assert!(
+            text.ends_with("claude: an earlier reply\n\nThe owner's new message:\ngo on"),
+            "the appended note is removed: {text}"
+        );
+
+        // Session::may accepts job.outputs via a canonicalized parent path and rejects a symlinked leaf.
+        #[cfg(unix)]
+        {
+            let (mut s, agent) = ctx_session("claude", HANDOFF_AT + 1);
+            s.mode = Mode::Ask;
+            s.native_strict = true;
+            let id = s.new_job(Kind::Agent { agent, write: true }, "go").unwrap();
+            let real_dir = s.jobs[id - 1].dir.join("real");
+            let link_dir = s.jobs[id - 1].dir.join("link");
+            fs::create_dir_all(&real_dir).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            let real_file = real_dir.join("outputs.md");
+            let via_link = link_dir.join("outputs.md");
+            fs::write(&real_file, "ok").unwrap();
+            let other = s.jobs[id - 1].dir.join("events.jsonl");
+            fs::write(&other, "secret").unwrap();
+            s.jobs[id - 1].outputs = Some(via_link.clone());
+            let mut p = Permission {
+                tool: parse::WORK.into(),
+                ..Default::default()
+            };
+            p.wants.reads = vec![real_file.to_string_lossy().into_owned()];
+            assert_eq!(s.may(id, &p), Some(ALLOWED));
+            let leaf_link = real_dir.join("leaf.md");
+            std::os::unix::fs::symlink(&other, &leaf_link).unwrap();
+            s.jobs[id - 1].outputs = Some(leaf_link.clone());
+            p.wants.reads = vec![leaf_link.to_string_lossy().into_owned()];
+            assert_eq!(s.may(id, &p), None);
+        }
+
+        // Strict, unjudged, uncaged workbench launch passes --record for both archive and outputs.
+        let (mut s, agent) = ctx_session("claude", HANDOFF_AT + 1);
+        s.mode = Mode::Read;
+        s.native_strict = true;
+        let id = s.new_job(Kind::Agent { agent, write: false }, "go").unwrap();
+        let archive = s.jobs[id - 1].dir.join("record.md");
+        let outputs = s.jobs[id - 1].dir.join("outputs.md");
+        s.jobs[id - 1].archive = Some(archive.clone());
+        s.jobs[id - 1].outputs = Some(outputs.clone());
+        if !workbench::cage::available() {
+            let cwd = s.repo.clone();
+            let dir = s.jobs[id - 1].dir.clone();
+            let args = s
+                .native_tools_args(&agent_command::CommandRequest {
+                    agent,
+                    id,
+                    write: false,
+                    edits: false,
+                    connectors: false,
+                    prompt: "go",
+                    cwd: &cwd,
+                    dir: &dir,
+                    resume: None,
+                    chosen_model: None,
+                    sent: "go".into(),
+                    content: serde_json::json!("go"),
+                    own: None,
+                    own_model: None,
+                    own_tools: None,
+                    ws_ctx: None,
+                    ws_in_prefix: false,
+                    raw_owner_turn: true,
+                    servers: &[],
+                    key: None,
+                })
+                .unwrap()
+                .unwrap();
+            assert!(args.contains(&archive.to_string_lossy().into_owned()));
+            assert!(args.contains(&outputs.to_string_lossy().into_owned()));
+        }
     }
 
     #[test]

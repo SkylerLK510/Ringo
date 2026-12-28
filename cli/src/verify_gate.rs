@@ -383,13 +383,48 @@ pub(crate) fn strip_ansi_and_controls(s: &str) -> String {
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
+            match chars.peek() {
+                Some('[') => {
+                    // CSI: terminated by a final byte in 0x40..=0x7E
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
                     }
                 }
+                Some(']') => {
+                    // OSC: terminated by BEL (\x07) or ST (\x1b\\)
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('(' | ')' | '*' | '+' | '-' | '.' | '/') => {
+                    // Charset designation: ESC ( B, etc.
+                    chars.next();
+                    chars.next();
+                }
+                Some('P' | 'X' | '^' | '_') => {
+                    // DCS / SOS / PM / APC: terminated by ST (\x1b\\)
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
             }
             continue;
         }
