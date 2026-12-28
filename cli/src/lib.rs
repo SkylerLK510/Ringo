@@ -13878,8 +13878,9 @@ sleep 10 & wait $!"#;
         }
 
         // Strict, unjudged, uncaged workbench launch passes --record for both archive and outputs.
-        let (mut s, agent) = ctx_session("claude", HANDOFF_AT + 1);
+        let (mut s, agent) = ctx_session("codex", HANDOFF_AT + 1);
         s.mode = Mode::Read;
+        s.native_tools = true;
         s.native_strict = true;
         let id = s.new_job(Kind::Agent { agent, write: false }, "go").unwrap();
         let archive = s.jobs[id - 1].dir.join("record.md");
