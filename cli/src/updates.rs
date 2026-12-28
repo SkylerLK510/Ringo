@@ -527,13 +527,16 @@ pub struct ReleaseManifest {
     first_parents: Vec<String>,
     #[serde(default)]
     recent_changes: Vec<String>,
+    #[serde(skip)]
+    verified_history: bool,
 }
 
 impl ReleaseManifest {
     /// Only a known forward step from a packaged runtime can skip the Git comparison.
     /// A source build, branch, or older release outside this window uses the full history.
     fn prebuilt_distance(&self, commit: &str, home: &Path, target: Option<&str>) -> Option<usize> {
-        if commit.len() != 40
+        if !self.verified_history
+            || commit.len() != 40
             || !commit.bytes().all(|b| b.is_ascii_hexdigit())
             || !self.assets.contains_key(target?)
             || home.join(".git").exists()
@@ -549,6 +552,8 @@ impl ReleaseManifest {
 pub struct ReleaseAsset {
     pub name: String,
     pub sha256: String,
+    #[serde(default)]
+    files: HashMap<String, String>,
 }
 
 /// Rust target triple for this binary's platform, matching `.github/workflows/release.yml`.
@@ -703,6 +708,7 @@ fn fetch_url(url: &str, timeout_secs: u64, dest: Option<&Path>) -> Option<Vec<u8
     cmd.args([
         "--disable",
         "-fsSL",
+        "--globoff",
         "--proto",
         "=https",
         "--proto-redir",
@@ -721,6 +727,9 @@ fn fetch_url(url: &str, timeout_secs: u64, dest: Option<&Path>) -> Option<Vec<u8
             "-o",
         ])
         .arg(file);
+    }
+    if dest.is_none() {
+        cmd.args(["--max-filesize", "1048576"]);
     }
     let token = token_for(url);
     if token.is_some() {
@@ -749,6 +758,14 @@ fn valid_manifest(m: ReleaseManifest) -> Result<ReleaseManifest, String> {
     if m.commit.len() != 40 || !m.commit.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("its manifest.json names no commit".into());
     }
+    let digest = |v: &str| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit());
+    if !m
+        .assets
+        .values()
+        .all(|a| digest(&a.sha256) && a.files.values().all(|v| digest(v)))
+    {
+        return Err("its manifest.json contains an invalid SHA-256".into());
+    }
     if !m.assets.values().all(|a| plain(&a.name)) {
         return Err("its manifest.json names a file that is not a plain file name".into());
     }
@@ -763,7 +780,100 @@ fn fetch_release_manifest(base_url: &str) -> Result<ReleaseManifest, String> {
     };
     let bytes = fetch_release_file(base_url, "manifest.json", 10, None)
         .ok_or_else(|| format!("the release at {base_url} could not be reached"))?;
-    parse(&bytes)
+    let mut manifest = parse(&bytes)?;
+    if base_url.eq_ignore_ascii_case(&github_release_url(DEFAULT_RELEASE_REPO)) {
+        if manifest.tag != "latest" {
+            return Err("unexpected release tag".into());
+        }
+        if let Some(gh) = locate("gh") {
+            verify_manifest(&gh, base_url, &bytes, &manifest.commit)?;
+            manifest.verified_history = true;
+        } else if manifest.first_parents.iter().any(|id| id == ringo_cli::COMMIT)
+            && ringo_cli::COMMIT.len() == 40
+            && ringo_cli::COMMIT.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            // An unsigned manifest alone cannot authorize a forward step. Compare exact
+            // commits independently, falling back to Git when offline or rate limited.
+            let url = format!(
+                "https://api.github.com/repos/{DEFAULT_RELEASE_REPO}/compare/{}...{}?per_page=1",
+                ringo_cli::COMMIT,
+                manifest.commit
+            );
+            manifest.verified_history = fetch_url(&url, 10, None)
+                .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+                .is_some_and(|v| v["status"] == "ahead" && v["base_commit"]["sha"] == ringo_cli::COMMIT);
+        }
+    } else if base_url.starts_with("file://") {
+        // Local feeds are explicitly selected by the operator.
+        manifest.verified_history = true;
+    }
+    Ok(manifest)
+}
+
+/// Never downgrade a failed verification to checksum-only. Cache only an exact
+/// manifest previously verified in this process, never a receipt read from disk.
+fn verify_manifest(gh: &Path, base_url: &str, bytes: &[u8], commit: &str) -> Result<(), String> {
+    static VERIFIED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let digest = sha256_hex(bytes);
+    if VERIFIED.lock().is_ok_and(|last| last.as_ref() == Some(&digest)) {
+        return Ok(());
+    }
+    let temp = Scratch::new(&std::env::temp_dir())?;
+    let manifest = temp.0.join("manifest.json");
+    let proof = temp.0.join("attestation.jsonl");
+    fs::write(&manifest, bytes).map_err(|e| e.to_string())?;
+    let name = format!("manifest-{digest}.jsonl");
+    let bundle =
+        fetch_release_file(base_url, &name, 15, None).ok_or("could not download the signed release attestation")?;
+    fs::write(&proof, bundle).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(gh);
+    cmd.args(["attestation", "verify"])
+        .arg(&manifest)
+        .arg("--bundle")
+        .arg(&proof)
+        .args([
+            "--repo",
+            DEFAULT_RELEASE_REPO,
+            "--signer-workflow",
+            "SkylerLK510/Ringo/.github/workflows/release.yml",
+            "--source-ref",
+            "refs/heads/main",
+            "--source-digest",
+            commit,
+            "--deny-self-hosted-runners",
+        ])
+        .env("GH_PROMPT_DISABLED", "1");
+    if bounded(cmd, &temp.0.join("verify.log"), Duration::from_secs(30)) != Some(true) {
+        return Err("release signature verification failed. Check your connection and GitHub CLI version".into());
+    }
+    if let Ok(mut last) = VERIFIED.lock() {
+        *last = Some(digest);
+    }
+    Ok(())
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(parent: &Path) -> Result<Self, String> {
+        let dir = parent.join(format!("unpack-{}", ringo_cli::task::request_id()));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&dir)
+            .map_err(|e| format!("could not create a private download directory: {e}"))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn fetch_release_file(base_url: &str, name: &str, timeout: u64, dest: Option<&Path>) -> Option<Vec<u8>> {
@@ -794,7 +904,7 @@ pub enum Outcome {
     /// Nothing newer that this build takes: it is the release, or holds all of it already.
     Current,
     /// The release is downloaded and verified, or built, ready to go in when the shell ends: the line and its binary.
-    Staged(String, PathBuf),
+    Staged(String, StagedUpdate),
     /// A newer release that this build does not take by itself; the line says why and how to take it.
     Available(String),
     /// An automatic check was disabled.
@@ -864,26 +974,72 @@ fn bin_name() -> &'static str {
     if cfg!(windows) { "ringo.exe" } else { "ringo" }
 }
 
-/// Whether `dir` holds this release's prebuilt version whole: the same archive, and a binary whose bytes are still
-/// the ones unpacked from it.
+/// Pinned to the verified download while a session waits for /restart.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StagedUpdate {
+    pub path: PathBuf,
+    files: HashMap<String, String>,
+    bundle: bool,
+}
+
+impl StagedUpdate {
+    pub fn built(path: PathBuf) -> std::io::Result<Self> {
+        let files = HashMap::from([(bin_name().to_string(), sha256_file(&path)?)]);
+        Ok(Self {
+            path,
+            files,
+            bundle: false,
+        })
+    }
+}
+
+/// Hash regular files without following links. Unexpected files also invalidate a
+/// cached runtime: a local receipt isn't evidence that its contents came from CI.
+fn bundle_files(root: &Path) -> std::io::Result<HashMap<String, String>> {
+    use std::io::{Error, ErrorKind};
+    let invalid = || Error::new(ErrorKind::InvalidData, "invalid bundle entry");
+    if !root.symlink_metadata()?.is_dir() {
+        return Err(invalid());
+    }
+    let mut files = HashMap::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file() {
+                let name = path
+                    .strip_prefix(root)
+                    .map_err(|_| invalid())?
+                    .to_str()
+                    .ok_or_else(invalid)?;
+                if !matches!(name, PREBUILT | ".used") {
+                    files.insert(name.replace(std::path::MAIN_SEPARATOR, "/"), sha256_file(&path)?);
+                }
+            } else {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(files)
+}
+
 fn cached_prebuilt(dir: &Path, asset: &ReleaseAsset) -> bool {
-    let Some(meta) = fs::read(dir.join(PREBUILT))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-    else {
-        return false;
-    };
-    meta["archive_sha256"].as_str() == Some(asset.sha256.as_str())
+    asset.files.contains_key(bin_name())
         && dir.join("ringo.py").is_file()
-        && dir.join("prompts").is_dir()
-        && dir.join("plans").is_dir()
-        && dir.join("local_worker").is_dir()
-        && verify_file_sha256(&dir.join(bin_name()), meta["binary_sha256"].as_str().unwrap_or(""))
+        && ["plans", "prompts", "local_worker"]
+            .iter()
+            .all(|name| dir.join(name).is_dir())
+        && bundle_files(dir).is_ok_and(|actual| actual == asset.files)
 }
 
 /// The names in an archive, refused when one would land outside the folder it is unpacked into.
 fn safe_members(archive: &Path) -> Result<(), String> {
     let out = Command::new("tar")
+        .env_remove("TAR_OPTIONS")
         .arg("-tf")
         .arg(archive)
         .stdin(Stdio::null())
@@ -894,6 +1050,7 @@ fn safe_members(archive: &Path) -> Result<(), String> {
         return Err("it is not an archive tar can read".into());
     }
     let types = Command::new("tar")
+        .env_remove("TAR_OPTIONS")
         .arg("-tvf")
         .arg(archive)
         .stdin(Stdio::null())
@@ -929,11 +1086,15 @@ fn stage_prebuilt(
     let short = &manifest.commit[..7];
     let dir = install.join(&manifest.commit);
     let bin = dir.join(bin_name());
-    let staged = || {
-        let _ = fs::write(dir.join(".used"), "");
+    let staged = |files| {
+        let _ = ringo_cli::state_file::replace(&dir.join(".used"), b"");
         Outcome::Staged(
             format!("  Ringo updated to {short}{lacks} (prebuilt, SHA-256 verified) · /restart to apply"),
-            bin.clone(),
+            StagedUpdate {
+                path: bin.clone(),
+                files,
+                bundle: true,
+            },
         )
     };
     let failed = |why: String| Outcome::Failed(format!("  Ringo {short} is out, but {why}"));
@@ -943,35 +1104,30 @@ fn stage_prebuilt(
         Err(err) => return failed(format!("{} could not be locked: {err}", dir.display())),
     };
     if cached_prebuilt(&dir, asset) {
-        return staged();
+        return staged(asset.files.clone());
     }
     let request = ringo_cli::task::request_id();
-    let (archive, unpack) = (
-        install.join(format!("{}.{request}.part", asset.name)),
-        install.join(format!("unpack-{short}-{request}")),
-    );
-    let cleanup = || {
-        let _ = fs::remove_file(&archive);
-        let _ = fs::remove_dir_all(&unpack);
+    let scratch = match Scratch::new(install) {
+        Ok(scratch) => scratch,
+        Err(e) => return failed(e),
     };
+    let archive = scratch.0.join("archive");
+    let unpack = scratch.0.join("bundle");
     if fetch_release_file(base_url, &asset.name, 120, Some(&archive)).is_none() {
-        cleanup();
         return failed(format!("could not download {} from {base_url}", asset.name));
     }
     if !verify_file_sha256(&archive, &asset.sha256) {
-        cleanup();
         return Outcome::Failed(format!(
             "  Ringo {short} update rejected: SHA-256 checksum mismatch for {}",
             asset.name
         ));
     }
     if let Err(why) = safe_members(&archive) {
-        cleanup();
         return failed(format!("archive {} was refused: {why}", asset.name));
     }
-    let _ = fs::remove_dir_all(&unpack);
-    let extracted = fs::create_dir_all(&unpack).is_ok()
+    let extracted = fs::create_dir(&unpack).is_ok()
         && Command::new("tar")
+            .env_remove("TAR_OPTIONS")
             .arg("-xf")
             .arg(&archive)
             .arg("-C")
@@ -984,7 +1140,6 @@ fn stage_prebuilt(
     let _ = fs::remove_file(&archive);
     let unpacked_bin = unpack.join(bin_name());
     if !extracted || !unpacked_bin.is_file() {
-        cleanup();
         return failed(format!("archive {} could not be extracted", asset.name));
     }
     // a binary without its runtime files cannot run a pipeline: such an archive is not staged
@@ -995,7 +1150,6 @@ fn stage_prebuilt(
         ("local_worker", unpack.join("local_worker").is_dir()),
     ];
     if let Some((missing, _)) = required.into_iter().find(|(_, present)| !present) {
-        cleanup();
         return failed(format!("archive {} has no {missing}, so it was not staged", asset.name));
     }
     #[cfg(unix)]
@@ -1003,17 +1157,22 @@ fn stage_prebuilt(
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&unpacked_bin, fs::Permissions::from_mode(0o755));
     }
-    let binary_sha256 = sha256_file(&unpacked_bin).unwrap_or_default();
+    let Ok(files) = bundle_files(&unpack) else {
+        return failed("could not verify the unpacked files".into());
+    };
+    if !fs::read_to_string(unpack.join(".ringo-commit")).is_ok_and(|id| id.trim() == manifest.commit)
+        || (!asset.files.is_empty() && files != asset.files)
+    {
+        return failed("archive contents do not match the release".into());
+    }
+    let binary_sha256 = &files[bin_name()];
     let meta = serde_json::json!({"commit": manifest.commit, "asset": asset.name, "archive_sha256": asset.sha256,
                                   "binary_sha256": binary_sha256});
     if fs::write(unpack.join(PREBUILT), meta.to_string()).is_err() {
-        cleanup();
         return failed(format!("{} could not be written", unpack.display()));
     }
-    // The standalone installer can stage a copy without this updater's lock.
-    if cached_prebuilt(&dir, asset) {
-        cleanup();
-        return staged();
+    if dir.join(".git").exists() {
+        return failed("the destination is a source checkout, refusing to replace it".into());
     }
     // What is there is a damaged or older copy of this version: set it aside, and put it back if the new copy
     // cannot take its place, so a failed rename never leaves this version with no folder at all.
@@ -1028,10 +1187,9 @@ fn stage_prebuilt(
         } else if set_aside {
             let _ = fs::remove_dir_all(&aside);
         }
-        cleanup();
         // another shell put it there first
         return if cached_prebuilt(&dir, asset) {
-            staged()
+            staged(asset.files.clone())
         } else {
             failed(format!("it could not be staged in {}", dir.display()))
         };
@@ -1039,7 +1197,7 @@ fn stage_prebuilt(
     if set_aside {
         let _ = fs::remove_dir_all(&aside);
     }
-    staged()
+    staged(files)
 }
 
 /// Ringo's own background update: checks the release (`.github/workflows/release.yml` publishes one only after the
@@ -1064,7 +1222,7 @@ fn update_ringo_mode(
 ) -> Outcome {
     let (home, install) = (ringo_cli::ringo_home(), ringo_cli::state_root().join("install"));
     if home.starts_with(&install) {
-        let _ = fs::write(home.join(".used"), ""); // this version is open: pruning leaves it (see prune)
+        let _ = ringo_cli::state_file::replace(&home.join(".used"), b""); // this version is open: pruning leaves it (see prune)
     }
     if !explicit && std::env::var_os("RINGO_NO_UPDATE_CHECK").is_some() {
         return Outcome::Unavailable;
@@ -1274,6 +1432,9 @@ fn build_release(repo: &Path, new: &str, install: &Path, cargo: &OsStr, lacks: &
             return Outcome::Failed(format!("  Ringo {short} is out, but it did not build: {why}"));
         }
     }
+    let Ok(bin) = StagedUpdate::built(bin) else {
+        return Outcome::Failed("  Could not verify the built binary".into());
+    };
     Outcome::Staged(
         format!(
             "  Ringo updated to {short}{lacks} (built from source: no prebuilt for {platform}) · /restart to apply"
@@ -1339,7 +1500,17 @@ fn build(repo: &Path, new: &str, dir: &Path, bin: &Path, install: &Path, cargo: 
 /// Puts the built `new` where `exe` is (nothing to do when it is there already), renamed into place whole, so a
 /// `ringo` starting meanwhile runs one or the other. Windows cannot write over a running program but can rename it,
 /// so the old one moves aside first.
-pub fn install(exe: &Path, new: &Path) -> Result<(), String> {
+pub fn install(exe: &Path, staged: &StagedUpdate) -> Result<(), String> {
+    let new = &staged.path;
+    let parent = new.parent().ok_or("missing update directory")?;
+    let _lock = ringo_cli::state_file::lock(parent).map_err(|err| err.to_string())?;
+    let digest = staged.files.get(bin_name()).ok_or("missing binary checksum")?;
+    if new.is_symlink()
+        || (staged.bundle && !bundle_files(parent).is_ok_and(|files| files == staged.files))
+        || (!staged.bundle && !verify_file_sha256(new, digest))
+    {
+        return Err("the staged update changed after verification. Run the update again".into());
+    }
     let say = |e: std::io::Error| {
         format!(
             "{} could not be replaced ({e}); {} is the new one",
@@ -1351,7 +1522,18 @@ pub fn install(exe: &Path, new: &Path) -> Result<(), String> {
         return Ok(());
     }
     let tmp = exe.with_extension(format!("new-{}", ringo_cli::task::request_id()));
-    fs::copy(new, &tmp).map_err(say)?; // the permissions come with it
+    let mut out = fs::File::create_new(&tmp).map_err(say)?;
+    let copied = fs::File::open(new).and_then(|mut src| std::io::copy(&mut src, &mut out));
+    drop(out);
+    if copied.is_err() || !verify_file_sha256(&tmp, digest) {
+        let _ = fs::remove_file(&tmp);
+        return Err("could not copy and verify the new Ringo binary".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).map_err(say)?;
+    }
     // Asked onto disk before it takes the old one's place: a rename can outlive a power cut that the copied bytes do
     // not. Best effort: where the copy cannot be synced (not every filesystem can, nor every handle), the install goes
     // on as it did before there was a sync, since the copy itself did not fail.
@@ -2578,7 +2760,7 @@ mod tests {
         };
         assert_eq!(line, said);
         assert_eq!(
-            fs::read_to_string(&bin).unwrap(),
+            fs::read_to_string(&bin.path).unwrap(),
             format!("new {b} {}", install.join(&b).display()),
             "the version's own binary, whose prompts are its own version's"
         );
@@ -2597,7 +2779,7 @@ mod tests {
         super::install(&exe, &bin).unwrap();
         assert_eq!(
             fs::read(&exe).unwrap(),
-            fs::read(&bin).unwrap(),
+            fs::read(&bin.path).unwrap(),
             "in place when the shell ends"
         );
         assert_eq!(update(&b), Outcome::Current, "up to date");
@@ -2676,7 +2858,10 @@ mod tests {
         ) else {
             panic!("not staged")
         };
-        assert!(forced_line.contains(&c[..7]) && forced_bin.is_file(), "{forced_line}");
+        assert!(
+            forced_line.contains(&c[..7]) && forced_bin.path.is_file(),
+            "{forced_line}"
+        );
         // a branch that already holds main's newest lacks nothing, and neither does a build at main's newest
         run(&home, &["fetch", "-q", "origin"]);
         run(&home, &["reset", "-q", "--hard", "origin/main"]);
@@ -2872,6 +3057,31 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn signature_verification_pins_the_workflow_ref_and_commit_and_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = Scratch::new(&std::env::temp_dir()).unwrap();
+        let dir = &temp.0;
+        let url = format!("file://{}", dir.display());
+        let gh = dir.join("gh");
+        let commit = "a".repeat(40);
+        let raw = b"test manifest";
+        let proof = dir.join(format!("manifest-{}.jsonl", sha256_hex(raw)));
+        assert!(verify_manifest(&gh, &url, raw, &commit).is_err());
+        fs::write(&proof, "fixture").unwrap();
+        fs::write(&gh, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(verify_manifest(&gh, &url, raw, &commit).is_err());
+        fs::write(&gh, format!(r#"#!/bin/sh
+test "$1 $2" = "attestation verify" && test "$(cat "$3")" = "test manifest" &&
+test "$4" = "--bundle" && test "$(cat "$5")" = fixture &&
+shift 5 && test "$*" = "--repo SkylerLK510/Ringo --signer-workflow SkylerLK510/Ringo/.github/workflows/release.yml --source-ref refs/heads/main --source-digest {commit} --deny-self-hosted-runners"
+"#)).unwrap();
+        verify_manifest(&gh, &url, raw, &commit).unwrap();
+        assert!(verify_manifest(&gh, &url, b"changed", &commit).is_err());
+    }
+
     #[test]
     fn verify_sha256_accepts_exact_match_and_rejects_tampering() {
         let data = b"ringo-release-binary-payload";
@@ -2945,6 +3155,7 @@ mod tests {
             sha256_hex(&fs::read(&archive).unwrap())
         };
         let new_commit = "1c9c856786962e50417e9037cdc112c29b0d0f49";
+        fs::write(payload_dir.join(".ringo-commit"), new_commit).unwrap();
         let write_manifest = |sha: &str| {
             let mut assets = HashMap::new();
             assets.insert(
@@ -2952,6 +3163,7 @@ mod tests {
                 ReleaseAsset {
                     name: asset_name.clone(),
                     sha256: sha.to_string(),
+                    files: bundle_files(&payload_dir).unwrap(),
                 },
             );
             let manifest = ReleaseManifest {
@@ -2959,6 +3171,7 @@ mod tests {
                 commit: new_commit.into(),
                 first_parents: vec!["a".repeat(40)],
                 recent_changes: vec![],
+                verified_history: false,
                 assets,
             };
             fs::write(
@@ -3046,6 +3259,9 @@ mod tests {
         assert!(!fast_install.join("update.log").exists());
         assert!(!fast_install.join("repo.git").exists());
         let published = fetch_release_manifest(&base_url).unwrap();
+        let mut unsigned = published.clone();
+        unsigned.verified_history = false;
+        assert_eq!(unsigned.prebuilt_distance(&previous, &managed, Some(target)), None);
         assert_eq!(published.prebuilt_distance(&previous, &managed, None), None);
         assert_eq!(published.prebuilt_distance(&previous, &dir, Some(target)), None);
         fs::write(managed.join(".ringo-commit"), "b".repeat(40)).unwrap();
@@ -3085,9 +3301,23 @@ mod tests {
             ok_line.contains("1c9c856") && ok_line.contains("SHA-256 verified"),
             "{ok_line}"
         );
-        assert_eq!(fs::read(&staged).unwrap(), b"#!/bin/sh\necho new-prebuilt-ringo\n");
+        assert_eq!(fs::read(&staged.path).unwrap(), b"#!/bin/sh\necho new-prebuilt-ringo\n");
 
         write_manifest(&good_sha);
+
+        // Reject changes between staging and restart, even with a matching local receipt.
+        let runtime = install.join(new_commit).join("ringo.py");
+        fs::write(&runtime, "changed").unwrap();
+        assert!(super::install(&exe, &staged).is_err());
+        assert_eq!(fs::read(&exe).unwrap(), b"old-binary");
+        fs::write(&runtime, "# runtime").unwrap();
+        let extra = install.join(new_commit).join("extra.py");
+        fs::write(&extra, "unexpected").unwrap();
+        assert!(super::install(&exe, &staged).is_err());
+        fs::remove_file(&extra).unwrap();
+        std::os::unix::fs::symlink(&runtime, &extra).unwrap();
+        assert!(super::install(&exe, &staged).is_err());
+        fs::remove_file(&extra).unwrap();
 
         // 4. Atomic install swaps the binary in place; subsequent check at same commit returns None.
         super::install(&exe, &staged).unwrap();
@@ -3106,9 +3336,15 @@ mod tests {
             ),
             Outcome::Current
         );
-        fs::write(&staged, "tampered").unwrap();
+        fs::write(&staged.path, "tampered").unwrap();
         let manifest = fetch_release_manifest(&base_url).unwrap();
         let asset = &manifest.assets[target];
+        let receipt = install.join(new_commit).join(PREBUILT);
+        let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+        meta["binary_sha256"] = sha256_hex(b"tampered").into();
+        fs::write(&receipt, meta.to_string()).unwrap();
+        assert!(!cached_prebuilt(&install.join(new_commit), asset));
+        assert!(super::install(&exe, &staged).is_err());
         let start = std::sync::Barrier::new(2);
         let repair = || {
             start.wait();
@@ -3122,7 +3358,7 @@ mod tests {
             scope.spawn(repair);
             scope.spawn(repair);
         });
-        assert_eq!(fs::read(&staged).unwrap(), fs::read(&exe).unwrap());
+        assert_eq!(fs::read(&staged.path).unwrap(), fs::read(&exe).unwrap());
 
         // 5. The release's own build, its runtime folder holding the binary alone (as Ringo before #126 staged it),
         // gets the runtime back in a background check, and says it is current: the binary is the same.
@@ -3161,6 +3397,7 @@ mod tests {
             commit: new_commit.into(),
             first_parents: vec![],
             recent_changes: vec![],
+            verified_history: false,
             assets: HashMap::new(),
         };
         fs::write(

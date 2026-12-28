@@ -1378,7 +1378,7 @@ struct App {
     restart: bool,
     /// What Ringo's own update said last, and the binary it built: put in place when the shell ends or restarts.
     updated: Option<String>,
-    staged: Option<PathBuf>,
+    staged: Option<crate::updates::StagedUpdate>,
     setup: bool,
     access: crate::connect::AccessConfig,
     label: String,
@@ -2302,7 +2302,7 @@ impl App {
     fn report_update(&mut self, news: crate::updates::Outcome, asked: bool) {
         use crate::updates::Outcome;
         let (line, bin) = match news {
-            Outcome::Staged(line, bin) if bin.is_file() => (line, Some(bin)),
+            Outcome::Staged(line, bin) if bin.path.is_file() => (line, Some(bin)),
             Outcome::Staged(..) => {
                 self.record_failure("update-ringo", "the staged binary disappeared");
                 if asked {
@@ -2311,7 +2311,7 @@ impl App {
                 return;
             }
             // A manual update of a custom build can already be waiting for restart.
-            Outcome::Available(_) if self.staged.as_ref().is_some_and(|bin| bin.is_file()) => {
+            Outcome::Available(_) if self.staged.as_ref().is_some_and(|bin| bin.path.is_file()) => {
                 if asked {
                     self.say("  Ringo update ready. Use /restart to apply it.");
                 }
@@ -9177,12 +9177,9 @@ pub fn run(start: Start) -> ExitCode {
         let _ = writeln!(std::io::stderr(), "ringo: the update was not installed: {e}");
     }
     if app.restart {
-        let next = match (&installed, &app.staged) {
-            (Some(Err(_)), Some(bin)) => bin.clone(),
-            _ => exe.clone(),
-        };
+        // Never execute a rejected staging path. The installed binary is still the safe restart target.
         return match kept {
-            Some(kept) => restart(&next, &kept),
+            Some(kept) => restart(&exe, &kept),
             None => {
                 eprintln!("ringo: could not restart (this conversation could not be kept); run ringo --resume");
                 ExitCode::from(1)
@@ -11430,7 +11427,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         a.report_update(Outcome::Current, true);
         a.report_update(Outcome::Failed("offline".into()), true);
         assert!(a.updated.is_none() && a.staged.is_none());
-        let binary = std::env::current_exe().unwrap();
+        let binary = crate::updates::StagedUpdate::built(std::env::current_exe().unwrap()).unwrap();
         a.report_update(Outcome::Staged("ready".into(), binary.clone()), false);
         let shown = a.out.len();
         for _ in 0..2 {
@@ -11461,7 +11458,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
                 .starts_with("  Ringo 1a2b3c4 is out (2 new changes)")
         );
         // built and waiting: /restart applies it, and the head says so while a turn's hint has the input's corner
-        a.staged = Some(PathBuf::from("ringo"));
+        a.staged = Some(crate::updates::StagedUpdate::built(std::env::current_exe().unwrap()).unwrap());
         let rows = screen(&mut a, 100, 10);
         assert!(
             rows[0].contains("folder  ↑ update ready · /restart") && rows[0].ends_with("ask mode · 0 tokens"),

@@ -72,15 +72,35 @@ class InstallScriptTest(unittest.TestCase):
 
     def test_installs_the_runtime_with_the_binary_and_keeps_it_on_a_second_install(self):
         self.assert_installed(self.install())
-        kept = self.dest / "kept"
-        kept.write_text("")
+        kept = self.dest.stat().st_ino
         self.assert_installed(self.install())
-        self.assertTrue(kept.exists(), "a whole bundle is kept, not unpacked again")
+        self.assertEqual(self.dest.stat().st_ino, kept, "a whole bundle is kept, not unpacked again")
 
     def test_a_binary_an_older_ringo_staged_alone_is_replaced_with_the_whole_bundle(self):
         self.dest.mkdir(parents=True)
         (self.dest / "ringo").write_text("staged by Ringo before #126\n")
         self.assert_installed(self.install())
+
+    def test_installer_ignores_local_python_modules_and_repairs_extras_and_links(self):
+        (self.root / "hashlib.py").write_text("raise RuntimeError('unexpected import')")
+        self.assert_installed(self.install())
+        extra = self.dest / "src" / "extra.py"
+        extra.write_text("# not in the archive")
+        prompt = self.dest / "prompts" / "p.md"
+        prompt.unlink()
+        prompt.symlink_to(self.root / "payload" / "prompts" / "p.md")
+        self.assert_installed(self.install())
+        self.assertFalse(prompt.is_symlink())
+        self.assertFalse(extra.exists())
+
+    def test_unexpected_release_commit_leaves_existing_install_intact(self):
+        self.assert_installed(self.install())
+        manifest = self.feed / "manifest.json"
+        manifest.write_text(manifest.read_text().replace(COMMIT, "a" * 40))
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("archive commit", result.stderr)
+        self.assertEqual((self.bin / "ringo").read_text(), BINARY)
 
     def test_a_damaged_bundle_is_replaced(self):
         self.assert_installed(self.install())
@@ -138,6 +158,10 @@ done
 exit 2
 ''',
             "gh": '''#!/bin/sh
+if [ "$1" = attestation ]; then
+  echo "$@" > "$FIXTURE_RELEASE/verify-args"
+  exit "${VERIFY_STATUS:-0}"
+fi
 test "$1" = release && test "$2" = download && test "$3" = latest || exit 2
 test "$6" = -p && test "$8" = -O && test ! -e "$9" || exit 2
 cp "$FIXTURE_RELEASE/$7" "$9"
@@ -146,15 +170,19 @@ cp "$FIXTURE_RELEASE/$7" "$9"
             stub = tools / name
             stub.write_text(source)
             stub.chmod(0o755)
-        self.assert_installed(self.install(
-            PATH=f"{tools}:{os.environ.get('PATH', '')}",
-            RINGO_RELEASE_REPO="SkylerLK510/Ringo",
-            RINGO_RELEASE_TAG="latest",
-            RINGO_RELEASE_URL="",
-            FIXTURE_RELEASE=str(self.feed),
-            GH_TOKEN="",
-            GITHUB_TOKEN="",
-        ))
+        options = dict(PATH=f"{tools}:{os.environ.get('PATH', '')}", RINGO_RELEASE_REPO="SkylerLK510/Ringo",
+                       RINGO_RELEASE_TAG="latest", RINGO_RELEASE_URL="", FIXTURE_RELEASE=str(self.feed),
+                       GH_TOKEN="", GITHUB_TOKEN="")
+        self.assertNotEqual(self.install(**options).returncode, 0, "no proof")
+        digest = hashlib.sha256((self.feed / "manifest.json").read_bytes()).hexdigest()
+        (self.feed / f"manifest-{digest}.jsonl").write_text("fixture")
+        self.assertNotEqual(self.install(VERIFY_STATUS="1", **options).returncode, 0)
+        self.assertFalse((self.bin / "ringo").exists())
+        self.assert_installed(self.install(**options))
+        flags = (self.feed / "verify-args").read_text()
+        self.assertIn("--source-ref refs/heads/main", flags)
+        self.assertIn("--source-digest " + COMMIT, flags)
+        self.assertIn("--signer-workflow SkylerLK510/Ringo/.github/workflows/release.yml", flags)
 
     def install_with_ringo_first_on_path(self, existing_dir):
         env = dict(

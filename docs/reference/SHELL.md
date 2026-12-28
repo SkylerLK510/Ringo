@@ -766,8 +766,11 @@ and runtime together under `install/COMMIT` in its state folder. The header says
 `↑ update ready · /restart`. From a separate terminal, `ringo update --ringo-only` installs the
 release without updating connected agents. Add `--check` to see the version and recent changes first.
 
-The manifest lists the last 128 first-parent commits. For a matching prebuilt install, Ringo can
-recognize a forward update without cloning the repository. Otherwise it compares history using its
+For official releases, Ringo uses `gh attestation verify` when GitHub CLI is on PATH. A missing proof or
+failed verification stops the update. Without `gh`, Ringo trusts the release host for the archive checksum
+and checks the commit comparison independently through GitHub. The manifest lists the last 128
+first-parent commits. For a matching prebuilt install, Ringo can recognize a forward update without
+cloning the repository. Otherwise it compares history using its
 own Git repository at `install/repo.git`. If no archive is published for the platform, it needs Git
 and Cargo to build the release from source. A failed download leaves the installed version in place.
 

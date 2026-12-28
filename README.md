@@ -17,10 +17,12 @@ Install git, Python 3.11+, and a supported agent CLI such as
 Then, on macOS (Apple silicon) or Linux (x86-64):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/SkylerLK510/Ringo/main/install.sh | sh
+curl -q -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/SkylerLK510/Ringo/main/install.sh | sh
 ```
 
-The installer verifies the download with SHA-256 and puts `ringo` in `~/.local/bin`
+With [GitHub CLI](https://cli.github.com/) installed, Ringo verifies that the official release manifest
+was signed by this repository's release workflow. Without it, the archive checksum relies on the
+release host. The installer checks SHA-256 and puts `ringo` in `~/.local/bin`
 or updates your existing Ringo binary in place. If needed, it prints a command to
 add the directory to your `PATH`. Run `ringo` to get started.
 

@@ -12,12 +12,19 @@ On Apple silicon Macs and x86-64 Linux, install Python 3.11+, git, curl and at
 least one supported agent CLI. Then download the latest prebuilt release.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/SkylerLK510/Ringo/main/install.sh | sh
+curl -q -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/SkylerLK510/Ringo/main/install.sh | sh
 ```
 
 The installer checks the archive's SHA-256, installs `ringo` in `~/.local/bin` or updates
 an existing user-owned Ringo in place, and puts the runtime in `~/.local/share/ringo`.
 If it prints an `export PATH` command, run that line in your terminal.
+
+For signature checks, install a current [GitHub CLI](https://cli.github.com/) before installing Ringo.
+With `gh` available, official installs and updates require a signed manifest from Ringo's release
+workflow for the requested branch or tag and commit. If verification fails, check the connection
+and GitHub CLI version, then retry. Without `gh`, SHA-256 detects corruption but cannot establish
+who published the archive. Only use a custom release URL or repository if you trust its publisher.
+The initial installer script itself comes from the repository over HTTPS.
 
 Open a terminal in the project you want to work on and type:
 
