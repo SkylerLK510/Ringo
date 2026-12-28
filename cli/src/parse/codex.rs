@@ -700,8 +700,9 @@ impl Parser {
                 let why = short(p.pointer("/error/message").and_then(Value::as_str).unwrap_or(""), 200);
                 let since = *self.codex.retrying.get_or_insert(self.clock.mono);
                 self.codex.retry_last = why.clone();
-                if self.clock.mono.saturating_duration_since(since) >= limits::CODEX_RETRY_STALL {
-                    return self.fail(limits::retry_stall_message(&why));
+                let stall_limit = limits::codex_retry_stall();
+                if self.clock.mono.saturating_duration_since(since) >= stall_limit {
+                    return self.fail(limits::retry_stall_message_for(stall_limit, &why));
                 }
                 notes.push(Note::Log(format!("retrying: {why}")));
             }

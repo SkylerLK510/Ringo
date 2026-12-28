@@ -252,7 +252,7 @@ class AdapterTest(unittest.TestCase):
 
     def test_entrypoint_failures_exit_non_zero_without_a_findings_file(self):
         with tempfile.TemporaryDirectory() as d:
-            proc, _ = self.run_adapter(d, RB_CONFIG_BACKEND='codex', RB_CONFIG_MODEL='m')
+            proc, _ = self.run_adapter(d, RB_CONFIG_BACKEND='unsupported-backend', RB_CONFIG_MODEL='m')
             self.assertEqual(proc.returncode, 2)
             self.assertIn('RB_CONFIG_MODEL works only with', proc.stderr)
         with tempfile.TemporaryDirectory() as d:

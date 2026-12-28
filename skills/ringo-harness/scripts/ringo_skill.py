@@ -76,7 +76,7 @@ def emit(obj):
 
 
 def checkout():
-    """The Ringo checkout: RINGO_HOME if set, else three parents above this file's real path."""
+    """The Ringo checkout: RINGO_HOME if set, else four parents above this file's real path (two above SKILL_DIR)."""
     home = os.environ.get('RINGO_HOME')
     root = Path(home).expanduser().resolve() if home else SKILL_DIR.parent.parent
     if not (root / 'ringo.py').is_file():
@@ -820,7 +820,7 @@ def cmd_design(args, extra):
 def cmd_research(args, extra):
     run = new_run('research', checkout(), Path.cwd())
     brief = resolve_input_text(args, run, 'brief.md', 'research brief')
-    backend = args.backend or os.environ.get('RINGO_BACKEND') or 'codex-chatgpt'  # research's write call
+    backend = args.backend or default_backend()[0]  # research's write call
     argv = ['--input', str(brief), '--trace', str(run / 'trace'), '--out', str(run / 'report.md'),
             '--backend', backend, *extra]
     meta = {'result': str(run / 'report.md'), 'trace': str(run / 'trace'),
@@ -1014,11 +1014,18 @@ def cmd_doctor(args, _extra):
         root = checkout()
         checks['checkout'] = {'path': str(root), 'ok': True}
         if checks['git']['ok']:
-            behind = git(root, 'rev-list', '--count', 'HEAD..origin/main', check=False)
+            try:
+                _, base_ref = default_base(root, 'HEAD')
+                behind = git(root, 'rev-list', '--count', f'HEAD..{base_ref}', check=False)
+            except Fail:
+                base_ref, behind = None, None
+            behind_count = int(behind) if behind and behind.isdigit() else None
             checks['checkout'].update({
                 'head': git(root, 'rev-parse', '--short', 'HEAD', check=False),
                 'dirty': bool(git(root, 'status', '--porcelain', check=False)),
-                'behind_origin_main': int(behind) if behind and behind.isdigit() else None,
+                'base_ref': base_ref,
+                'behind_base': behind_count,
+                'behind_origin_main': behind_count if base_ref == 'origin/main' else None,
                 'note': 'behind is counted against the last fetch; doctor never fetches'})
     except Fail as exc:
         checks['checkout'] = {'ok': False, 'error': str(exc)}

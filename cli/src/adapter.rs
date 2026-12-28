@@ -52,6 +52,8 @@ pub struct AdapterCapabilities {
     pub default_epoch_brief: bool,
     /// Whether the adapter provides native local tools even without context MCP enabled.
     pub native_tools_without_mcp: bool,
+    /// Whether the adapter supports peer handoff with verifiable subscription sign-in.
+    pub supports_verifiable_subscription_handoff: bool,
 }
 
 /// Polymorphic behavioral contract implemented by every [`Adapter`] backend.
@@ -70,11 +72,26 @@ pub trait AdapterProtocol: Send + Sync {
     /// Declarative capability matrix for this adapter.
     fn capabilities(&self) -> AdapterCapabilities;
 
-    /// Prompt-cache lifetime in seconds used by adaptive compaction and cache-warmth calculations.
-    fn cache_ttl_s(&self) -> u64;
+    /// Prompt-cache lifetime in seconds used by adaptive compaction and cache-warmth calculations,
+    /// or `None` when unknown/unsupported for this adapter.
+    fn cache_ttl_s(&self) -> Option<u64> {
+        None
+    }
 
-    /// Token pricing model used for cost-aware compaction decisions.
-    fn price_model(&self) -> context_policy::Price;
+    /// Token pricing model used for cost-aware compaction decisions, or `None` when unknown.
+    fn price_model(&self) -> Option<context_policy::Price> {
+        None
+    }
+
+    /// Provider family identifier used for cross-family review guardrails (`"openai"`, `"anthropic"`, `"google"`, `"local"`).
+    fn provider_family(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Canonical review backend identifier for cross-family guardrail selection.
+    fn review_backend_id(&self) -> Option<&'static str> {
+        None
+    }
 
     /// Telemetry `(surface, billing)` pair recorded on usage ledger rows.
     fn surface_and_billing(&self) -> (&'static str, &'static str);
@@ -187,15 +204,24 @@ impl AdapterProtocol for CodexAdapter {
             emits_live_trace_spans: false,
             default_epoch_brief: false,
             native_tools_without_mcp: false,
+            supports_verifiable_subscription_handoff: true,
         }
     }
 
-    fn cache_ttl_s(&self) -> u64 {
-        context_policy::CODEX_TTL_S
+    fn cache_ttl_s(&self) -> Option<u64> {
+        Some(context_policy::CODEX_TTL_S)
     }
 
-    fn price_model(&self) -> context_policy::Price {
-        context_policy::Price::CODEX
+    fn price_model(&self) -> Option<context_policy::Price> {
+        Some(context_policy::Price::CODEX)
+    }
+
+    fn provider_family(&self) -> Option<&'static str> {
+        Some("openai")
+    }
+
+    fn review_backend_id(&self) -> Option<&'static str> {
+        Some("codex-chatgpt")
     }
 
     fn surface_and_billing(&self) -> (&'static str, &'static str) {
@@ -258,17 +284,28 @@ impl AdapterProtocol for ClaudeAdapter {
             emits_live_trace_spans: false,
             default_epoch_brief: false,
             native_tools_without_mcp: false,
+            supports_verifiable_subscription_handoff: true,
         }
     }
 
-    fn cache_ttl_s(&self) -> u64 {
+    fn cache_ttl_s(&self) -> Option<u64> {
         let ttl = std::env::var("CLAUDE_CODE_PROMPT_CACHE_TTL").ok();
         let force_5m = std::env::var("FORCE_PROMPT_CACHING_5M").ok();
-        context_policy::claude_ttl_s(ttl.as_deref(), force_5m.as_deref())
+        Some(context_policy::claude_ttl_s(ttl.as_deref(), force_5m.as_deref()))
     }
 
-    fn price_model(&self) -> context_policy::Price {
-        context_policy::Price::claude(self.cache_ttl_s())
+    fn price_model(&self) -> Option<context_policy::Price> {
+        Some(context_policy::Price::claude(
+            self.cache_ttl_s().unwrap_or(context_policy::CLAUDE_TTL_S),
+        ))
+    }
+
+    fn provider_family(&self) -> Option<&'static str> {
+        Some("anthropic")
+    }
+
+    fn review_backend_id(&self) -> Option<&'static str> {
+        Some("claude-code")
     }
 
     fn surface_and_billing(&self) -> (&'static str, &'static str) {
@@ -331,15 +368,12 @@ impl AdapterProtocol for AgyAdapter {
             emits_live_trace_spans: false,
             default_epoch_brief: false,
             native_tools_without_mcp: false,
+            supports_verifiable_subscription_handoff: false,
         }
     }
 
-    fn cache_ttl_s(&self) -> u64 {
-        context_policy::CODEX_TTL_S
-    }
-
-    fn price_model(&self) -> context_policy::Price {
-        context_policy::Price::CODEX
+    fn provider_family(&self) -> Option<&'static str> {
+        Some("google")
     }
 
     fn surface_and_billing(&self) -> (&'static str, &'static str) {
@@ -385,15 +419,20 @@ impl AdapterProtocol for LocalAdapter {
             emits_live_trace_spans: true,
             default_epoch_brief: true,
             native_tools_without_mcp: true,
+            supports_verifiable_subscription_handoff: false,
         }
     }
 
-    fn cache_ttl_s(&self) -> u64 {
-        context_policy::LOCAL_TTL_S
+    fn cache_ttl_s(&self) -> Option<u64> {
+        Some(context_policy::LOCAL_TTL_S)
     }
 
-    fn price_model(&self) -> context_policy::Price {
-        context_policy::Price::TOKENS
+    fn price_model(&self) -> Option<context_policy::Price> {
+        Some(context_policy::Price::TOKENS)
+    }
+
+    fn provider_family(&self) -> Option<&'static str> {
+        Some("local")
     }
 
     fn surface_and_billing(&self) -> (&'static str, &'static str) {
@@ -436,15 +475,8 @@ impl AdapterProtocol for AcpAdapter {
             emits_live_trace_spans: false,
             default_epoch_brief: false,
             native_tools_without_mcp: false,
+            supports_verifiable_subscription_handoff: false,
         }
-    }
-
-    fn cache_ttl_s(&self) -> u64 {
-        context_policy::CODEX_TTL_S
-    }
-
-    fn price_model(&self) -> context_policy::Price {
-        context_policy::Price::CODEX
     }
 
     fn surface_and_billing(&self) -> (&'static str, &'static str) {
@@ -495,15 +527,8 @@ impl AdapterProtocol for PlainAdapter {
             emits_live_trace_spans: false,
             default_epoch_brief: false,
             native_tools_without_mcp: false,
+            supports_verifiable_subscription_handoff: false,
         }
-    }
-
-    fn cache_ttl_s(&self) -> u64 {
-        context_policy::CODEX_TTL_S
-    }
-
-    fn price_model(&self) -> context_policy::Price {
-        context_policy::Price::CODEX
     }
 
     fn surface_and_billing(&self) -> (&'static str, &'static str) {
@@ -590,7 +615,21 @@ mod tests {
             assert!(seen_ids.insert(proto.id()), "duplicate adapter id {}", proto.id());
             assert_eq!(Adapter::from_name(proto.id()), Some(adapter));
             assert!(!proto.display_kind().is_empty());
-            assert!(proto.cache_ttl_s() > 0);
+            if let Some(ttl) = proto.cache_ttl_s() {
+                assert!(ttl > 0);
+            }
+            if proto.capabilities().supports_adaptive_compaction {
+                assert!(
+                    proto.cache_ttl_s().is_some(),
+                    "{} supports adaptive compaction without cache_ttl_s",
+                    proto.id()
+                );
+                assert!(
+                    proto.price_model().is_some(),
+                    "{} supports adaptive compaction without price_model",
+                    proto.id()
+                );
+            }
 
             let (surface, billing) = proto.surface_and_billing();
             assert!(!surface.is_empty());
@@ -643,5 +682,32 @@ mod tests {
         assert!(err.contains("Custom-plain"));
         assert!(err.contains("ask mode"));
         assert!(err.contains("@custom-plain!"));
+    }
+
+    #[test]
+    fn unmeasured_adapters_do_not_inherit_codex_ttl_or_price() {
+        for adapter in [Adapter::Agy, Adapter::Acp, Adapter::Plain] {
+            let proto = adapter.protocol();
+            assert_eq!(proto.cache_ttl_s(), None, "{} should not claim a cache TTL", proto.id());
+            assert_eq!(
+                proto.price_model(),
+                None,
+                "{} should not claim a price model",
+                proto.id()
+            );
+        }
+        for adapter in [Adapter::Codex, Adapter::Claude, Adapter::Local] {
+            let proto = adapter.protocol();
+            assert!(
+                proto.cache_ttl_s().is_some(),
+                "{} should report a cache TTL",
+                proto.id()
+            );
+            assert!(
+                proto.price_model().is_some(),
+                "{} should report a price model",
+                proto.id()
+            );
+        }
     }
 }

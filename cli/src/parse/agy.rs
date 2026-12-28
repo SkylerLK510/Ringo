@@ -52,11 +52,17 @@ impl Parser {
                             text: text.clone(),
                         });
                         notes.push(Note::Step(format!("{STARTED}{text}")));
-                        let reads = tool.starts_with("view") || tool.starts_with("read");
-                        if tool.contains("file") && !reads && !target.is_empty() {
-                            notes.push(Note::Touched(target.to_string()));
-                        } else if reads && !target.is_empty() {
-                            notes.push(Note::Read(target.to_string()));
+                        // only a path is a file: never a search, a URL or a command
+                        let path = ["Path", "TargetFile", "AbsolutePath"]
+                            .iter()
+                            .map(|k| s(params, k))
+                            .find(|v| !v.is_empty());
+                        if let Some(path) = path {
+                            match classify_tool(tool) {
+                                ToolKind::Write => notes.push(Note::Touched(path.to_string())),
+                                ToolKind::Read => notes.push(Note::Read(path.to_string())),
+                                ToolKind::Other => {}
+                            }
                         }
                     }
                     ("tool", "ERROR") => {
@@ -154,5 +160,53 @@ impl Parser {
             }
         }
         notes
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolKind {
+    Read,
+    Write,
+    Other,
+}
+
+fn classify_tool(tool: &str) -> ToolKind {
+    match tool {
+        "write_to_file"
+        | "write_file"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "edit_file"
+        | "create_file"
+        | "delete_file"
+        | "rename_file"
+        | "move_file" => ToolKind::Write,
+        _ if tool.starts_with("view") || tool.starts_with("read") => ToolKind::Read,
+        // listing or searching a folder reads no file whole
+        _ => ToolKind::Other,
+    }
+}
+
+#[cfg(test)]
+mod agy_tool_kind_tests {
+    use super::*;
+
+    #[test]
+    fn classify_tool_never_treats_read_or_unknown_file_tools_as_writes() {
+        for read_tool in ["view_file", "read_file", "view_file_outline", "view_code_item"] {
+            assert_eq!(classify_tool(read_tool), ToolKind::Read, "{read_tool}");
+        }
+        for write_tool in ["write_to_file", "replace_file_content", "edit_file", "delete_file"] {
+            assert_eq!(classify_tool(write_tool), ToolKind::Write, "{write_tool}");
+        }
+        for other in [
+            "custom_file_audit",
+            "search_files",
+            "list_files",
+            "grep_search",
+            "list_dir",
+        ] {
+            assert_eq!(classify_tool(other), ToolKind::Other, "{other}");
+        }
     }
 }

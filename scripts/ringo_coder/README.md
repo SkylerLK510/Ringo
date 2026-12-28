@@ -12,7 +12,7 @@ Ringo's `ollama` agent (the `local` adapter) defaults to `ringo-coder` (override
 ## 2. Export Compaction Trajectories
 ```bash
 python3 scripts/ringo_coder/export_traces.py \
-  --sessions-root ~/.ringo/sessions \
+  --sessions-root "${RINGO_RELEASE_HOME:-$HOME/.local/share/ringo}" \
   --out-dir ./data/ringo_compact
 ```
 Sessions with a failed Epistemic Completeness Check receipt (`ecc_passed: false`) are left out. That check only confirms each handoff brief matched the state ledger it came from; it is not a task pass/fail signal, so the export is unlabelled data, not a verified positive set. Build `tau_fail` (and trust `tau_compact`) only once sessions carry a real pass/fail result.

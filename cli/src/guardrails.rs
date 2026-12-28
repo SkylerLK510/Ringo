@@ -160,27 +160,27 @@ pub fn cross_family_backend<F>(author: Adapter, requested: &str, backend_availab
 where
     F: Fn(&str) -> bool,
 {
+    let author_family = author.protocol().provider_family()?;
     let req_lower = requested.to_ascii_lowercase();
-    let same_family = match author {
-        Adapter::Claude => req_lower.contains("claude"),
-        Adapter::Codex => req_lower.contains("codex") || req_lower.contains("openai"),
-        Adapter::Agy => req_lower.contains("agy") || req_lower.contains("gemini"),
-        Adapter::Local => req_lower.contains("local") || req_lower.contains("ollama"),
-        Adapter::Plain | Adapter::Acp => false,
+    let same_family = match author_family {
+        "anthropic" => req_lower.contains("claude") || req_lower.contains("anthropic"),
+        "openai" => req_lower.contains("codex") || req_lower.contains("openai"),
+        "google" => req_lower.contains("agy") || req_lower.contains("gemini") || req_lower.contains("google"),
+        "local" => req_lower.contains("local") || req_lower.contains("ollama"),
+        other => req_lower.contains(other),
     };
     if !same_family {
         return None;
     }
-    let candidates: &[&str] = match author {
-        Adapter::Claude => &["codex-chatgpt"],
-        Adapter::Codex => &["claude-code"],
-        Adapter::Agy => &["codex-chatgpt", "claude-code"],
-        Adapter::Local => &["codex-chatgpt", "claude-code"],
-        Adapter::Plain | Adapter::Acp => &[],
-    };
-    candidates
+    Adapter::ALL
         .iter()
-        .copied()
+        .filter_map(|&candidate| {
+            let proto = candidate.protocol();
+            if proto.provider_family() == Some(author_family) {
+                return None;
+            }
+            proto.review_backend_id()
+        })
         .find(|b| backend_available(b))
         .map(|alt| (alt, format!("cross-family review guardrail ({requested} -> {alt})")))
 }

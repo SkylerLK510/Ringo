@@ -88,26 +88,49 @@ def native_diagnostics(events, reason, exit_code=None):
     status = final.get('api_error_status')
     if type(status) is not int or not 100 <= status <= 599:
         status = None
+    structured_map = {
+        'model_not_found': 'model_unavailable',
+        'authentication_error': 'authentication_failed',
+        'authentication_failed': 'authentication_failed',
+        'invalid_api_key': 'authentication_failed',
+        'permission_error': 'permission_denied',
+        'rate_limit_error': 'rate_limited',
+        'rate_limit': 'rate_limited',
+    }
+    # The final result first, then the newest error. Events that are not marked as API errors count only for a run that
+    # did not end well, so an error it recovered from is not blamed.
+    failed = not finals or final.get('is_error') is True
+    codes = []
+    for event in (final, *reversed(events if failed else messages)):
+        message = event.get('message')
+        for error in (event.get('error'), message.get('error') if isinstance(message, dict) else None):
+            if isinstance(error, dict):  # `code` names the problem more exactly than `type`
+                codes += [error[key].lower() for key in ('code', 'type') if isinstance(error.get(key), str)]
+            elif isinstance(error, str):
+                codes.append(error.lower())
     category = None
-    if 'claude code' in text and 'does not support this model' in text:
-        category = 'native_cli_incompatible'
-    elif 'model_not_found' in text or 'issue with the selected model' in text:
-        category = 'model_unavailable'
-    elif any(marker in text for marker in ('authentication_error', 'authentication_failed',
-                                           'invalid_api_key', 'invalid bearer', 'not logged in')) or status == 401:
-        category = 'authentication_failed'
-    elif 'permission_error' in text or 'forbidden' in text or status == 403:
-        category = 'permission_denied'
-    elif 'rate_limit_error' in text or 'rate_limit' in text or status == 429:
-        category = 'rate_limited'
-    elif status == 404:
-        category = 'resource_unavailable'
-    elif 'connection error' in text or 'unable to connect' in text:
-        category = 'connection_failed'
-    elif status == 400:
-        category = 'invalid_request'
-    elif messages or final.get('is_error') is True:
-        category = 'unclassified_provider_error'
+    if not ('claude code' in text and 'does not support this model' in text):
+        category = next((structured_map[code] for code in codes if code in structured_map), None)
+    if category is None:
+        if 'claude code' in text and 'does not support this model' in text:
+            category = 'native_cli_incompatible'
+        elif 'model_not_found' in text or 'issue with the selected model' in text:
+            category = 'model_unavailable'
+        elif any(marker in text for marker in ('authentication_error', 'authentication_failed',
+                                               'invalid_api_key', 'invalid bearer', 'not logged in')) or status == 401:
+            category = 'authentication_failed'
+        elif 'permission_error' in text or 'forbidden' in text or status == 403:
+            category = 'permission_denied'
+        elif 'rate_limit_error' in text or 'rate_limit' in text or status == 429:
+            category = 'rate_limited'
+        elif status == 404:
+            category = 'resource_unavailable'
+        elif 'connection error' in text or 'unable to connect' in text:
+            category = 'connection_failed'
+        elif status == 400 or 'invalid_request_error' in codes:
+            category = 'invalid_request'
+        elif messages or final.get('is_error') is True:
+            category = 'unclassified_provider_error'
     subtype = final.get('subtype')
     if subtype not in ('success', 'error_during_execution', 'error_max_turns',
                        'error_max_budget_usd', 'error_max_structured_output_retries'):

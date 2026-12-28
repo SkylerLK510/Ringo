@@ -36,10 +36,11 @@ class InstallScriptTest(unittest.TestCase):
         self.feed, self.state, self.bin = root / "feed", root / "state", root / "bin"
         self.dest = self.state / "install" / COMMIT
         payload = root / "payload"
-        for folder in ("prompts", "plans", "local_worker", "src"):
+        for folder in ("prompts", "plans", "local_worker", "src", "scripts"):
             (payload / folder).mkdir(parents=True)
         (payload / "ringo").write_text(BINARY)
         (payload / "ringo.py").write_text("# runtime\n")
+        (payload / "scripts" / "bench_latency.py").write_text("# latency bench\n")
         (payload / "prompts" / "p.md").write_text("prompt\n")
         (payload / "src" / "backend.py").write_text("# bundled backend\n")
         (payload / ".ringo-commit").write_text(COMMIT + "\n")
@@ -275,6 +276,47 @@ cp "$FIXTURE_RELEASE/$7" "$9"
         self.assertIn("shadow", result.stderr)
         self.assertIn(str(shadow_bin), result.stderr)
         self.assertIn("export PATH=", result.stdout)
+
+
+    def test_rejects_archive_missing_src_or_bench_latency(self):
+        for omitted in ("src", "scripts/bench_latency.py"):
+            with self.subTest(omitted=omitted):
+                payload = self.root / f"incomplete-{omitted.replace('/', '_')}"
+                for folder in ("prompts", "plans", "local_worker", "src", "scripts"):
+                    if folder != omitted:
+                        (payload / folder).mkdir(parents=True)
+                (payload / "ringo").write_text(BINARY)
+                (payload / "ringo.py").write_text("# runtime\n")
+                if omitted != "scripts/bench_latency.py":
+                    (payload / "scripts" / "bench_latency.py").write_text("# bench\n")
+                if omitted != "src":
+                    (payload / "src" / "backend.py").write_text("# backend\n")
+                name = f"ringo-{TARGET}-bad.tar.gz"
+                with tarfile.open(self.feed / name, "w:gz") as archive:
+                    for path in sorted(payload.rglob("*")):
+                        archive.add(path, arcname=path.relative_to(payload).as_posix(), recursive=False)
+                digest = hashlib.sha256((self.feed / name).read_bytes()).hexdigest()
+                (self.feed / "manifest.json").write_text(json.dumps(
+                    {"tag": "latest", "commit": COMMIT, "assets": {TARGET: {"name": name, "sha256": digest}}}))
+                result = self.install()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("missing its binary or runtime files", result.stderr)
+
+    def test_unsupported_target_error_lists_available_targets(self):
+        (self.feed / "manifest.json").write_text(json.dumps({
+            "tag": "latest",
+            "commit": COMMIT,
+            "assets": {"aarch64-apple-darwin": {"name": "ringo.tar.gz", "sha256": "0" * 64}},
+        }))
+        if TARGET == "aarch64-apple-darwin":
+            (self.feed / "manifest.json").write_text(json.dumps({
+                "tag": "latest",
+                "commit": COMMIT,
+                "assets": {"x86_64-unknown-linux-gnu": {"name": "ringo.tar.gz", "sha256": "0" * 64}},
+            }))
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("available:", result.stderr)
 
 
 @unittest.skipUnless(TARGET and shutil.which("sh") and shutil.which("git"), "install_local.sh is for macOS and Linux")

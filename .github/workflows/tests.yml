@@ -19,16 +19,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install pinned Rust style tools
-        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+        run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: cli -> target
           prefix-key: rust-style-1.99.1
           save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
       - name: Check Rust formatting
-        run: cargo +1.99.1 fmt --manifest-path cli/Cargo.toml --all --check
+        run: cargo fmt --manifest-path cli/Cargo.toml --all --check
       - name: Lint all Rust targets
-        run: cargo +1.99.1 clippy --manifest-path cli/Cargo.toml --locked --all-targets --all-features -- -D warnings
+        run: cargo clippy --manifest-path cli/Cargo.toml --locked --all-targets --all-features -- -D warnings
 
   python-lint:
     runs-on: ubuntu-latest

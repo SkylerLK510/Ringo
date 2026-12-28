@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "runtime_files": [
+    "ringo.py",
+    "scripts/bench_latency.py"
+  ],
+  "runtime_dirs": [
+    "src",
+    "prompts",
+    "plans",
+    "local_worker",
+    "catalog"
+  ],
+  "required_files": [
+    "ringo.py",
+    "scripts/bench_latency.py"
+  ],
+  "required_dirs": [
+    "src",
+    "prompts",
+    "plans",
+    "local_worker"
+  ],
+  "targets": [
+    {
+      "os": "macos-latest",
+      "target": "aarch64-apple-darwin",
+      "ext": "tar.gz",
+      "bin": "ringo"
+    },
+    {
+      "os": "ubuntu-latest",
+      "target": "x86_64-unknown-linux-gnu",
+      "ext": "tar.gz",
+      "bin": "ringo"
+    },
+    {
+      "os": "windows-latest",
+      "target": "x86_64-pc-windows-msvc",
+      "ext": "zip",
+      "bin": "ringo.exe"
+    }
+  ]
+}
