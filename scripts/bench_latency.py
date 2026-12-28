@@ -18,7 +18,10 @@ import sys
 import time
 
 if __name__ == '__main__':
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+    root = Path(__file__).resolve().parents[1]
+    if (root / '.ringo-commit').is_file():
+        sys.dont_write_bytecode = True
+    sys.path.insert(0, str(root / 'src'))
 
 import latency
 import backends

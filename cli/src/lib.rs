@@ -9,6 +9,7 @@ mod background;
 pub mod base_prompt;
 pub mod billing;
 pub mod blackboard_lock;
+mod command_outputs;
 pub mod compaction_hooks;
 pub mod context_policy;
 mod conversation_record;
@@ -679,6 +680,8 @@ pub struct Job {
     record_bytes: Option<(u64, Option<u64>)>,
     /// Only an archive actually referenced in this turn's handoff can be read.
     archive: Option<PathBuf>,
+    /// `Session::record_outputs`: the file of earlier command output this turn's conversation was told of, readable too.
+    outputs: Option<PathBuf>,
     /// How many times the provider compacted this turn's root conversation in place (`Note::Compacted`).
     pub compactions: u32,
     /// Count of unrecognized vendor stream event types observed in this turn (`Note::UnknownEvent`).
@@ -1090,6 +1093,9 @@ pub struct Session {
     pub edit_tx_guard: bool,
     /// `RINGO_SELECT_RECORD`: a record that does not hold everything is picked (`record_select`), not cut by age.
     pub select_record: bool,
+    /// `RINGO_RECORD_OUTPUTS`: a fresh start of Claude or Codex also gets a file of what its own earlier commands printed
+    /// (`command_outputs`). Off by default.
+    pub record_outputs: bool,
     /// Number of zero-token Ringo handoff compactions performed in this session.
     pub compactions: u32,
     /// Cumulative context tokens shed across Ringo handoff compactions in this session.
@@ -1778,7 +1784,13 @@ pub fn release_home(exe: Option<&Path>, state: &Path, commit: &str) -> PathBuf {
 }
 
 fn release_runtime_home(exe: Option<&Path>, state: &Path, commit: &str) -> (PathBuf, &'static str) {
-    if let Some(dir) = exe.and_then(Path::parent).filter(|dir| dir.join("ringo.py").is_file()) {
+    // A hand-unpacked install can still have the previous release's runtime beside the replaced binary.
+    if let Some(dir) = exe.and_then(Path::parent).filter(|dir| dir.join("ringo.py").is_file())
+        && std::fs::read_to_string(dir.join(".ringo-commit")).map_or_else(
+            |err| err.kind() == std::io::ErrorKind::NotFound,
+            |id| id.trim() == commit,
+        )
+    {
         return (dir.to_path_buf(), "beside executable");
     }
     (state.join("install").join(commit), "installed runtime bundle")
@@ -2152,6 +2164,7 @@ impl Session {
             context_price: None,
             edit_tx_guard: env_flag("RINGO_EDIT_TX_GUARD"),
             select_record: env_flag("RINGO_SELECT_RECORD"),
+            record_outputs: env_flag("RINGO_RECORD_OUTPUTS"),
             compactions: 0,
             context_saved: 0,
             verify_gate,
@@ -4156,6 +4169,7 @@ impl Session {
             opening_resumed: None,
             record_bytes: None,
             archive: None,
+            outputs: None,
             wall_start: SystemTime::now(),
             wall_end: None,
             cli_version: None,
@@ -4634,6 +4648,10 @@ impl Session {
                 self.jobs[id - 1].push_log(note);
             }
             self.owner_words = None; // the handoff took them; a /compact has none
+            if resume.is_some() {
+                // a conversation that goes on may still go back to the file its start was told of
+                self.jobs[id - 1].outputs = self.outputs_told(agent, id);
+            }
             // the turns before a /restart that this agent had not heard, once, ahead of anything since
             if prompt.trim() != "/compact"
                 && let Some(before) = self.told.remove(&agent)
@@ -8053,7 +8071,12 @@ impl Session {
         };
         let writes = |w: &String| held && cage::is_temporary(Path::new(w)) || gate::reaches(&rules, "Edit", w);
         let types = |t: &gate::Typing| caged(t) || t.rule().is_some_and(|rule| rules.contains(&rule));
-        let reads = |r: &String| job.archive.as_deref() == Some(Path::new(r)) || gate::reaches(&rules, "Read", r);
+        let kept = |r: &String| {
+            [&job.archive, &job.outputs]
+                .iter()
+                .any(|f| f.as_deref() == Some(Path::new(r)))
+        };
+        let reads = |r: &String| kept(r) || gate::reaches(&rules, "Read", r);
         let all = p.wants.commands.iter().all(runs)
             && p.wants.typing.iter().all(types)
             && (held && !private || p.wants.reads.iter().all(reads))
@@ -8108,7 +8131,7 @@ impl Session {
         let rules = self.rules();
         let mut read = workbench::gate::opened(&rules);
         read.extend(self.named.iter().cloned());
-        read.extend(job.archive.iter().cloned());
+        read.extend(job.archive.iter().chain(&job.outputs).cloned());
         read.sort();
         read.dedup();
         workbench::cage::Access {
@@ -13667,6 +13690,132 @@ sleep 10 & wait $!"#;
         (text, fs::read_to_string(s.jobs[id - 1].dir.join("record.md")).unwrap())
     }
 
+    /// A turn of `agent` that ran `make report`, as its raw log has it.
+    fn printed(s: &mut Session, agent: Agent, output: &str) -> usize {
+        let id = ctx_turn(s, agent, Status::Done, 5);
+        let events = match agent.spec().adapter {
+            Adapter::Codex => vec![
+                serde_json::json!({"method": "turn/started", "params": {"threadId": "t", "turn": {}}}),
+                serde_json::json!({"method": "item/completed", "params": {"threadId": "t", "item": {
+                "type": "commandExecution", "command": "make report", "aggregatedOutput": output, "exitCode": 0}}}),
+            ],
+            _ => vec![
+                serde_json::json!({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "a", "name": "Bash", "input": {"command": "make report"}}]}}),
+                serde_json::json!({"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "a", "content": output}]}}),
+            ],
+        };
+        let log: String = events.iter().map(|e| format!("{e}\n")).collect();
+        fs::write(s.jobs[id - 1].dir.join("events.jsonl"), log).unwrap();
+        id
+    }
+
+    #[test]
+    fn a_fresh_start_is_told_where_its_own_earlier_command_output_is_only_when_asked_for() {
+        for name in ["claude", "codex"] {
+            let other = Agent::from_name(if name == "claude" { "codex" } else { "claude" }).unwrap();
+            let start = |on: bool| {
+                let (mut s, agent) = ctx_session(name, HANDOFF_AT + 1);
+                s.record_outputs = on;
+                printed(&mut s, agent, "42 rows late");
+                printed(&mut s, other, "another agent's rows");
+                let id = s.new_job(Kind::Agent { agent, write: false }, "go on").unwrap();
+                let mut resume = s.threads.get(&agent).cloned();
+                let (text, _, _) = s.handoff(id, agent, &mut resume, "go on").unwrap();
+                assert!(resume.is_none(), "it starts fresh");
+                (s, agent, id, text)
+            };
+            let (off, _, id, plain) = start(false);
+            assert!(!off.jobs[id - 1].dir.join("outputs.md").exists());
+            assert_eq!(off.jobs[id - 1].outputs, None);
+            assert!(!plain.contains("outputs.md") && !plain.contains("leaves out what the commands printed"));
+
+            let (mut s, agent, id, text) = start(true);
+            let file = s.jobs[id - 1].dir.join("outputs.md");
+            // the pointer is all that is added to the text
+            let at = |s: &Session, text: &str| text.replace(s.dir.to_str().unwrap(), "DIR");
+            assert_eq!(
+                at(&s, &text.replacen(&command_outputs::note(&file), "", 1)),
+                at(&off, &plain)
+            );
+            assert!(text.ends_with(&format!(
+                "{}The owner's new message:\ngo on",
+                command_outputs::note(&file)
+            )));
+            let kept = fs::read_to_string(&file).unwrap();
+            assert!(kept.contains("$ make report\n42 rows late\n"), "{kept}");
+            assert!(!kept.contains("another agent's rows"), "{kept}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            // that one file is opened to the turn, and to the turns that go on from it
+            let raw = s.jobs[1].dir.join("events.jsonl");
+            let read = s.access(id).read;
+            assert!(read.contains(&file) && !read.contains(&raw) && !read.contains(&s.jobs[id - 1].dir));
+            (s.jobs[id - 1].status, s.jobs[id - 1].elapsed) = (Status::Done, Some(Duration::from_secs(1)));
+            let next = s.new_job(Kind::Agent { agent, write: false }, "and now").unwrap();
+            assert_eq!(s.outputs_told(agent, next), Some(file.clone()));
+            assert_eq!(s.outputs_told(other, next), None);
+            // a fresh start that is taken back leaves the old conversation with the file it was told of
+            s.context.insert(agent, HANDOFF_AT + 1);
+            s.threads.insert(agent, "thread-2".into());
+            let mut resume = s.threads.get(&agent).cloned();
+            s.handoff(next, agent, &mut resume, "and now").unwrap();
+            assert_eq!(s.jobs[next - 1].outputs, Some(s.jobs[next - 1].dir.join("outputs.md")));
+            s.roll_back_turn(next, agent, None, None);
+            assert_eq!(s.threads.get(&agent).map(String::as_str), Some("thread-2"));
+            assert_eq!(s.jobs[next - 1].outputs, Some(file));
+        }
+    }
+
+    #[test]
+    fn earlier_command_output_that_cannot_be_kept_is_not_pointed_to() {
+        // nothing printed, and a file that cannot be written
+        for blocked in [false, true] {
+            let (mut s, agent) = ctx_session("claude", HANDOFF_AT + 1);
+            s.record_outputs = true;
+            printed(&mut s, agent, if blocked { "42 rows late" } else { "" });
+            let id = s.new_job(Kind::Agent { agent, write: false }, "go on").unwrap();
+            if blocked {
+                fs::create_dir(s.jobs[id - 1].dir.join("outputs.md")).unwrap();
+            }
+            let mut resume = s.threads.get(&agent).cloned();
+            let (text, _, _) = s.handoff(id, agent, &mut resume, "go on").unwrap();
+            assert!(resume.is_none() && !text.contains("outputs.md"), "{text}");
+            assert_eq!(s.jobs[id - 1].outputs, None);
+            let log = s.jobs[id - 1].log.iter().cloned().collect::<Vec<_>>().join("\n");
+            assert_eq!(log.contains("printed could not be kept"), blocked, "{log}");
+        }
+        // an agent in a container cannot open a file here
+        let (mut s, agent) = ctx_session("claude", HANDOFF_AT + 1);
+        s.record_outputs = true;
+        printed(&mut s, agent, "42 rows late");
+        s.workspace = Some(workspace::WorkspaceTarget {
+            name: "box".into(),
+            kind: workspace::TargetKind::Docker {
+                container: "ringo-no-such-container".into(),
+                path: "/w".into(),
+                user: None,
+                preview_url: None,
+            },
+            local_url: None,
+            notes: None,
+        });
+        assert!(ctx_next(&mut s, agent, "go on").0);
+        let job = s.jobs.last().unwrap();
+        assert!(job.outputs.is_none() && !job.dir.join("outputs.md").exists());
+        // a conversation that goes on already holds its output
+        let (mut s, agent) = ctx_session("claude", 1_000);
+        s.record_outputs = true;
+        printed(&mut s, agent, "42 rows late");
+        let (fresh, _) = ctx_next(&mut s, agent, "go on");
+        let job = s.jobs.last().unwrap();
+        assert!(!fresh && job.outputs.is_none() && !job.dir.join("outputs.md").exists());
+    }
+
     #[test]
     fn the_archive_index_names_the_lines_of_the_whole_record_of_a_real_handoff() {
         for (selecting, carried) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -14934,6 +15083,9 @@ mod release_home_tests {
         );
         std::fs::write(dir.join("ringo.py"), "").unwrap();
         assert_eq!(super::release_home(Some(&exe), &dir, "commit"), dir);
+        std::fs::write(dir.join(".ringo-commit"), "commit\n").unwrap();
+        assert_eq!(super::release_home(Some(&exe), &dir, "commit"), dir);
+        assert_eq!(super::release_home(Some(&exe), &dir, "new"), dir.join("install/new"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

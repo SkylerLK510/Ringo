@@ -4,6 +4,9 @@ from pathlib import Path
 import sys
 
 _ROOT = Path(__file__).resolve().parent
+if (_ROOT / '.ringo-commit').is_file():
+    # Other sessions verify the packaged runtime against the release manifest.
+    sys.dont_write_bytecode = True
 for _sub in (_ROOT / 'src', _ROOT / 'scripts'):
     _path = str(_sub)
     if _path not in sys.path:

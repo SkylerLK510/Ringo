@@ -759,14 +759,20 @@ In ask mode Codex's command and file approvals come to you as Claude's do. Ringo
 
 ### Ringo's own updates
 
-Ringo updates itself the way Claude Code does. When the shell opens, and then once an hour, it asks GitHub for the
-newest `main` in the background: one `git fetch` into Ringo's own copy of the history in its state folder
-(`install/repo.git`). It never uses your checkout for this. If there is a newer version, Ringo builds it at low
-priority into a folder of its own (`install/COMMIT`, with its prompts and pipelines). All versions share one build
-folder, and only one builds at a time, so only Ringo itself compiles again. The shell then says
-`Ringo updated to 1a2b3c4 (2 new changes) · /restart to apply`, and the hint by the input box says `update ready`.
-That line scrolls away and the hint gives way to others while a turn runs, so the head of the screen also says
-`↑ update ready · /restart` until you do.
+A prebuilt Ringo checks the published release at startup and every five minutes in the background.
+Source builds check at startup and hourly. Use `/update check` to check now. If a newer release is
+available for your platform, Ringo downloads the archive, checks its SHA-256 and stages the binary
+and runtime together under `install/COMMIT` in its state folder. The header says
+`↑ update ready · /restart`. From a separate terminal, `ringo update --ringo-only` installs the
+release without updating connected agents. Add `--check` to see the version and recent changes first.
+
+For official releases, Ringo uses `gh attestation verify` when GitHub CLI is on PATH. A missing proof or
+failed verification stops the update. Without `gh`, Ringo trusts the release host for the archive checksum
+and checks the commit comparison independently through GitHub. The manifest lists the last 128
+first-parent commits. For a matching prebuilt install, Ringo can recognize a forward update without
+cloning the repository. Otherwise it compares history using its
+own Git repository at `install/repo.git`. If no archive is published for the platform, it needs Git
+and Cargo to build the release from source. A failed download leaves the installed version in place.
 
 The update is put where the running `ringo` is when the shell ends or restarts. Until then the open shell, and the
 pipelines it starts, stay on its own version. `/restart` (once no job runs) starts the new version in the same
@@ -785,14 +791,9 @@ Ringo leaves some builds for you to update yourself:
 - one from a commit that is not on `main`;
 - one run with `RINGO_HOME` set.
 
-These are told as well, when `main` has changes they lack: `Ringo 1a2b3c4 is out (2 new changes). This build does not
-update itself (it was built with changes of its own): git pull in ~/Ringo, then cargo install --path cli there`. The
-head then says `↑ update available · /update`, and `/update` says the line again. A build with no commit is compared
-from where its checkout is, and a branch that already holds main's newest hears nothing. Until 2026-11-10 these
-builds were told nothing: on one machine the shell had been installed by hand from a checkout with changes of its
-own, and the newest version its updater had built was a week behind `main`.
-
-`RINGO_NO_UPDATE_CHECK=1` turns the check off. Updating needs git and cargo (a `cargo install` needed them already).
+If your build needs a manual update, the header says `↑ update available · /update`.
+Use `/update` to switch to the release, or rebuild from your checkout to keep your own changes.
+`RINGO_NO_UPDATE_CHECK=1` disables automatic checks.
 No model call is made, and the release gate still decides what the pipelines run (next section).
 
 ### The pipelines' release

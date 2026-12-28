@@ -378,7 +378,7 @@ fn is_sensitive_env_key(key: &str) -> bool {
         || upper == "AWS_SECRET_ACCESS_KEY"
 }
 
-fn strip_ansi_and_controls(s: &str) -> String {
+pub(crate) fn strip_ansi_and_controls(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -517,6 +517,7 @@ fn run_bounded_with(
     let out = child.stdout.take().map(read_bounded);
     let err = child.stderr.take().map(read_bounded);
     let deadline = Instant::now() + timeout;
+    let mut pause = Duration::from_millis(2);
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -524,7 +525,15 @@ fn run_bounded_with(
                 kill_process_tree(&mut child);
                 return Err(format!("timed out after {}s", timeout.as_secs()));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    kill_process_tree(&mut child);
+                    return Err(format!("timed out after {}s", timeout.as_secs()));
+                }
+                std::thread::sleep(pause.min(left));
+                pause = (pause * 2).min(Duration::from_millis(25));
+            }
             Err(e) => {
                 kill_process_tree(&mut child);
                 return Err(format!("could not wait for it: {e}"));

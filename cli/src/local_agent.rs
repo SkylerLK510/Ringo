@@ -1021,12 +1021,17 @@ struct ReadRestrictions {
 /// inside a quoted path does not end the clause.
 fn clause_after<'a>(prompt: &'a str, lower: &str, at: usize) -> &'a str {
     let after = &prompt[at..];
+    let mut quoted_tokens = PROMPT_PATH_TOKEN
+        .find_iter(after)
+        .filter(|token| token.as_str().starts_with(['`', '"', '\'']))
+        .peekable();
     PROMPT_CLAUSE_END
         .find_iter(&lower[at..])
         .find(|end| {
-            !PROMPT_PATH_TOKEN.find_iter(after).any(|token| {
-                token.start() < end.start() && end.start() < token.end() && token.as_str().starts_with(['`', '"', '\''])
-            })
+            while quoted_tokens.peek().is_some_and(|tok| tok.end() <= end.start()) {
+                quoted_tokens.next();
+            }
+            !quoted_tokens.peek().is_some_and(|tok| tok.start() < end.start())
         })
         .map_or(after, |end| &after[..end.start()])
 }
