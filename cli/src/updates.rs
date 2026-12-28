@@ -794,8 +794,9 @@ fn fetch_release_manifest(base_url: &str) -> Result<ReleaseManifest, String> {
         {
             // An unsigned manifest alone cannot authorize a forward step. Compare exact
             // commits independently, falling back to Git when offline or rate limited.
+            // Only the first page includes potentially large file patches.
             let url = format!(
-                "https://api.github.com/repos/{DEFAULT_RELEASE_REPO}/compare/{}...{}?per_page=1",
+                "https://api.github.com/repos/{DEFAULT_RELEASE_REPO}/compare/{}...{}?per_page=1&page=2",
                 ringo_cli::COMMIT,
                 manifest.commit
             );
@@ -1027,6 +1028,10 @@ fn bundle_files(root: &Path) -> std::io::Result<HashMap<String, String>> {
     Ok(files)
 }
 
+// Older feeds lack per-file hashes. Reuse only the last verified inventory
+// from this process, keyed by the archive digest, never a local receipt.
+static LAST_BUNDLE: std::sync::Mutex<Option<ReleaseAsset>> = std::sync::Mutex::new(None);
+
 fn cached_prebuilt(dir: &Path, asset: &ReleaseAsset) -> bool {
     asset.files.contains_key(bin_name())
         && dir.join("ringo.py").is_file()
@@ -1103,8 +1108,19 @@ fn stage_prebuilt(
         Ok(lock) => lock,
         Err(err) => return failed(format!("{} could not be locked: {err}", dir.display())),
     };
-    if cached_prebuilt(&dir, asset) {
-        return staged(asset.files.clone());
+    let legacy = if asset.files.is_empty() {
+        LAST_BUNDLE
+            .lock()
+            .ok()
+            .and_then(|last| last.as_ref().filter(|a| a.sha256 == asset.sha256).cloned())
+    } else {
+        None
+    };
+    let expected = legacy.as_ref().unwrap_or(asset);
+    if cached_prebuilt(&dir, expected)
+        && fs::read_to_string(dir.join(".ringo-commit")).is_ok_and(|id| id.trim() == manifest.commit)
+    {
+        return staged(expected.files.clone());
     }
     let request = ringo_cli::task::request_id();
     let scratch = match Scratch::new(install) {
@@ -1174,6 +1190,18 @@ fn stage_prebuilt(
     if dir.join(".git").exists() {
         return failed("the destination is a source checkout, refusing to replace it".into());
     }
+    if asset.files.is_empty() {
+        if let Ok(mut last) = LAST_BUNDLE.lock() {
+            *last = Some(ReleaseAsset {
+                files: files.clone(),
+                ..asset.clone()
+            });
+        }
+        // A different shell may already be running this verified version.
+        if bundle_files(&dir).is_ok_and(|actual| actual == files) {
+            return staged(files);
+        }
+    }
     // What is there is a damaged or older copy of this version: set it aside, and put it back if the new copy
     // cannot take its place, so a failed rename never leaves this version with no folder at all.
     let aside = dir.with_file_name(format!(
@@ -1221,7 +1249,9 @@ fn update_ringo_mode(
     manifest_for: impl FnOnce(&str) -> Result<ReleaseManifest, String>,
 ) -> Outcome {
     let (home, install) = (ringo_cli::ringo_home(), ringo_cli::state_root().join("install"));
-    if home.starts_with(&install) {
+    if home.starts_with(&install)
+        && let Ok(_lock) = ringo_cli::state_file::lock(&home)
+    {
         let _ = ringo_cli::state_file::replace(&home.join(".used"), b""); // this version is open: pruning leaves it (see prune)
     }
     if !explicit && std::env::var_os("RINGO_NO_UPDATE_CHECK").is_some() {
@@ -3259,6 +3289,16 @@ shift 5 && test "$*" = "--repo SkylerLK510/Ringo --signer-workflow SkylerLK510/R
         assert!(!fast_install.join("update.log").exists());
         assert!(!fast_install.join("repo.git").exists());
         let published = fetch_release_manifest(&base_url).unwrap();
+        let mut legacy = published.assets[target].clone();
+        legacy.files.clear();
+        let stage_legacy = || stage_prebuilt(&published, &legacy, &base_url, &fast_install, "");
+        assert!(matches!(stage_legacy(), Outcome::Staged(..)));
+        let held = archive.with_extension("held");
+        fs::rename(&archive, &held).unwrap();
+        assert!(matches!(stage_legacy(), Outcome::Staged(..)), "no second download");
+        fs::write(fast_install.join(new_commit).join("ringo.py"), "changed").unwrap();
+        assert!(matches!(stage_legacy(), Outcome::Failed(_)), "modified cache rejected");
+        fs::rename(held, &archive).unwrap();
         let mut unsigned = published.clone();
         unsigned.verified_history = false;
         assert_eq!(unsigned.prebuilt_distance(&previous, &managed, Some(target)), None);

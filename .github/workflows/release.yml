@@ -128,6 +128,9 @@ jobs:
                   installed = root / "bin" / bin_name
                   subprocess.run([installed, "release", "--help"], cwd=root, env=env, check=True)
 
+                  runtime_dir = root / "state" / "install" / os.environ["GITHUB_SHA"]
+                  assert not list(runtime_dir.rglob("*.pyc")), "Python changed the verified runtime"
+
                   # Check a simulated next release without Git or Cargo on PATH, without installing it.
                   manifest = json.loads((feed / "manifest.json").read_text())
                   manifest.update(tag="latest", first_parents=[manifest["commit"]], commit="a" * 40,

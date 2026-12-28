@@ -102,6 +102,16 @@ class InstallScriptTest(unittest.TestCase):
         self.assertIn("archive commit", result.stderr)
         self.assertEqual((self.bin / "ringo").read_text(), BINARY)
 
+    def test_source_worktree_needs_matching_runtime_but_no_archive_marker(self):
+        shutil.copytree(self.root / "payload", self.dest)
+        (self.dest / ".ringo-commit").unlink()
+        (self.dest / ".git").write_text("worktree marker")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.dest / ".git").exists())
+        (self.dest / "src" / "backend.py").write_text("changed")
+        self.assertNotEqual(self.install().returncode, 0)
+
     def test_a_damaged_bundle_is_replaced(self):
         self.assert_installed(self.install())
         (self.dest / "ringo").write_text("tampered\n")

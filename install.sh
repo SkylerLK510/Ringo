@@ -228,11 +228,13 @@ with tempfile.TemporaryDirectory(prefix="unpack-", dir=state) as tmp:
     runtime = [path.relative_to(bundle) for path in bundle.rglob("*")
                if path.is_file() and path.relative_to(bundle).as_posix() not in {"ringo", ".prebuilt.json"}]
 
-    def same_runtime(folder):
+    def same_runtime(folder, *, source=False):
+        # Only packaged runtimes carry the archive's commit marker.
+        paths = [p for p in runtime if not source or p != Path(".ringo-commit")]
         return not folder.is_symlink() and all(not (folder / parent).is_symlink()
-                   for path in runtime for parent in (path, *path.parents)) and all((folder / path).is_file()
+                   for path in paths for parent in (path, *path.parents)) and all((folder / path).is_file()
                    and (folder / path).read_bytes() == (bundle / path).read_bytes()
-                   for path in runtime)
+                   for path in paths)
 
     def whole(folder):
         # Compare cached content to the verified archive, not to the cache's own claims.
@@ -258,7 +260,7 @@ with tempfile.TemporaryDirectory(prefix="unpack-", dir=state) as tmp:
             pass  # installed before: the binary below is the same
         elif not dest.is_symlink() and (dest / ".git").exists():
             # a version Ringo built from source: kept only when its runtime is this bundle's
-            if not same_runtime(dest):
+            if not same_runtime(dest, source=True):
                 sys.exit(f"ringo install: existing runtime at {dest} differs from the verified bundle")
         else:
             # missing, damaged, or the binary alone (Ringo before #126 staged a release that way): replaced
