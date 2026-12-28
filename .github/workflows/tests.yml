@@ -167,6 +167,10 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         # gate_context replays large differential context fixtures at opt-level 1, so it runs beside the others.
         group: [context, rest]
+        exclude:
+          # gate_context.rs is `#![cfg(unix)]`; running it on Windows builds for ~3.5m only to execute 0 tests.
+          - os: windows-latest
+            group: context
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

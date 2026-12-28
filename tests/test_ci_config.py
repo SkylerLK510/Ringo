@@ -127,6 +127,8 @@ class CiConfigRegressionTest(unittest.TestCase):
         self.assertIn('scripts/run_python_tests.py', tests_yml)
         # Ensure we do not pass `--exclude gate_context` (which nextest treats as a package name).
         self.assertNotIn('--exclude gate_context', tests_yml)
+        # gate_context.rs is `#![cfg(unix)]`; skip the empty Windows matrix entry.
+        self.assertIn('os: windows-latest\n            group: context', tests_yml)
 
     def test_nextest_config_does_not_mask_flakes_with_retries(self):
         cfg = (ROOT / 'cli' / '.config' / 'nextest.toml').read_text(encoding='utf-8')
