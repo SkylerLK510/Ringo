@@ -129,7 +129,7 @@ class CiConfigRegressionTest(unittest.TestCase):
         self.assertNotIn('--exclude gate_context', tests_yml)
 
     def test_nextest_config_does_not_mask_flakes_with_retries(self):
-        cfg = (ROOT / '.config' / 'nextest.toml').read_text(encoding='utf-8')
+        cfg = (ROOT / 'cli' / '.config' / 'nextest.toml').read_text(encoding='utf-8')
         self.assertNotRegex(cfg, r'retries\s*=\s*[1-9]')
         self.assertIn('[profile.ci]', cfg)
 
