@@ -46,6 +46,19 @@ class BackendRuntimeTest(unittest.TestCase):
         self.assertEqual(result.pop('RINGO_TEST_MARKER'), 'keep')
         self.assertTrue(all(v is None for v in result.values()))
 
+    def test_a_call_that_bills_a_key_gets_that_one_and_never_falls_back_to_the_plan(self):
+        keys = {'ANTHROPIC_API_KEY': 'a', 'OPENAI_API_KEY': 'o', 'CODEX_API_KEY': 'c', 'ANTHROPIC_AUTH_TOKEN': 't'}
+        left = lambda env: {k: v for k, v in env.items() if k in keys}  # noqa: E731
+        with mock.patch.dict(os.environ, keys):
+            self.assertEqual(left(backends.child_env(True, api_key='ANTHROPIC_API_KEY')), {'ANTHROPIC_API_KEY': 'a'})
+            self.assertEqual(left(backends.child_env(True, api_key='CODEX_API_KEY')), {'CODEX_API_KEY': 'c'})
+            os.environ['CODEX_API_KEY'] = ' '
+            self.assertEqual(left(backends.child_env(True, api_key='CODEX_API_KEY')), {'CODEX_API_KEY': 'o'})
+            del os.environ['ANTHROPIC_API_KEY']
+            with self.assertRaises(backends.JudgeError) as caught:
+                backends.child_env(True, api_key='ANTHROPIC_API_KEY')
+            self.assertTrue(caught.exception.fatal)
+
     def test_timeout_stops_the_child(self):
         with self.assertRaises(subprocess.TimeoutExpired):
             backends.run_isolated([sys.executable, '-c', 'import time; time.sleep(10)'], '', 0.1)

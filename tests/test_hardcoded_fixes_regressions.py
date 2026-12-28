@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -54,7 +55,6 @@ class HarnessCatalogAndFloorTests(unittest.TestCase):
                     {
                         "schema_version": 1,
                         "units": {"codex_credits": 4000000, "claude_weighted_tokens": 40},
-                        "codex_default_model": "gpt-custom-1",
                         "codex_credits": {
                             "gpt-custom-1": {"input": 10, "cache_read": 1, "cache_write": 10, "output": 50}
                         },
@@ -97,6 +97,19 @@ class HarnessCatalogAndFloorTests(unittest.TestCase):
         self.assertEqual(harness.claude_id("x-١٢٣٤٥٦٧٨"), "x-١٢٣٤٥٦٧٨")
 
 
+    def test_the_catalog_the_defaults_and_the_rust_table_agree(self) -> None:
+        catalog = harness.load_model_catalog(ROOT / "catalog/models.json")
+        self.assertEqual(catalog["units"], harness._DEFAULT_WEIGHT_UNITS)
+        self.assertEqual(catalog["codex_credits"], harness._DEFAULT_CODEX_CREDITS)
+        self.assertEqual(catalog["claude_weights"], harness._DEFAULT_CLAUDE_WEIGHTS)
+        rust = (ROOT / "cli/src/rt/harness.rs").read_text(encoding="utf-8")
+        rows = {name: [int(n) for n in rates.split(",")]
+                for name, rates in re.findall(r'\("((?:gpt|claude)-[^"]+)", \[([0-9, ]+)\]\)', rust)}
+        self.assertEqual(rows, {name: [rates[key] for key in harness.WEIGHT_KEYS]
+                                for table in ("codex_credits", "claude_weights")
+                                for name, rates in catalog[table].items()})
+
+
 class VendorsRegistryTests(unittest.TestCase):
     def test_vendor_of_and_program_of_consistency(self) -> None:
         self.assertEqual(vendors.vendor_of("claude"), "claude")
@@ -105,6 +118,9 @@ class VendorsRegistryTests(unittest.TestCase):
         import shlex
         self.assertEqual(vendors.program_of("claude -p --model opus", shlex.split), "claude")
         self.assertEqual(vendors.program_of("codex exec", shlex.split), "codex")
+        for vendor in ("claude", "codex"):
+            self.assertEqual(vendors.vendor_of(f"{vendor}-api"), vendor)
+            self.assertEqual(vendors.program_of(f"{vendor}-api@some-model", shlex.split), vendor)
         self.assertIn("codex-chatgpt", vendors.OTHER_VENDOR["claude"])
         self.assertIn("claude", vendors.OTHER_VENDOR["codex"])
 
@@ -118,12 +134,12 @@ class CodexModelConfigTests(unittest.TestCase):
         args = turnrun_codex_bridge.arguments(model="gpt-custom-codex")
         self.assertIn('model="gpt-custom-codex"', args)
 
-    def test_allowed_codex_models_reads_catalog_and_env_override(self) -> None:
-        with mock.patch.dict(os.environ, {"RINGO_CODEX_MODEL": "gpt-custom-9"}):
-            reloaded = importlib.reload(turnrun_codex)
-            allowed = reloaded.allowed_codex_models()
-            self.assertIn("gpt-custom-9", allowed)
-            self.assertEqual(reloaded.DEFAULT_MODEL, "gpt-custom-9")
+    def test_the_codex_model_can_be_chosen_from_those_the_catalog_prices(self) -> None:
+        for model, accepted in (("gpt-6-sol", True), ("gpt-not-priced-9", False)):
+            with self.subTest(model=model), mock.patch.dict(os.environ, {"RINGO_CODEX_MODEL": model}):
+                reloaded = importlib.reload(turnrun_codex)
+                self.assertEqual(reloaded.DEFAULT_MODEL, model)
+                self.assertEqual(model in reloaded.allowed_codex_models(), accepted)
         importlib.reload(turnrun_codex)
 
 
@@ -139,6 +155,21 @@ class NativeDiagnosticsAndBridgeTests(unittest.TestCase):
         ]
         diag = turnrun_native.native_diagnostics(events, "")
         self.assertEqual(diag.get("provider_error_category"), "rate_limited")
+
+    def test_the_most_exact_error_wins(self) -> None:
+        def category(*events):
+            return turnrun_native.native_diagnostics(list(events), "")["provider_error_category"]
+
+        final = {"type": "result", "is_error": True, "result": "API Error"}
+        both = {"type": "invalid_request_error", "code": "model_not_found"}
+        self.assertEqual(category({**final, "error": both}), "model_unavailable")
+        self.assertEqual(category({**final, "error": {"type": "invalid_request_error"}}), "invalid_request")
+        self.assertEqual(category({"type": "error", "error": {"type": "rate_limit_error"}}, final), "rate_limited")
+        old = "Claude Code 1.0 does not support this model"
+        self.assertEqual(category({**final, "result": old, "error": {"type": "invalid_request_error"}}),
+                         "native_cli_incompatible")
+        recovered = {"type": "error", "error": {"type": "rate_limit_error"}}
+        self.assertIsNone(category(recovered, {"type": "result", "is_error": False, "result": "done"}))
 
     def test_specific_prose_beats_generic_http_status(self) -> None:
         events = [
@@ -182,33 +213,21 @@ class ResearchRoutingLedgerTests(unittest.TestCase):
         for ext in (".scala", ".ex", ".cs", ".dart", ".php", ".tf", ".proto", ".graphql", ".nix"):
             self.assertIn(ext, routing._CODE_EXTS, f"{ext} should be in routing._CODE_EXTS")
 
-    def test_ledger_state_root_precedence(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            rel_home = Path(tmp) / "rel"
-            xdg_home = Path(tmp) / "xdg"
-            with mock.patch.dict(
-                os.environ,
-                {"RINGO_RELEASE_HOME": str(rel_home), "XDG_DATA_HOME": str(xdg_home)},
-            ):
-                self.assertEqual(ledger.state_root(), rel_home)
-            with mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(xdg_home)}, clear=False):
-                os.environ.pop("RINGO_RELEASE_HOME", None)
-                self.assertEqual(ledger.state_root(), xdg_home / "ringo")
+    def test_every_part_of_ringo_uses_the_same_state_folder(self) -> None:
+        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": "/elsewhere", "LOCALAPPDATA": "/elsewhere"}):
+            os.environ.pop("RINGO_RELEASE_HOME", None)
+            self.assertEqual(ledger.state_root(), Path.home() / ".local/share/ringo")
+            os.environ["RINGO_RELEASE_HOME"] = "/chosen"
+            self.assertEqual(ledger.state_root(), Path("/chosen"))
+        for script in ("install.sh", "scripts/install_local.sh"):
+            self.assertIn('STATE="${RINGO_RELEASE_HOME:-$HOME/.local/share/ringo}"', (ROOT / script).read_text())
 
 
 class LocalWorkerAdapterTests(unittest.TestCase):
-    def test_build_adapter_refuses_uncertified_ollama_and_accepts_certified(self) -> None:
-        cfg = _sample_lw_config()
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("RINGO_LOCAL_WORKER_CERTIFIED", None)
-            with self.assertRaises(lw_adapters.InferenceUnavailable):
-                lw_adapters.build_adapter(cfg)
-            adapter = lw_adapters.build_adapter(cfg, certified=True)
-            self.assertIsInstance(adapter, lw_adapters.OllamaHttpAdapter)
-
+    def test_no_setting_certifies_a_local_runtime(self) -> None:
         with mock.patch.dict(os.environ, {"RINGO_LOCAL_WORKER_CERTIFIED": "1"}):
-            adapter2 = lw_adapters.build_adapter(cfg)
-            self.assertIsInstance(adapter2, lw_adapters.OllamaHttpAdapter)
+            with self.assertRaises(lw_adapters.InferenceUnavailable):
+                lw_adapters.build_adapter(_sample_lw_config())
 
     def test_ollama_http_adapter_clamps_timeout_to_stop_deadline(self) -> None:
         cfg = _sample_lw_config(options={"read_timeout_s": 120.0})

@@ -24,7 +24,7 @@ SETTINGS = {'disableAllHooks': True, 'enabledPlugins': {}, 'forceLoginMethod': '
             'permissions': {'allow': ['mcp__trial__worker']}}
 
 
-MCP_TOOL_TIMEOUT_S = int(os.environ.get('RINGO_MCP_TOOL_TIMEOUT_S', '300'))
+MCP_TOOL_TIMEOUT_S = int(os.environ.get('RINGO_MCP_TOOL_TIMEOUT_S') or 300)
 RPC_WAIT_GRACE_S = 15
 MCP_RPC_TIMEOUT_S = MCP_TOOL_TIMEOUT_S + RPC_WAIT_GRACE_S
 

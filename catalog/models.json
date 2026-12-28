@@ -4,8 +4,6 @@
     "codex_credits": 4000000,
     "claude_weighted_tokens": 40
   },
-  "codex_default_model": "gpt-6-luna",
-  "claude_replay_model": "claude-sonnet-4-6",
   "codex_credits": {
     "gpt-6.3-astra": {"input": 800, "cache_read": 40, "cache_write": 800, "output": 4000},
     "gpt-6.2-astra": {"input": 800, "cache_read": 40, "cache_write": 800, "output": 4000},
@@ -37,11 +35,6 @@
     "claude-opus-4-5": {"input": 40, "cache_read": 4, "cache_write": 80, "output": 200},
     "claude-sonnet-4-5": {"input": 40, "cache_read": 4, "cache_write": 80, "output": 200},
     "claude-haiku-4-5": {"input": 40, "cache_read": 4, "cache_write": 80, "output": 200}
-  },
-  "models": {
-    "codex": {"read_permille": 50, "write_permille": 1000, "base_kept_percent": 0},
-    "claude": {"read_permille": 50, "write_permille": 2000, "base_kept_percent": 70},
-    "local": {"read_permille": 1000, "write_permille": 1000, "base_kept_percent": 0}
   },
   "evalplus_rates": {
     "input": 50,

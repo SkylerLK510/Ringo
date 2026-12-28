@@ -233,7 +233,7 @@ def run_canary(
     fail_on_untested: bool = False,
 ) -> dict:
     tested_map = parse_tested_versions(updates_rs)
-    selected = agents or ["claude", "codex", "agy"]
+    selected = agents or list(AGENTS)
     results = []
     for agent in selected:
         results.append(
@@ -264,7 +264,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Treat untested vendor CLI versions as hard failures (exit 1).",
     )
-    parser.add_argument("--agent", action="append", choices=["claude", "codex", "agy"], help="Filter agents.")
+    parser.add_argument("--agent", action="append", choices=AGENTS, help="Filter agents.")
     args = parser.parse_args(argv)
 
     report = run_canary(

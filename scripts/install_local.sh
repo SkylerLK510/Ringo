@@ -19,7 +19,7 @@ EOF
 
 REF="HEAD"
 INSTALL_DIR="${RINGO_INSTALL_DIR:-}"
-STATE="${RINGO_RELEASE_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/ringo}"
+STATE="${RINGO_RELEASE_HOME:-$HOME/.local/share/ringo}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -137,6 +137,8 @@ rt = (
     else {
         "runtime_files": ["ringo.py", "scripts/bench_latency.py"],
         "runtime_dirs": ["src", "prompts", "plans", "local_worker"],
+        "required_files": ["ringo.py"],
+        "required_dirs": [],
     }
 )
 manifest_paths = [*rt["runtime_files"], *(f"{d}/" for d in rt["runtime_dirs"])]
@@ -159,6 +161,10 @@ with tempfile.TemporaryDirectory(prefix="local-stage-", dir=install_root) as tmp
         dst = bundle / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src / rel, dst)
+    missing = [f for f in rt["required_files"] if not (bundle / f).is_file()]
+    missing += [d for d in rt["required_dirs"] if not (bundle / d).is_dir()]
+    if missing:
+        sys.exit(f"install_local.sh: this commit is missing runtime files: {', '.join(missing)}")
     # Cargo drops its target lock before returning. Hold an installer lock through the
     # copy so concurrent installs can share dependency builds without swapping binaries.
     target.mkdir(parents=True, exist_ok=True)

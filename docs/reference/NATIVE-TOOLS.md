@@ -331,6 +331,7 @@ Not covered:
 | `term COMMAND`, `press [@N] KEY...` | The same in a real terminal, with any key |
 | `run! COMMAND`, `start! COMMAND`, `term! COMMAND` | The same outside [Ringo's sandbox](#ringos-sandbox), once you say yes |
 | `run --secret NAME: COMMAND` | [One command with a secret](#a-command-with-a-secret) that you type and the agent never sees |
+| `schedule WHEN TEXT` | Suggests a [schedule](../guides/USER-GUIDE.md#secrets-and-schedules) (`in 20m`, `at 18:00`, `every 2h`), which exists once you say yes. The only step of its call |
 | `agent TASK`, `agent! TASK`, `agent @NAME TASK`, `agent @N TASK` | [Helpers](#helpers), not with `additive` |
 | `more` | Prints the steps that the short description leaves out |
 

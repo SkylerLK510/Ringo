@@ -118,6 +118,20 @@ pub(crate) fn closest_match<'a>(typed: &str, candidates: &[&'a str], max_dist: u
         .map(|(c, _)| c)
 }
 
+/// Runs a program in this one's place, on its stdin and stdout.
+fn become_program(mut cmd: std::process::Command) -> std::io::Result<ExitCode> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(cmd.exec())
+    }
+    #[cfg(not(unix))]
+    {
+        let code = cmd.status()?.code().unwrap_or(1);
+        Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     // Shell agents can request bounded reviews/designs; pipeline models cannot launch more pipelines.
@@ -131,7 +145,7 @@ fn main() -> ExitCode {
         || command == Some("tools")
         || command == Some("do")
         || (std::env::var_os("RINGO_PIPELINE_CHILD").is_none()
-            && matches!(command, Some("review" | "design" | "check" | "wait")));
+            && matches!(command, Some("review" | "design" | "check" | "wait" | "mcp-start")));
     if std::env::var_os("RINGO_CHILD").is_some() && !allowed {
         eprintln!(
             "ringo: refusing recursive execution (RINGO_CHILD); shell agents may use review, design, check or wait"
@@ -200,7 +214,7 @@ fn main() -> ExitCode {
                 let (repo, _) = task_binding(&std::env::current_dir().unwrap_or_default());
                 ringo_cli::mcp_list::handle(&state, &repo, &paused, &[], &words)
             } else {
-                ringo_cli::billing::handle(&state, &words)
+                ringo_cli::billing::handle(&state, std::path::Path::new("claude"), &words)
             };
             match said {
                 Ok(text) => {
@@ -240,6 +254,24 @@ fn main() -> ExitCode {
                 Err(why) => {
                     eprintln!("compaction-hook: {why}");
                     ExitCode::FAILURE // not 2, which would block the agent
+                }
+            }
+        }
+        // `ringo mcp-start STATE NAME`: becomes one of the owner's MCP servers, once it has the secrets of it; an agent's
+        // program runs it, not a person
+        Some("mcp-start") => {
+            let [_, state, name] = args.as_slice() else {
+                eprintln!("usage: ringo mcp-start STATE NAME");
+                return ExitCode::from(2);
+            };
+            let paused = connect::AccessConfig::load().paused_keywords();
+            let started = ringo_cli::mcp_list::start(std::path::Path::new(state), &paused, &name.to_string_lossy())
+                .and_then(|cmd| become_program(cmd).map_err(|e| format!("it did not start: {e}")));
+            match started {
+                Ok(code) => code,
+                Err(why) => {
+                    eprintln!("ringo mcp-start: {why}");
+                    ExitCode::FAILURE
                 }
             }
         }

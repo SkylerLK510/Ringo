@@ -31,6 +31,7 @@ import harness
 import ledger
 import pipelines
 import routing
+import vendors as _vendors
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = 'ringo.check/2'
@@ -38,8 +39,6 @@ CHECKS_FILE = Path('.ringo') / 'checks.json'
 CHECK_TIMEOUT_S = 900
 TAIL = 4000  # characters of each check's output kept in the receipt; the whole output stays in the run folder
 EXIT = {'done': 0, 'not_done': 1, 'needs_attention': 1, 'unverified': 1, 'blocked': 2}
-import vendors as _vendors
-
 VENDORS = _vendors.VENDORS
 CONTEXT_MODES = ('auto', 'full', 'windowed', 'compact', 'structured')
 OTHER_VENDOR = _vendors.OTHER_VENDOR
@@ -212,8 +211,13 @@ def resolve_context_mode(cli_mode=None, env=None):
     return resolve_context_mode_detail(cli_mode, env)[0]
 
 
-def run_review(repo, base, head, reviewer, folder, timeout, max_cost, context_mode=None):
-    """Run Ringo's review pipeline as its own process; return the review part of the receipt."""
+# The variable that each backend that bills an API key takes it from.
+KEY_VARIABLE = {'claude-api': 'ANTHROPIC_API_KEY', 'codex-api': 'CODEX_API_KEY'}
+
+
+def run_review(repo, base, head, reviewer, folder, timeout, max_cost, context_mode=None, key=None):
+    """Run Ringo's review pipeline as its own process; return the review part of the receipt. key: the API key the
+    reviewer bills, given to this process alone."""
     trace, out = folder / 'review', folder / 'review.md'
     mode, reason = resolve_context_mode_detail(context_mode)
     argv = [sys.executable, str(ROOT / 'ringo.py'), 'review', '--repo', str(repo), '--base', base, '--head', head,
@@ -223,14 +227,15 @@ def run_review(repo, base, head, reviewer, folder, timeout, max_cost, context_mo
         argv += ['--timeout', str(timeout)]
     if max_cost is not None:
         argv += ['--max-cost', str(max_cost), '--unpriced-call-usd', '0']
-    proc = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    env = {**os.environ, KEY_VARIABLE[reviewer.split('@', 1)[0]]: key} if key else None
+    proc = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env)
     (folder / 'review.stderr').write_text(proc.stderr, encoding='utf-8')
     try:
         state = json.loads((trace / 'state.json').read_text(encoding='utf-8'))
     except (OSError, ValueError):
         state = {}
     usage = {'calls': state.get('calls'), 'cost_usd': state.get('cost_usd'),
-             'unpriced_calls': state.get('unpriced_calls'),
+             'unpriced_calls': state.get('unpriced_calls'), 'untokened_calls': state.get('untokened_calls'),
              'tokens': {k: state.get(k) for k in ('input', 'cache_read', 'cache_write', 'output')}}
     review = {'reviewer': reviewer, 'exit_code': proc.returncode, 'status': state.get('status') or 'failed',
               'trace': str(trace), 'usage': usage, 'context_mode': mode,
@@ -323,6 +328,9 @@ def main(argv=None):
                         help='optional author turn cost in USD (or RINGO_AUTHOR_COST_USD); distinct from reviewer cost')
     parser.add_argument('--reviewer', help='the review backend (default: an installed one from another vendor than '
                                            'the author); any `ringo review --backend` form')
+    parser.add_argument('--reviewer-key-stdin', action='store_true',
+                        help='read the API key of a claude-api or codex-api reviewer from stdin: the checks, which are '
+                             'the project\'s own commands, never get it')
     parser.add_argument('--no-review', action='store_true', help='run the checks only: no model call')
     parser.add_argument('--trust-checks', action='store_true',
                         help=f'run {CHECKS_FILE} even though it is new or changed in this change (the owner\'s call '
@@ -415,6 +423,13 @@ def main(argv=None):
                 author_cost_usd = parsed_cost
         except ValueError:
             pass
+    key = None
+    if args.reviewer_key_stdin:
+        if (args.reviewer or '').split('@', 1)[0] not in KEY_VARIABLE:
+            return blocked('--reviewer-key-stdin needs --reviewer claude-api or codex-api', folder=folder)
+        key = sys.stdin.readline(4096).strip()
+        if not key:
+            return blocked('no API key came on stdin', folder=folder)
     review_wanted = not args.no_review
     reviewer, why = (args.reviewer, 'chosen with --reviewer') if args.reviewer else (None, None)
     if review_wanted and not reviewer:
@@ -493,7 +508,8 @@ def main(argv=None):
 
     review = None
     if review_wanted and (all(c['passed'] for c in results) or args.review_on_fail):
-        review = run_review(repo, base, head, reviewer, folder, args.timeout, args.max_cost, args.context_mode)
+        review = run_review(repo, base, head, reviewer, folder, args.timeout, args.max_cost, args.context_mode,
+                            **({'key': key} if key else {}))
     elif review_wanted:
         review = {'reviewer': reviewer, 'status': 'skipped', 'reason': 'a check failed (pass --review-on-fail)',
                   'findings': []}
@@ -504,9 +520,12 @@ def main(argv=None):
     else:
         verdict, reason = decide(results, review, review_wanted)
     usage = (review or {}).get('usage') or {}
+    # a review that left no record may have made a call: its counts are null, and zero only when none was started
+    count = (lambda name: usage.get(name)) if usage else (lambda name: 0)
     receipt.update(verdict=verdict, reason=reason,
-                   cost={'model_calls': usage.get('calls') or 0, 'cost_usd': usage.get('cost_usd'),
-                         'unpriced_calls': usage.get('unpriced_calls') or 0, 'tokens': usage.get('tokens'),
+                   cost={'model_calls': count('calls'), 'cost_usd': usage.get('cost_usd'),
+                         'unpriced_calls': count('unpriced_calls'), 'untokened_calls': count('untokened_calls'),
+                         'tokens': usage.get('tokens'),
                          'check_seconds': round(sum(c['seconds'] for c in results), 3)})
     receipt['finished'] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
     if args.demo:

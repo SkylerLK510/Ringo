@@ -20,8 +20,11 @@ MODEL = DEFAULT_MODEL
 
 
 def allowed_codex_models():
+    """The models the catalog has rates for: a run on any other could not be priced."""
     import harness
-    return frozenset(harness.CODEX_CREDITS) | {MODEL}
+    return frozenset(harness.CODEX_CREDITS)
+
+
 PROCESS_SOURCES = ('turnrun_codex.py', 'turnrun_codex_bridge.py', 'turnrun_native.py',
                    'turnrun_native_bridge.py', 'turnrun_broker.py', 'turnrun_isolation.py')
 

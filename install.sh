@@ -3,7 +3,7 @@ set -eu
 
 REPO="${RINGO_RELEASE_REPO:-SkylerLK510/Ringo}"
 TAG="${RINGO_RELEASE_TAG:-latest}"
-STATE="${RINGO_RELEASE_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/ringo}"
+STATE="${RINGO_RELEASE_HOME:-$HOME/.local/share/ringo}"
 
 if [ -n "${RINGO_INSTALL_DIR:-}" ]; then
   INSTALL_DIR="$RINGO_INSTALL_DIR"

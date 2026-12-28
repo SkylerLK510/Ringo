@@ -70,7 +70,7 @@ fn stale_request_id_cannot_answer_newer_question_3_1() {
         input: serde_json::json!({"command": "echo hi"}),
         what: "echo hi".into(),
         rule: "Bash(echo:*)".into(),
-        ..Default::default()
+        ..Permission::default()
     });
     assert!(s.decide(id, "req-1", Decision::Once).is_err());
     assert_eq!(s.waiting(), 1, "stale id must leave newer question waiting");
@@ -159,7 +159,11 @@ fn secret_value_never_appears_in_output_state_files_or_argv_5_1() {
 
     // Stand-in `security` tool and missing `op` binary (5.2).
     let fake_sec = root.join("security");
-    fs::write(&fake_sec, "#!/bin/sh\necho 'keychain-secret-42'\n").unwrap();
+    fs::write(
+        &fake_sec,
+        "#!/bin/sh\n[ \"$6\" = -g ] || exit 9\necho 'password: \"keychain-secret-42\"' >&2\n",
+    )
+    .unwrap();
     fs::set_permissions(&fake_sec, fs::Permissions::from_mode(0o755)).unwrap();
     let kc = resolve_ref_with(
         &SecretRef::Keychain {
@@ -236,6 +240,7 @@ fn secret_refused_in_read_mode_and_full_mode_still_prompts_and_logs_without_valu
         what: p.said(),
         rule: String::new(),
         wants: Box::new(p),
+        ..Permission::default()
     });
     // Regular Decision::Once / Decision::Session must not bypass the hidden box.
     assert!(s.decide(id, "sec-1", Decision::Once).is_err());
@@ -261,6 +266,7 @@ fn secret_refused_in_read_mode_and_full_mode_still_prompts_and_logs_without_valu
         what: "multi".into(),
         rule: String::new(),
         wants: Box::new(workbench::gate::wants(&multi, &repo, None)),
+        ..Permission::default()
     });
     assert!(
         s.decide_secret(

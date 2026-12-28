@@ -279,7 +279,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Execute live 1-turn probes against installed signed-in CLIs (uses plan quota).",
     )
-    parser.add_argument("--agent", action="append", choices=["claude", "codex", "agy"], help="Filter agents.")
+    parser.add_argument("--agent", action="append", choices=AGENTS, help="Filter agents.")
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     parser.add_argument("--ringo", help="The ringo binary whose parser checks each stream (default: a local build or PATH).")
     parser.add_argument(
@@ -290,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     ringo = None if args.no_parse else find_ringo(args.ringo)
 
-    agents = args.agent or ["claude", "codex", "agy"]
+    agents = args.agent or list(AGENTS)
     plan = probe_plan(agents)
     if not args.live:
         payload = {"mode": "dry_run", "model_calls": 0, "ringo": ringo, "probes": plan}

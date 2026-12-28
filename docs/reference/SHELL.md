@@ -69,6 +69,11 @@ Codex, `OPENAI_API_KEY` or `CODEX_API_KEY`) before you start Ringo. Then `/billi
 `/billing claude api 5 yes` does it: Claude's turns bill the key, up to 5 dollars a day. Codex's limit is in tokens, because
 Codex does not say what a turn costs. `/billing claude plan` goes back. The choice holds in every shell and project.
 
+- The key can stay in a password manager: `/billing claude api 5 from op://VAULT/ITEM/FIELD` (1Password's `op`) or `from
+  keychain:SERVICE/ACCOUNT` (macOS). Ringo keeps the reference and reads the key again for each turn, and the shell waits up
+  to 30 seconds for you to unlock it. When it cannot be read the turn does not start.
+- `/billing claude api 5 from login` bills the Claude Console login that Claude Code has (`claude auth login --console`).
+  Without that choice such a login is turned away, because its turns bill API credits.
 - Ringo keeps the choice, the limit and the day's total in its state folder, and never the key. A line with a key in it is
   not sent, and not kept in the history of what you typed.
 - An agent of your own made from a billed one (`/agent add`) bills the key too.
@@ -87,10 +92,15 @@ Codex does not say what a turn costs. `/billing claude plan` goes back. The choi
   agents cannot ask it or hand it a task. A turn that should bill the key and says that it uses the plan fails.
 - What uses an agent that bills a key bills it too, within the limit: your schedules, automatic retries, revisions after a
   review, `/discuss`, and the helpers of its own turns.
-- `ringo check` and reviews with their usual backends stay on the plan. A review backend you name yourself as `codex`,
-  `codex:COMMAND` or `claude:COMMAND` uses a key in your environment, as it did without `/billing`, and is not counted
-  here. A schedule that runs with Ringo closed does not have the variable, so an agent that bills a key does not start
-  there.
+- The shell's reviews, and the review of `/check auto review`, bill the key when their reviewer is Claude or Codex and you
+  chose a key for it. They count toward the limit, and at the limit there is no review. The project's own tests never get the
+  key. A Console login cannot be used for a review, so there is none by Claude then.
+- `/ask`, `/design`, `/research` and `/work` stay on the plan. With the `claude` backend, these and a review look first at
+  how Claude Code is signed in, and do not start when it is the Console, or when it does not say. `/work` takes its models
+  from its spec, which is not looked at. A `ringo check` or `ringo review` that you start outside the shell is on the plan
+  too. A review backend you name yourself as `codex`, `codex:COMMAND` or `claude:COMMAND` uses a key in your environment, as
+  it did without `/billing`, and is not counted here.
+- With Ringo closed, a schedule does not start an agent that bills a key.
 - A `billing.json` that cannot be read is not taken for the plan: Claude and Codex turns do not start, and `/billing` says
   which file to fix or remove.
 - The footer shows `API`, and `/usage` counts those tokens apart.
@@ -482,12 +492,14 @@ another folder says which folder it belongs to and does not change folder. `resu
 | `/separate`, `/together` | `/separate`: each agent keeps a conversation of its own, and nothing of one is told to another. `/together` (the default): one conversation again. Either way the agents work in the folder at the same time, one turn each. Text after either is sent as a line of its own once it has switched (`/separate @codex write the README`); any other command that takes nothing refuses text after it rather than drop it. The head says `separate` while it is on |
 | `/mode ask\|auto\|read\|full`, `/auto`, Shift-Tab | how far every agent may act without asking (see [Modes and permissions](#modes-and-permissions)); `/auto` turns auto on (typed with auto on, it says so: a toggle would turn it off unseen), Shift-Tab cycles ask, auto, read. Remembered for next time, except `full`, which is typed each time |
 | `/tier quick\|standard\|deep\|ultra` | how hard agents think (see [Tiers](#tiers)); for this session only |
-| `/discuss TOPIC`, `/discuss`, `/discuss @A @B TOPIC` | the agents talk it over among themselves, one at a time, while you read (see [The agents' talk](#the-agents-talk)); alone, the last turn |
+| `/discuss TOPIC`, `/discuss`, `/discuss stop`, `/discuss @A @B TOPIC` | the agents talk it over among themselves, one at a time, while you read (see [The agents' talk](#the-agents-talk)); alone, the last turn or resume a paused talk after restart; `stop` ends a paused talk |
+| `/plan [TEXT\|edit\|build [@AGENT]\|drop]` | read-only planning stored in Ringo's state (task-scoped when a task is selected), with question cards for choices; `/plan` shows the plan and its state, `/plan edit` opens it in `$VISUAL`/`$EDITOR`, `/plan build [@AGENT]` approves the exact displayed digest (never raising mode) and builds it (`ringo check` decides done; one approved before asks first), and `/plan drop` puts it away |
+| `/fork N [edit]` | fork the conversation into a new sibling session through turn `N` (`edit`: stop before `N` and put turn `N`'s message in the input), keeping the first conversation intact for `ringo --resume`. Files are not rolled back (`/undo` goes back in files); session approvals, plan approvals, active talks and queued lines do not come along. A plan comes along as a draft; a task's plan is shared by every shell that selects the task |
 | `/agent`, `/agent add NAME FILE [codex] [skills]`, `/agent remove NAME` | your own agents (see [Agents of your own](#agents-of-your-own)): a file of standing instructions makes Claude or Codex a specialist under its own name, talked to as `@NAME` |
 | `/model`, `/model NAME`, `/model AGENT NAME` | which model each agent's turns run on (see [Models](#models)): alone, who runs on what and the models your Codex plan offers; with a space after it, a list to pick from; with a name, that model for the agent it belongs to, from its next turn and remembered (`/model AGENT default`: its own again) |
 | `/usage` | this session's tokens by agent, the last 24 hours and 7 days from `usage.jsonl`, and each plan's limits as Claude and Codex report them (no model call). Tokens billed to an API key stay apart from the plan's |
-| `/mcp`, `/mcp add NAME [--env VARIABLE] COMMAND...`, `/mcp add NAME URL`, `/mcp remove NAME`, `/mcp on\|off NAME [@agent]` | one list of MCP servers for every agent (see Connectors under [Modes and permissions](#modes-and-permissions)); `ringo mcp` is the same |
-| `/billing`, `/billing AGENT api LIMIT [yes]`, `/billing AGENT plan` | what each agent bills: your plan, or [an API key](#an-api-key-in-place-of-a-plan) you chose for it; `ringo billing` is the same |
+| `/mcp`, `/mcp add NAME [--env VARIABLE[=REFERENCE]] COMMAND...`, `/mcp add NAME URL`, `/mcp remove NAME`, `/mcp on\|off NAME [@agent]` | one list of MCP servers for every agent (see Connectors under [Modes and permissions](#modes-and-permissions)); `ringo mcp` is the same |
+| `/billing`, `/billing AGENT api LIMIT [from REFERENCE] [yes]`, `/billing AGENT plan` | what each agent bills: your plan, or [an API key](#an-api-key-in-place-of-a-plan) you chose for it; `ringo billing` is the same |
 | `/review #N` | Ringo reviews job N's change (a copy's, or a turn's here from its before and after), with its task as the change description |
 | `/review BASE [HEAD]` | Ringo reviews `BASE...HEAD` of the repository |
 | `/design TEXT` | Ringo's one-call design pipeline on `TEXT` |
@@ -584,7 +596,7 @@ One switch sets how far every agent may act without asking; it applies to the tu
 
 | Mode | Claude | Codex |
 |---|---|---|
-| `ask` (the default) | reads, and edits files in its folder (yours, or its copy), freely: Claude Code's accept-edits mode, in which plain file commands such as `mkdir` there run without asking; every other action waits for you: a command such as `curl`, `gh` or `npm`, a connector call, a file outside its folder | works inside its sandbox (`workspace-write`: edits in its folder, no network); it cannot stop to ask, so what the sandbox refuses fails |
+| `ask` (the default) | reads, and edits files in its folder (yours, or its copy), freely: Claude Code's accept-edits mode, in which plain file commands such as `mkdir` there run without asking; every other action waits for you: a command such as `curl`, `gh` or `npm`, a connector call, a file outside its folder | works inside its sandbox (`workspace-write`: edits in its folder, no network); what the sandbox refuses waits for you, a command or a file change at a time |
 | `auto` | Claude Code's auto mode: it acts on its own and its safety review blocks what is dangerous; what that review blocks repeatedly, and what an always-ask rule names, waits for you | approvals `on-request` with Codex's own reviewer answering them (`approvalsReviewer: auto_review`, what `--approve-for-me` sets), and the network on in the sandbox, for git, gh and installs, on every turn, a resumed one too |
 | `read` | no edits, no commands, no connectors; `@agent!` is refused | read-only sandbox; `@agent!` is refused |
 | `full` | commands run at once with no sandbox, through Ringo's own tool only; an always-ask rule still waits for you. Needs `RINGO_NATIVE_TOOLS=1` ([Full access](NATIVE-TOOLS.md#full-access)) | the same |
@@ -643,7 +655,12 @@ loaded in read mode, for another agent's question, or for a helper that Ringo st
 its own turn can use what that turn has. Codex knows such a server as `ringo_x_NAME`, which keeps it apart from one of the
 same name in Codex's settings; a name that starts with `ringo_` is refused.
 
-- `--env` takes the *name* of a variable that is set where Ringo was started. Its value goes to the server and is never in
+- `--env LINEAR_TOKEN=op://VAULT/ITEM/FIELD` (or `=keychain:SERVICE/ACCOUNT`) names where a password manager holds the value.
+  Ringo reads it each time the server starts and gives it to that server alone: the agent does not have it in its
+  environment. You have 30 seconds to unlock it, and a turn may go on without the server until then. A project's `.mcp.json`
+  cannot name one, and with Ringo closed a schedule goes without such a server. **What it does not stop:** an agent whose
+  commands run as you, outside a sandbox, can ask an unlocked password manager itself, as any program of yours can.
+- `--env` with a name alone takes a variable that is set where Ringo was started. Its value goes to the server and is never in
   the list, an argument or a log. The agent can use all that the server can do. A Claude or Codex turn has the variable in
   its environment, so its own commands can read it too; an ACP agent is sent it in the protocol, for the server. A variable
   of a model's provider (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GOOGLE_API_KEY` and the like) is
@@ -737,9 +754,8 @@ your Codex settings give `developer_instructions` of their own, which the senten
 still sent; a private `CODEX_HOME`, as the pipelines' calls have, would drop it, but turns would lose your Codex
 settings and conversations.
 
-Not yet: Codex cannot stop to ask, so it does not take ask mode's prompts. Its app-server protocol has the same
-three answers (`accept`, `acceptForSession`, `decline` for command, file-change and permission approvals) and could
-bring them, but it is marked experimental. agy keeps the deny rules described under Safety model.
+In ask mode Codex's command and file approvals come to you as Claude's do. Ringo answers `accept` or `decline`, never
+`acceptForSession`: Codex would then stop asking, and the always-ask list with it. agy keeps the deny rules described under Safety model.
 
 ### Ringo's own updates
 
@@ -1367,8 +1383,8 @@ before `turn/completed` is counted from its last `thread/tokenUsage/updated`, so
 - **Permission prompts:** Claude's prompt is one stream-json message on stdin, which stays open until the turn's
   result: Claude Code sends each permission request to Ringo (`--permission-prompt-tool stdio`, the channel the
   Agent SDK uses; `--permission-prompts host` alone denies them) and Ringo writes your answer back. A request Ringo
-  does not serve is refused at once, so a turn never waits on it. Codex and agy cannot ask; a request Codex's
-  app-server sends anyway is refused at once in the same way.
+  does not serve is refused at once, so a turn never waits on it. Codex's app-server sends its command and file
+  approvals in ask mode and those of its MCP tools, and any other request is refused in the same way. agy cannot ask.
 - **Turns in your folder** run where you started `ringo`, continuing the agent's conversation, one at a time for
   each agent: Codex
   with `workspace-write` (edits and commands inside the folder, no network; in auto mode the network and Codex's own

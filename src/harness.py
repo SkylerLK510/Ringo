@@ -145,25 +145,30 @@ def backend(spec):
     restrictions with live web search) may search the web, a `codex:` command may search the web only when its own
     argv passes --search, and every other tool item fails the turn. A preset takes a model, a reasoning effort or
     both after '@' (codex-chatgpt@MODEL, @MODEL/EFFORT or @/EFFORT; claude@MODEL): the preset's own restrictions
-    with those options set, under a name that says which model was asked."""
+    with those options set, under a name that says which model was asked. `claude-api` and `codex-api` are `claude` and
+    `codex-chatgpt` billed to an API key ('api_key', its variable), for a person who chose that."""
     name, opts = preset(spec)
     if opts is not None:
         if not opts:
             raise ValueError(f'backend {spec!r} names no model or effort after @')
-        if opts.get('effort') and (name == 'claude' or opts['effort'] not in EFFORTS):
-            raise ValueError(f"backend {spec!r}: the claude preset takes a model only" if name == 'claude' else
+        if opts.get('effort') and (name in ('claude', 'claude-api') or opts['effort'] not in EFFORTS):
+            raise ValueError(f"backend {spec!r}: the claude preset takes a model only" if name in ('claude', 'claude-api') else
                              f"backend {spec!r}: the effort is one of {', '.join(EFFORTS)}")
         return {**with_options(backend(name), opts), 'name': spec}
     extra = {}
     if spec == 'claude':  # the preset uses the subscription login: API keys and endpoint overrides are removed
         argv, style = split_command(backends.JUDGE_PRESETS['claude']), 'claude'
         extra = {'subscription_auth': True}
+    elif spec == 'claude-api':  # the same call, billed to the one key it gets back
+        argv, style = split_command(backends.JUDGE_PRESETS[spec]), 'claude'
+        extra = {'subscription_auth': True, 'api_key': 'ANTHROPIC_API_KEY'}
     elif spec.startswith('claude:'):
         argv, style = split_command(spec[7:]), 'claude'
-    elif spec in ('codex', 'codex-chatgpt', 'codex-search'):
+    elif spec in ('codex', 'codex-chatgpt', 'codex-search', 'codex-api'):
         argv, style = split_command(backends.JUDGE_PRESETS[spec]), 'codex'
         extra = {'subscription_auth': spec != 'codex', 'lean': spec != 'codex',
-                 'tools': {'codex': ['command_execution'], 'codex-search': ['web_search']}.get(spec, [])}
+                 'tools': {'codex': ['command_execution'], 'codex-search': ['web_search']}.get(spec, []),
+                 **({'api_key': 'CODEX_API_KEY'} if spec == 'codex-api' else {})}
     elif spec.startswith('codex:'):
         argv, style = split_command(spec[6:]), 'codex'
         if argv and '--json' not in argv:
@@ -201,7 +206,7 @@ def with_model(argv, model):
 
 
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
-OPTION_PRESETS = ('claude', 'codex', 'codex-chatgpt', 'codex-search')
+OPTION_PRESETS = ('claude', 'codex', 'codex-chatgpt', 'codex-search', 'claude-api', 'codex-api')
 
 
 def with_options(backend, opts):
@@ -367,9 +372,9 @@ WEIGHT_LIMIT = 1 << 127   # a sum at or past this is unknown (Rust's i128 bound)
 def surface(backend):
     """Which provider surface a backend spec runs on."""
     base = preset(backend)[0]
-    if base == 'claude' or backend.startswith('claude:'):
+    if base in ('claude', 'claude-api') or backend.startswith('claude:'):
         return 'cli:claude'
-    if base in ('codex', 'codex-chatgpt', 'codex-search') or backend.startswith('codex:'):
+    if base in ('codex', 'codex-chatgpt', 'codex-search', 'codex-api') or backend.startswith('codex:'):
         return 'cli:codex'
     if backend == 'openai-plan' or backend.startswith('openai-plan:'):
         return 'api:openai-plan'
@@ -383,6 +388,8 @@ def billing(backend):
     base = preset(backend)[0]
     if base in ('claude', 'codex-chatgpt', 'codex-search'):  # presets that strip API keys
         return 'subscription'
+    if base in ('claude-api', 'codex-api'):  # they get one key, and fail without it
+        return 'api'
     if backend == 'openai-plan' or backend.startswith('openai-plan:'):
         return 'subscription_sharing'
     if backend.startswith('ollama:'):
@@ -641,6 +648,7 @@ def call(backend, system, message, timeout_s, model=None, watch=None):
     model overrides the backend's model for this call; only claude-style backends take one. watch: timeout_s is
     a soft limit (see Watch)."""
     argv = backend['argv']
+    key = {'api_key': backend['api_key']} if backend.get('api_key') else {}
     if model:
         if backend['style'] != 'claude':
             raise ValueError(f"a per-pass model needs a claude-style backend, not {backend['name']}")
@@ -650,7 +658,7 @@ def call(backend, system, message, timeout_s, model=None, watch=None):
         try:
             output = backends.run_isolated(argv, f'{system}\n\n{message}', timeout_s, codex_home=True,
                                            subscription_auth=backend.get('subscription_auth', True),
-                                           lean=backend.get('lean', False), watch=watch)
+                                           lean=backend.get('lean', False), watch=watch, **key)
         except (backends.JudgeError, subprocess.TimeoutExpired) as exc:
             stdout = getattr(exc, 'stdout', '') or ''
             try:
@@ -674,7 +682,7 @@ def call(backend, system, message, timeout_s, model=None, watch=None):
         try:
             out = backends.run_isolated([*argv, '--system-prompt-file', str(path), '--output-format', 'json'],
                                        message, timeout_s, subscription_auth=backend.get('subscription_auth', False),
-                                       uncached=backend.get('uncached', False), watch=watch)
+                                       uncached=backend.get('uncached', False), watch=watch, **key)
         except backends.JudgeError as exc:  # a failed call may still have reported its cost
             try:
                 reply = json.loads(getattr(exc, 'stdout', '') or 'null')
@@ -1181,7 +1189,7 @@ def tool_access(name):
     installations. 'none' is about tools, not instructions: a CLI can still load instructions on its own, which is
     why Codex children also get a private CODEX_HOME and HOME (backends.run_isolated)."""
     name = preset(name)[0]  # a model or an effort chosen after '@' changes neither
-    if name in ('claude', 'codex-chatgpt', 'openai-plan') or name.startswith(('ollama:', 'openai-plan:')):
+    if name in ('claude', 'codex-chatgpt', 'openai-plan', 'claude-api', 'codex-api') or name.startswith(('ollama:', 'openai-plan:')):
         return 'none'
     return {'codex': 'disk', 'codex-search': 'web'}.get(name, 'unknown')
 

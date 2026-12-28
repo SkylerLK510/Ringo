@@ -202,45 +202,21 @@ pub fn agent_capability(
 /// The experimental `ollama` agent (`@ollama`, run as `ringo local-worker` from `local_agent.rs`) is a different path,
 /// opt-in and listed with the other agents: it generates live, edits the owner's folder in ask and auto mode, and
 /// with `RINGO_LOCAL_COMMANDS=1` runs commands in auto mode (docs/reference/LOCAL-WORKER.md).
-fn local_worker_certified(ringo_home: &Path) -> bool {
-    let path = ringo_home.join("local_worker").join("READINESS.json");
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return false;
-    };
-    val.get("certified").and_then(serde_json::Value::as_bool) == Some(true)
-}
-
 pub fn local_worker_capability(ringo_home: &Path) -> Capability {
     let present = ringo_home.join("local_worker").join("runner.py").is_file();
-    let certified = present && local_worker_certified(ringo_home);
-    let (readiness, cancellation) = if !present {
-        (
-            Readiness::Unavailable {
-                reason: "the local_worker package was not found in this checkout".into(),
-                corrective: "run Ringo from its own checkout".into(),
-            },
-            "proven against a hung loopback request only; not certified for a live runtime",
-        )
-    } else if certified {
-        (
-            Readiness::Ready,
-            "certified for live runtime cancellation (local_worker/READINESS.json)",
-        )
+    let readiness = if !present {
+        Readiness::Unavailable {
+            reason: "the local_worker package was not found in this checkout".into(),
+            corrective: "run Ringo from its own checkout".into(),
+        }
     } else {
-        (
-            Readiness::Unavailable {
-                reason: "live generation is refused until server-side cancellation is verified against a real runtime"
-                    .into(),
-                corrective:
-                    "use a subscription agent for now; local execution needs its own certification deliverable \
-                             (docs/reference/LOCAL-WORKER.md)"
-                        .into(),
-            },
-            "proven against a hung loopback request only; not certified for a live runtime",
-        )
+        Readiness::Unavailable {
+            reason: "live generation is refused until server-side cancellation is verified against a real runtime"
+                .into(),
+            corrective: "use a subscription agent for now; local execution needs its own certification deliverable \
+                         (docs/reference/LOCAL-WORKER.md)"
+                .into(),
+        }
     };
     Capability {
         name: "local-worker".into(),
@@ -251,7 +227,7 @@ pub fn local_worker_capability(ringo_home: &Path) -> Capability {
         readiness,
         tools: "host-configured checks only; no shell from the model".into(),
         edit: "an isolated detached git worktree; never the owner's folder".into(),
-        cancellation: cancellation.into(),
+        cancellation: "proven against a hung loopback request only; not certified for a live runtime".into(),
         context: None,
         usage: UsageCoverage::Unknown,
         local: true,
@@ -492,42 +468,5 @@ mod tests {
         assert!(model_problem(claude(), "-bad").is_some());
         assert!(model_problem(claude(), "two words").is_some());
         assert!(model_problem(claude(), "opus").is_none());
-    }
-}
-
-#[cfg(test)]
-mod local_worker_readiness_tests {
-    use super::*;
-
-    #[test]
-    fn local_worker_capability_reads_dynamic_readiness_fail_closed() {
-        let dir = std::env::temp_dir().join(format!("ringo-lw-readiness-{}", crate::task::request_id()));
-        let lw = dir.join("local_worker");
-        std::fs::create_dir_all(&lw).unwrap();
-        // Missing runner.py -> Unavailable even if READINESS.json claims certified
-        std::fs::write(lw.join("READINESS.json"), r#"{"certified": true}"#).unwrap();
-        assert!(matches!(
-            local_worker_capability(&dir).readiness,
-            Readiness::Unavailable { .. }
-        ));
-
-        // Present runner.py + certified true -> Ready
-        std::fs::write(lw.join("runner.py"), "# runner\n").unwrap();
-        assert!(matches!(local_worker_capability(&dir).readiness, Readiness::Ready));
-
-        // Present runner.py + certified false -> Unavailable
-        std::fs::write(lw.join("READINESS.json"), r#"{"certified": false}"#).unwrap();
-        assert!(matches!(
-            local_worker_capability(&dir).readiness,
-            Readiness::Unavailable { .. }
-        ));
-
-        // Malformed JSON -> fail-closed Unavailable
-        std::fs::write(lw.join("READINESS.json"), "not-json").unwrap();
-        assert!(matches!(
-            local_worker_capability(&dir).readiness,
-            Readiness::Unavailable { .. }
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

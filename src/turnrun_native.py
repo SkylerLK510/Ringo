@@ -96,38 +96,21 @@ def native_diagnostics(events, reason, exit_code=None):
         'permission_error': 'permission_denied',
         'rate_limit_error': 'rate_limited',
         'rate_limit': 'rate_limited',
-        'invalid_request_error': 'invalid_request',
     }
-    status_map = {
-        401: 'authentication_failed',
-        403: 'permission_denied',
-        429: 'rate_limited',
-        404: 'resource_unavailable',
-        400: 'invalid_request',
-    }
+    # The final result first, then the newest error. Events that are not marked as API errors count only for a run that
+    # did not end well, so an error it recovered from is not blamed.
+    failed = not finals or final.get('is_error') is True
+    codes = []
+    for event in (final, *reversed(events if failed else messages)):
+        message = event.get('message')
+        for error in (event.get('error'), message.get('error') if isinstance(message, dict) else None):
+            if isinstance(error, dict):  # `code` names the problem more exactly than `type`
+                codes += [error[key].lower() for key in ('code', 'type') if isinstance(error.get(key), str)]
+            elif isinstance(error, str):
+                codes.append(error.lower())
     category = None
-    for ev in (*messages, final):
-        if not isinstance(ev, dict):
-            continue
-        err = ev.get('error')
-        codes = []
-        if isinstance(err, str):
-            codes.append(err.lower())
-        elif isinstance(err, dict):
-            for k in ('type', 'code'):
-                if isinstance(err.get(k), str):
-                    codes.append(err[k].lower())
-        msg = ev.get('message')
-        if isinstance(msg, dict) and isinstance(msg.get('error'), dict):
-            for k in ('type', 'code'):
-                if isinstance(msg['error'].get(k), str):
-                    codes.append(msg['error'][k].lower())
-        for code in codes:
-            if code in structured_map:
-                category = structured_map[code]
-                break
-        if category is not None:
-            break
+    if not ('claude code' in text and 'does not support this model' in text):
+        category = next((structured_map[code] for code in codes if code in structured_map), None)
     if category is None:
         if 'claude code' in text and 'does not support this model' in text:
             category = 'native_cli_incompatible'
@@ -144,7 +127,7 @@ def native_diagnostics(events, reason, exit_code=None):
             category = 'resource_unavailable'
         elif 'connection error' in text or 'unable to connect' in text:
             category = 'connection_failed'
-        elif status == 400:
+        elif status == 400 or 'invalid_request_error' in codes:
             category = 'invalid_request'
         elif messages or final.get('is_error') is True:
             category = 'unclassified_provider_error'

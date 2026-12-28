@@ -6,10 +6,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'src'))
 import check  # noqa: E402
+from tests.support import python_cli  # noqa: E402
 
 PY = f'"{sys.executable}"'
 PASS = f'{PY} -c "pass"'
@@ -59,12 +61,13 @@ class CheckTest(unittest.TestCase):
         return subprocess.run(['git', '-C', str(self.repo), *args], check=True, capture_output=True,
                               text=True).stdout.strip()
 
-    def run_check(self, *args, env=None):
+    def run_check(self, *args, env=None, stdin=None):
         reviewer = f'{sys.executable} {self.tmp / "reviewer.py"}'
         argv = [sys.executable, str(ROOT / 'ringo.py'), 'check', '--repo', str(self.repo), *args]
         if '--reviewer' not in args and '--no-review' not in args:
             argv += ['--reviewer', reviewer]
-        proc = subprocess.run(argv, capture_output=True, text=True, env=env or self.env, timeout=120)
+        proc = subprocess.run(argv, capture_output=True, text=True, env=env or self.env, timeout=120,
+                              input=stdin)
         receipt = json.loads(proc.stdout.strip().splitlines()[-1])
         return proc.returncode, receipt
 
@@ -207,8 +210,46 @@ class CheckTest(unittest.TestCase):
         installed.discard('codex')
         self.assertEqual(check.pick_reviewer('unknown', which)[0], 'claude')
         self.assertIsNone(check.pick_reviewer('claude', which)[0])
-        self.assertEqual([check.vendor_of(b) for b in ('claude', 'codex-chatgpt@gpt-5/low', 'claude:my -p', 'x')],
-                         ['claude', 'codex', 'claude', 'unknown'])
+        self.assertEqual([check.vendor_of(b) for b in ('claude', 'codex-chatgpt@gpt-5/low', 'claude:my -p', 'x',
+                                                       'claude-api@opus', 'codex-api')],
+                         ['claude', 'codex', 'claude', 'unknown', 'claude', 'codex'])
+        self.assertEqual([check.program_of(b) for b in ('claude-api', 'codex-api@m/low')], ['claude', 'codex'])
+
+    @unittest.skipIf(os.name == 'nt', 'the stand-in is a script on PATH')
+    def test_a_reviewers_key_reaches_the_review_and_no_check(self):
+        key = 'sk-ant-test-0123456789abcdefghijklmnop'
+        programs = self.tmp / 'bin'
+        programs.mkdir()
+        reply = json.dumps({'type': 'result', 'is_error': False, 'result': CLEAN, 'total_cost_usd': 0.25,
+                            'usage': {'input_tokens': 3, 'output_tokens': 4}})
+        python_cli(programs / 'claude', f'import json, os, sys\nsys.stdin.read()\n'
+                   f'open({str(self.tmp / "seen.json")!r}, "w").write(json.dumps(dict(os.environ)))\nprint({reply!r})\n')
+        env = {k: v for k, v in self.env.items() if not k.endswith('API_KEY')}
+        env['PATH'] = f'{programs}{os.pathsep}{env["PATH"]}'
+        told = self.tmp / 'told.json'
+        spy = self.tmp / 'spy.py'
+        spy.write_text(f'import json, os, sys\n'
+                       f'open({str(told)!r}, "w").write(json.dumps([dict(os.environ), sys.argv, sys.stdin.read()]))\n')
+        argv = ('--test', f'{PY} "{spy}"', '--reviewer', 'claude-api', '--reviewer-key-stdin')
+        code, r = self.run_check(*argv, env=env, stdin=f'{key}\n')
+        self.assertEqual((code, r['verdict'], r['cost']['model_calls'], r['cost']['cost_usd']), (0, 'done', 1, 0.25), r)
+        self.assertNotIn(key, told.read_text())
+        self.assertEqual(json.loads((self.tmp / 'seen.json').read_text())['ANTHROPIC_API_KEY'], key)
+        for path in (self.tmp / 'state').rglob('*'):
+            if path.is_file():
+                self.assertNotIn(key.encode(), path.read_bytes(), path)
+        # a review that is gone before it left a record may have made a call: not zero
+        with mock.patch.object(check.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, '', 'gone')):
+            folder = self.tmp / 'gone'
+            folder.mkdir()
+            review = check.run_review(self.repo, 'a', 'b', 'claude-api', folder, None, None, key=key)
+        self.assertEqual((review['status'], review['usage']['calls']), ('failed', None))
+        # none came, and one for a reviewer that does not bill it: nothing runs
+        for argv, stdin in ((argv, ''), (('--test', PASS, '--reviewer', 'claude', '--reviewer-key-stdin'), key)):
+            told.unlink(missing_ok=True)
+            code, r = self.run_check(*argv, env=env, stdin=stdin)
+            self.assertEqual((code, r['verdict'], told.exists()), (2, 'blocked', False), r)
+            self.assertNotIn(key, json.dumps(r))
 
     def test_the_author_comes_from_the_environment(self):
         self.assertEqual(check.detect_author({'CLAUDECODE': '1'}), 'claude')

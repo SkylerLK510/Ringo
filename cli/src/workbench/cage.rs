@@ -91,16 +91,53 @@ const CACHES: [&str; 25] = [
     "go/pkg",
 ];
 
+/// Per-user Darwin temp/cache directory from `confstr(3)` (`/private/var/folders/.../{T,C}`), which macOS `mktemp(1)`
+/// and Foundation `NSTemporaryDirectory()` use even when `TMPDIR` is overridden.
+#[cfg(target_os = "macos")]
+fn darwin_user_dir(name: libc::c_int) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    // SAFETY: `confstr(name, NULL, 0)` queries the required buffer length without writing memory.
+    let len = unsafe { libc::confstr(name, std::ptr::null_mut(), 0) };
+    if len <= 1 {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    // SAFETY: `buf` has capacity `len` bytes for the NUL-terminated path returned by `confstr`.
+    let written = unsafe { libc::confstr(name, buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+    if written == 0 || written > buf.len() {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(written - 1);
+    buf.truncate(end);
+    let path = PathBuf::from(OsString::from_vec(buf));
+    super::tree::canonical(&path).ok()
+}
+
 /// Folders for passing files, by the paths they really have.
 pub(super) fn temporary() -> Vec<PathBuf> {
     let mut all: Vec<PathBuf> = match cfg!(target_os = "macos") {
         true => vec!["/private/tmp".into(), "/private/var/tmp".into()],
         false => vec!["/tmp".into(), "/var/tmp".into()],
     };
+    let mut push_unique = |path: PathBuf| {
+        if !all.contains(&path) {
+            all.push(path);
+        }
+    };
     // the owner's own: `T` for files and `C` for caches stand side by side
     if let Ok(own) = super::tree::canonical(&std::env::temp_dir()) {
-        all.extend(own.parent().filter(|_| own.ends_with("T")).map(|up| up.join("C")));
-        all.push(own);
+        if let Some(cache) = own.parent().filter(|_| own.ends_with("T")).map(|up| up.join("C")) {
+            push_unique(cache);
+        }
+        push_unique(own);
+    }
+    #[cfg(target_os = "macos")]
+    for kind in [libc::_CS_DARWIN_USER_CACHE_DIR, libc::_CS_DARWIN_USER_TEMP_DIR] {
+        if let Some(dir) = darwin_user_dir(kind) {
+            push_unique(dir);
+        }
     }
     all
 }
@@ -652,6 +689,28 @@ mod tests {
              socket.socket(socket.AF_UNIX).connect(os.getcwd()+'/docker.sock')\"",
         ] {
             assert_ne!(p.run(&net, refused).0, 0, "{refused}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn temporary_includes_darwin_user_dirs_without_duplicates() {
+        let temps = temporary();
+        let mut unique = temps.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(temps.len(), unique.len(), "duplicate entries in {temps:?}");
+        if let Some(user_tmp) = darwin_user_dir(libc::_CS_DARWIN_USER_TEMP_DIR) {
+            assert!(
+                temps.contains(&user_tmp),
+                "missing Darwin user temp dir {user_tmp:?} in {temps:?}"
+            );
+        }
+        if let Some(user_cache) = darwin_user_dir(libc::_CS_DARWIN_USER_CACHE_DIR) {
+            assert!(
+                temps.contains(&user_cache),
+                "missing Darwin user cache dir {user_cache:?} in {temps:?}"
+            );
         }
     }
 }

@@ -27,9 +27,9 @@ TRACKER_SPEC = {
 def vendor_of(backend):
     """The company behind a review backend, as far as its name says: presets and the claude:/codex: forms."""
     name = backend.split('@', 1)[0]
-    if name == 'claude' or name.startswith('claude:'):
+    if name in ('claude', 'claude-api') or name.startswith('claude:'):
         return 'claude'
-    if name in ('codex', 'codex-chatgpt', 'codex-search', 'openai-plan') or name.startswith(('codex:', 'openai-plan:')):
+    if name in ('codex', 'codex-chatgpt', 'codex-search', 'codex-api', 'openai-plan') or name.startswith(('codex:', 'openai-plan:')):
         return 'codex'
     if name.startswith('ollama:'):
         return 'local'
@@ -39,9 +39,9 @@ def vendor_of(backend):
 def program_of(backend, split_command):
     """The program a backend runs, for the preflight check that it is installed."""
     name = backend.split('@', 1)[0]
-    if name == 'claude':
+    if name in ('claude', 'claude-api'):
         return 'claude'
-    if name in ('codex', 'codex-chatgpt', 'codex-search'):
+    if name in ('codex', 'codex-chatgpt', 'codex-search', 'codex-api'):
         return 'codex'
     if name == 'openai-plan' or name.startswith('openai-plan:'):
         return 'openai-plan'

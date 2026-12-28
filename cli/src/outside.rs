@@ -227,17 +227,17 @@ impl Change<'_> {
         }
         let mut args = vec![literal, "diff", "--binary", self.after, self.before, "--"];
         args.extend(self.changed.iter().map(String::as_str)); // its own files only (see `end_with`)
-        fs::write(self.patch, self.store.run_git_raw(&args)?).map_err(|e| e.to_string())?;
-        let applied = self.store.run_git(&["apply", "--check", &self.patch.to_string_lossy()]);
+        let patch_bytes = self.store.run_git_raw(&args)?;
+        fs::write(self.patch, &patch_bytes).map_err(|e| e.to_string())?;
+        let applied = self.store.run_git_with_stdin(&["apply", "--check", "-"], &patch_bytes);
         applied
             .map(|_| ())
             .map_err(|e| format!("#{id}'s files no longer match it, so nothing was undone ({e})"))
     }
 
     pub fn take_back(&self) -> Result<(), String> {
-        self.store
-            .run_git(&["apply", &self.patch.to_string_lossy()])
-            .map(|_| ())
+        let patch_bytes = fs::read(self.patch).map_err(|e| e.to_string())?;
+        self.store.run_git_with_stdin(&["apply", "-"], &patch_bytes).map(|_| ())
     }
 }
 

@@ -271,6 +271,8 @@ Instead of asking each agent in turn and carrying the answers between them yours
   `/discuss` again goes on with it.
 - It costs a turn of each agent's a round, on that agent's own plan. The talk's last row counts its turns, time and
   tokens.
+- A talk is saved in `resume.json`: after a restart it opens paused (with an interrupted turn marked) and continues
+  only when you type `/discuss`, or ends when you type `/discuss stop`.
 - An agent of your own (`/agent`) takes part like any other.
 
 For one question and not a whole talk, name the agent to consult in your message:
@@ -336,6 +338,25 @@ Using two agents at once also uses both plans at once: `/usage` shows how much e
   says what was added.
 
 Copies need a git project.
+
+## Plan, build and fork
+
+Agree on a plan before changing files, or take a conversation in another direction without losing the first:
+
+| Command | What it does |
+|---|---|
+| `/plan TEXT` | run a read-only planning turn (may ask questions with choices); if a plan is open, revise it |
+| `/plan` | show the open plan and its state |
+| `/plan edit` | open the plan file in `$VISUAL` or `$EDITOR` |
+| `/plan build [@AGENT]` | approve the exact plan text shown on screen and build it in the current mode (`ringo check` decides done) |
+| `/plan drop` | put the open plan away |
+| `/fork N [edit]` | fork the conversation into a new sibling session through turn `N` (`edit`: stop before `N` and put its message in the input) |
+
+- Plans live in Ringo's state (scoped to the selected task when one is open), never in your project. Read mode refuses
+  `/plan build`, and building asks first if files named in the plan changed since it was written, or if it was approved before.
+- Forking keeps the first conversation intact for `ringo --resume` and never rolls back files (`/undo` goes back in
+  files). Session approvals, plan approvals, active talks, queued lines and copies waiting to be applied do not come
+  along. A plan comes along as a draft; a task's plan stays the task's, shared by every shell that selects it.
 
 ## Keep a task
 
@@ -424,6 +445,7 @@ output. [What that covers and what it does not](../reference/NATIVE-TOOLS.md#a-c
 | `/schedule every 1h [@agent] [--runs N] [--days N] TEXT` | again and again: 10 runs or 7 days unless you say otherwise |
 | `/schedule every weekday 09:00 [@agent] [--runs N] [--days N] TEXT` | the same, Monday to Friday |
 | `/schedule drop N` | takes one away |
+| an agent's own suggestion | you see its text, time, end, agent and mode, and it is made only when you say yes |
 | `/schedule closed on\|off` | also with Ringo closed (macOS and Linux), once you agreed to the timer entry it shows |
 | `/schedule check` | starts that timer once, without a model call; a minute later `/schedule` says what works |
 
@@ -482,10 +504,10 @@ or a file name.
 | `/check auto on\|review\|off` | run `ringo check` after each turn that edits files, for this project (off by default). `on` runs the project's checks only (0 model calls); `review` also has a model from another vendor review a passing change (paid, at most $0.50 and 300 s a review). A failed check or review defects go back to the agent, at most twice a turn; anything Ringo can't decide is reported to you, not the agent |
 | `/check last` | inspect the last verification gate verdict, its receipt, and the review summary |
 | `/mcp`, `/mcp add NAME COMMAND` | MCP servers for Claude, Codex and ACP agents, on one list. A turn you start gets one when your line names it; helpers get none. One that a project suggests starts only after you say yes to its command |
-| `/billing` | what each agent bills: your plan, or an API key with a limit for each day, when you choose that |
+| `/billing` | what each agent bills: your plan, or an API key with a limit for each day, when you choose that. The key can stay in [a password manager](../reference/SHELL.md#an-api-key-in-place-of-a-plan) |
 | `/doctor` | check connected subscriptions, billing hygiene, unknown vendor event canary, and Python/git readiness |
 | `/status` | alias for `/doctor` |
-| `/env [COMMAND]` | manage workspace targets and select prompt context. Agent processes run in the local project or job worktree |
+| `/env [COMMAND]` | SSH, Docker and Podman run agents and edit files on the selected target. Cloud adds prompt context only. Remote turns support in-place edits and checks. Copies and automatic model review require a local workspace |
 | `/dev` | toggle prompt-assembly diagnostics |
 | `/update` | update the agents that are out of date, with no tokens; `/update auto on` installs only tested versions with a version-pinned package manager when Ringo opens. If you use releases, it also checks whether the pipelines' release is behind this Ringo |
 | `/update check` | re-check Ringo, connected agents, and pipelines for updates right now |

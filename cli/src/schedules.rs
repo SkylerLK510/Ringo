@@ -873,6 +873,59 @@ pub fn add_schedule(state_root: &Path, mut schedule: Schedule) -> Result<Schedul
     })
 }
 
+/// Creates what `spec` (`ScheduleSpec::Create`) asks for, for `agent` where it names none. In `full` mode it is held to
+/// `ask`, as every schedule is.
+pub fn create(
+    state_root: &Path,
+    repo: &Path,
+    agent: Agent,
+    mode: Mode,
+    spec: ScheduleSpec,
+) -> Result<Schedule, String> {
+    let ScheduleSpec::Create {
+        cadence,
+        due_at,
+        agent: named,
+        text,
+        max_runs,
+        ends_at,
+    } = spec
+    else {
+        return Err(SCHEDULE_USAGE.into());
+    };
+    let agent = match named {
+        Some(name) => Agent::from_name(&name).ok_or_else(|| format!("unknown agent `{name}`"))?,
+        None => agent,
+    };
+    let schedule = Schedule {
+        id: 0,
+        repo: repo.to_path_buf(),
+        agent: agent.name().to_string(),
+        text,
+        cadence,
+        mode: ScheduleMode::from_session(mode),
+        status: ScheduleStatus::Active,
+        created_at: now_unix(),
+        due_at,
+        max_runs,
+        ends_at,
+        runs_started: 0,
+        runs_finished: 0,
+        skipped: 0,
+        consecutive_failures: 0,
+        tokens_used: None,
+        tokens_partial: false,
+        last_fired_at: None,
+        last_note: None,
+        running_pid: None,
+        last_late: false,
+        saved_path: None,
+        agent_paths: snapshot_agent_paths(),
+        closed_timeout_secs: DEFAULT_CLOSED_TIMEOUT_SECS,
+    };
+    add_schedule(state_root, schedule)
+}
+
 /// Remove schedule `id` (for `repo` when called from a shell, or any when `None`).
 pub fn drop_schedule(state_root: &Path, repo: Option<&Path>, id: u64) -> Result<Schedule, String> {
     refuse_if_nested()?;

@@ -361,7 +361,7 @@ impl Session {
 
     // Team mode keeps the peer tools available without a mention. Solo turns stay lean by default.
     fn turn_peers(&self, agent: Agent, write: bool, prompt: &str) -> Vec<Agent> {
-        if write || prompt.trim() == "/compact" {
+        if self.is_remote() || write || prompt.trim() == "/compact" {
             return Vec::new();
         }
         let peers = self.askable(agent);
@@ -373,19 +373,40 @@ impl Session {
     }
 
     pub(super) fn prepare_agent_command(&mut self, request: CommandRequest<'_>) -> Result<PreparedCommand, String> {
-        let native_tools = self.native_tools_args(&request)?;
-        if native_tools.is_none()
+        let is_remote = self.is_remote();
+        let adapter = request.agent.spec().adapter;
+        if is_remote {
+            if self.native_strict {
+                return Err(
+                    "strict mode requires Ringo's local tool server, which is not available on remote targets; turn off strict mode or switch to `/env local`"
+                        .into(),
+                );
+            }
+            if !matches!(adapter, Adapter::Claude | Adapter::Codex) {
+                return Err(format!(
+                    "@{} is not supported on remote targets yet; use @claude or @codex, or switch to `/env local`",
+                    request.agent.name()
+                ));
+            }
+        }
+        let native_tools = if is_remote {
+            None
+        } else {
+            self.native_tools_args(&request)?
+        };
+        if !is_remote
+            && native_tools.is_none()
             && self.may_have_tool(&request)
             && let Some(why) = self.claude_limits(&request)
         {
             self.jobs[request.id - 1].push_log(format!("Ringo's own tool is left out of this turn: {why}"));
         }
         self.jobs[request.id - 1].workbench_offered =
-            native_tools.is_some() && matches!(request.agent.spec().adapter, Adapter::Claude | Adapter::Codex);
-        let strict = self.native_strict && native_tools.is_some();
-        let adapter = request.agent.spec().adapter;
+            native_tools.is_some() && matches!(adapter, Adapter::Claude | Adapter::Codex);
+        let strict = !is_remote && self.native_strict && native_tools.is_some();
         let whole = native_tools.is_some() && self.has_whole_tool(adapter);
-        let cli_tools = self.native_cli
+        let cli_tools = !is_remote
+            && self.native_cli
             && native_tools.is_none()
             && request.prompt.trim() != "/compact"
             && request.own_tools.is_none()
@@ -464,7 +485,7 @@ impl Session {
         let sandbox = if edits { "workspace-write" } else { "read-only" };
         // Track B, opt-in (`RINGO_TOOLS_MCP=1`, `Session::tools_mcp`): off, no turn mounts `ringo_tools`, so its
         // arguments, tools and safe mode stay as they were. On, only a turn whose assignment grant is known mounts it.
-        let tools_mcp_enabled = self.tools_mcp;
+        let tools_mcp_enabled = !is_remote && self.tools_mcp;
         let mount_tools_mcp = tools_mcp_enabled
             && !write
             && prompt.trim() != "/compact"
@@ -526,7 +547,7 @@ impl Session {
                 }
                 // Mount session-scoped `context-server` (bound to `self.dir`, not job `dir`, so warm pooling stays intact)
                 // on every read turn when RINGO_CONTEXT_MCP=1, so the tool list stays the same for the whole conversation.
-                if !write && prompt.trim() != "/compact" && self.context_mcp_enabled() {
+                if !is_remote && !write && prompt.trim() != "/compact" && self.context_mcp_enabled() {
                     let ctx_args = vec!["context-server".to_string(), self.dir.to_string_lossy().into_owned()];
                     cmd.args([
                         "-c",
@@ -665,9 +686,23 @@ impl Session {
                 // skills, a computer-use tool that acts outside the sandbox) load only for a task that names a
                 // connector, as Claude's do. A trivial read turn: 17,133 tokens a call before, 14,350 after
                 // (codex-cli 0.165.0).
+                let can_ask_user = {
+                    let job = &self.jobs[id - 1];
+                    job.planning && !job.talk && job.helper.is_none() && job.asked_by.is_none()
+                };
+                let enable_codex_questions = can_ask_user && questions::codex_supports_questions(&self.program(agent));
+                if can_ask_user && !enable_codex_questions {
+                    self.jobs[id - 1]
+                        .push_log("question tool kept off: Codex CLI version schema is not verified".into());
+                }
+                self.jobs[id - 1].questions_enabled = enable_codex_questions;
                 cmd.args([
                     "-c",
-                    "features.default_mode_request_user_input=false",
+                    if enable_codex_questions {
+                        "features.default_mode_request_user_input=true"
+                    } else {
+                        "features.default_mode_request_user_input=false"
+                    },
                     "-c",
                     "include_collaboration_mode_instructions=false",
                     "-c",
@@ -690,7 +725,14 @@ impl Session {
                 if !spec.skills {
                     cmd.args(["-c", "skills.include_instructions=false"]);
                 }
-                cmd.args(["-c", "tools.experimental_request_user_input.enabled=false"]);
+                cmd.args([
+                    "-c",
+                    if enable_codex_questions {
+                        "tools.experimental_request_user_input.enabled=true"
+                    } else {
+                        "tools.experimental_request_user_input.enabled=false"
+                    },
+                ]);
                 if let Some(effort) = self.tier.effort() {
                     cmd.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
                 }
@@ -708,11 +750,17 @@ impl Session {
                 // strict: nothing Codex does by itself may write, and no reviewer may let it. Where the tool's calls are
                 // put to Ringo, no reviewer of Codex's may answer them instead.
                 let auto = auto && !strict && !judged;
+                let ask_codex = edits && !strict && self.mode == Mode::Ask && !self.jobs[id - 1].planning;
+                self.jobs[id - 1].codex_asks = ask_codex && !judged;
                 let sandbox = if strict { "read-only" } else { sandbox };
                 let mut thread = serde_json::json!({"cwd": cwd, "sandbox": sandbox,
-                                                    "approvalPolicy": if auto { "on-request" } else { "never" }});
+                                                    "approvalPolicy": if auto || ask_codex { "on-request" } else { "never" }});
                 if auto {
                     thread["approvalsReviewer"] = "auto_review".into();
+                } else if ask_codex || judged {
+                    // named, or Codex lets a model of its own answer where it sees fit, and a resumed thread keeps
+                    // the one of an earlier turn in auto mode
+                    thread["approvalsReviewer"] = "user".into();
                 }
                 if judged {
                     // Of all Codex may ask for, only a tool call reaches Ringo; the rest is refused as with "never".
@@ -781,7 +829,7 @@ impl Session {
                     hello["params"]["capabilities"] = serde_json::json!({"experimentalApi": true});
                 }
                 let mut start = format!("{hello}\n{}\n", serde_json::json!({"method": "initialized"}));
-                if let Some(key) = key {
+                if !is_remote && let Some(key) = key {
                     start.push_str(&format!("{}\n", key.codex_login()));
                 }
                 start.push_str(&format!("{thread_req}\n"));
@@ -820,7 +868,7 @@ impl Session {
                 ]);
                 let others = self.turn_peers(agent, write, prompt);
                 let can_ask = !others.is_empty();
-                let mount_ctx = !write && prompt.trim() != "/compact" && self.context_mcp_enabled();
+                let mount_ctx = !is_remote && !write && prompt.trim() != "/compact" && self.context_mcp_enabled();
                 let any_mcp = can_ask || mount_ctx || mount_tools_mcp || native_tools.is_some() || !servers.is_empty();
                 // Never in read mode, whose turns run nothing but Claude Code itself.
                 let may_hook = self.context_mode != context_policy::Mode::Off && self.mode != Mode::Read;
@@ -892,7 +940,15 @@ impl Session {
                 // Ask: Claude's default permission checks, every prompt sent to Ringo (`--permission-prompt-tool
                 // stdio`, the Agent SDK's own channel; `--permission-prompts host` alone denies). Auto: Claude's
                 // auto mode, whose review sends what it blocks repeatedly to Ringo too. Read: nothing may prompt.
+                let can_ask_user = {
+                    let job = &self.jobs[id - 1];
+                    job.planning && !job.talk && job.helper.is_none() && job.asked_by.is_none()
+                };
+                self.jobs[id - 1].questions_enabled = can_ask_user;
                 match self.mode {
+                    Mode::Read if can_ask_user => {
+                        cmd.args(["--permission-prompt-tool", "stdio", "--permission-mode", "default"])
+                    }
                     Mode::Read => cmd.args(["--permission-prompts", "none", "--permission-mode", "default"]),
                     Mode::Ask => cmd.args(["--permission-prompt-tool", "stdio", "--permission-mode", "acceptEdits"]),
                     // full: the same, and Ringo answers for its own tool (`Session::may`)
@@ -933,7 +989,9 @@ impl Session {
                     );
                 }
                 deny.extend(OUT_OF_TURN_TOOLS);
-                if self.mode != Mode::Read {
+                if can_ask_user {
+                    deny.extend(["EnterPlanMode", "ExitPlanMode"]);
+                } else if self.mode != Mode::Read {
                     deny.extend(["AskUserQuestion", "EnterPlanMode", "ExitPlanMode"]);
                 }
                 cmd.arg("--disallowed-tools").args(deny);
@@ -955,7 +1013,8 @@ impl Session {
                         compaction_hooks::merge_settings(&mut settings, kept);
                         settings["enabledPlugins"] = self.no_plugins(cwd);
                     }
-                    if (full_env_turn || lean_hooked)
+                    if !is_remote
+                        && (full_env_turn || lean_hooked)
                         && wants_hooks
                         && let Err(e) = compaction_hooks::add_claude_hooks(
                             &mut settings,
@@ -1140,11 +1199,14 @@ impl Session {
                 }
                 if let Some(session) = resume {
                     cmd.args(["--resume", session]);
+                    if !write && self.pending_fork.contains_key(&agent) {
+                        cmd.arg("--fork-session");
+                    }
                     // Claude Code keeps the system prompt it recorded on a conversation's first turn, so a resumed one
                     // would not see an edit to the instructions appended below (Claude Code 2.1.332: the old text was
                     // sent; with this flag the new, and with nothing edited the whole prompt was read from cache). An
                     // older CLI refuses the flag, so the program about to run is asked its version, not a saved one.
-                    if rebuilds_prompt(cmd.get_program()) {
+                    if !is_remote && rebuilds_prompt(cmd.get_program()) {
                         cmd.args(["--system-prompt-snapshot", "off"]);
                     }
                 }
@@ -1158,7 +1220,7 @@ impl Session {
                 let doc = ["CLAUDE.md", "AGENTS.md"]
                     .iter()
                     .map(|d| cwd.join(d))
-                    .find(|p| p.is_file());
+                    .find(|p| !is_remote && p.is_file());
                 // Claude's own loading of that file is off, so its `@path` imports are expanded here (see `imports`): a
                 // CLAUDE.md that is only `@AGENTS.md` otherwise reaches Claude as that literal line (Claude Code
                 // 2.1.330: asked for a codeword in AGENTS.md, Claude answered NONE).
@@ -1212,7 +1274,25 @@ impl Session {
                         None
                     }
                 });
-                let doc = doc.flatten();
+                let doc = if is_remote {
+                    let runner = self.runner();
+                    ["CLAUDE.md", "AGENTS.md"].into_iter().find_map(|name| {
+                        // Only regular files inside the target. Never resolve remote imports on the host.
+                        let spec = crate::runner::CommandSpec::new("sh").args([
+                            "-c",
+                            "test -f \"$1\" && test ! -L \"$1\" && cat \"$1\"",
+                            "sh",
+                            name,
+                        ]);
+                        let bytes = runner.run_ok(&spec).ok()?;
+                        let copy = dir.join("project.md");
+                        fs::write(&copy, &bytes).ok()?;
+                        breakdown.project_doc_name = Some(name.to_string());
+                        Some(copy)
+                    })
+                } else {
+                    doc.flatten()
+                };
                 let rules = match fs::read(self.rules_path()) {
                     Ok(bytes) => Some(bytes).filter(|b| !b.trim_ascii().is_empty()),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1264,7 +1344,16 @@ impl Session {
                     }
                 };
                 if let Some(file) = append {
-                    cmd.arg("--append-system-prompt-file").arg(file);
+                    if is_remote {
+                        // Host file paths do not exist on remote targets; inline the prompt text instead.
+                        if let Ok(text) = fs::read_to_string(&file)
+                            && !text.trim().is_empty()
+                        {
+                            cmd.arg("--append-system-prompt").arg(text);
+                        }
+                    } else {
+                        cmd.arg("--append-system-prompt-file").arg(file);
+                    }
                 }
                 input = Some(format!(
                     "{}\n",
@@ -1443,7 +1532,14 @@ impl Session {
                 cmd.env(var, value);
             }
         }
-        if let Some(key) = key.filter(|_| spec.adapter == Adapter::Claude) {
+        // Claude Code gives a server 30 s to start (2.1.357), and the owner may need them to unlock one's secret
+        if spec.adapter == Adapter::Claude
+            && servers.iter().any(|(_, s)| !s.secrets.is_empty())
+            && std::env::var_os("MCP_TIMEOUT").is_none()
+        {
+            cmd.env("MCP_TIMEOUT", mcp_list::START.as_millis().to_string());
+        }
+        if !is_remote && let Some(key) = key.filter(|_| spec.adapter == Adapter::Claude) {
             key.give(&mut cmd);
             cmd.arg("--max-budget-usd").arg(format!("{:.2}", key.left.max(0.01)));
         }
@@ -1693,13 +1789,12 @@ impl Session {
             }
             if judged {
                 args.push("--asked".into());
+                let owners = self.is_owners_turn(request.id);
+                if owners {
+                    args.push("--schedules".into());
+                }
                 #[cfg(unix)]
-                if !self.scheduled_closed
-                    && !self.jobs[request.id - 1].scheduled
-                    && self.jobs[request.id - 1].helper.is_none()
-                    && self.jobs[request.id - 1].asked_by.is_none()
-                    && let Ok(broker) = secrets::SecretBroker::start(&state)
-                {
+                if owners && let Ok(broker) = secrets::SecretBroker::start(&state) {
                     let sock = broker.socket().to_path_buf();
                     args.extend(["--secret-socket".into(), text(&sock)]);
                     self.jobs[request.id - 1].secret_broker = Some(broker);

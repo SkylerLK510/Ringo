@@ -38,7 +38,6 @@ class RuntimeManifestParityTests(unittest.TestCase):
         install_local = (ROOT / "scripts/install_local.sh").read_text(encoding="utf-8")
 
         for name, text in (("install.sh", install_sh), ("scripts/install_local.sh", install_local)):
-            self.assertIn("XDG_DATA_HOME", text, f"{name} must honor XDG_DATA_HOME")
             self.assertNotIn("[ -O ", text, f"{name} must not use non-POSIX [ -O ]")
 
         self.assertIn("runtime-manifest.json", install_local)
@@ -79,7 +78,7 @@ class RuntimeManifestParityTests(unittest.TestCase):
         cat_path = ROOT / "catalog/models.json"
         self.assertTrue(cat_path.is_file(), "catalog/models.json must exist")
         data = json.loads(cat_path.read_text(encoding="utf-8"))
-        for key in ("codex_credits", "claude_weights", "models", "evalplus_rates"):
+        for key in ("codex_credits", "claude_weights", "evalplus_rates"):
             self.assertIn(key, data)
             self.assertGreater(len(data[key]), 0)
 

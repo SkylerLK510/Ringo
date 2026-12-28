@@ -260,18 +260,6 @@ cp "$FIXTURE_RELEASE/$7" "$9"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("available:", result.stderr)
 
-    def test_respects_xdg_data_home_when_release_home_unset(self):
-        xdg = self.root / "xdg-data"
-        env = dict(os.environ, RINGO_RELEASE_URL=f"file://{self.feed}",
-                   RINGO_INSTALL_DIR=str(self.bin), XDG_DATA_HOME=str(xdg))
-        env.pop("RINGO_RELEASE_HOME", None)
-        with (ROOT / "install.sh").open() as script:
-            result = subprocess.run(["sh"], stdin=script, cwd=self.root, env=env, capture_output=True,
-                                    text=True, timeout=60)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((xdg / "ringo" / "install" / COMMIT / "ringo.py").is_file())
-
-
 
 @unittest.skipUnless(TARGET and shutil.which("sh") and shutil.which("git"), "install_local.sh is for macOS and Linux")
 class InstallLocalScriptTest(unittest.TestCase):
