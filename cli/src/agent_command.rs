@@ -1043,6 +1043,13 @@ impl Session {
                 } else {
                     Vec::new()
                 };
+                if let Some(file) = self.jobs[id - 1]
+                    .outputs
+                    .as_ref()
+                    .filter(|f| f.starts_with("/") && !strict)
+                {
+                    allowed.push(format!("Read(/{})", file.display())); // `//`: from the root of the disk
+                }
                 let mut mcp_servers = mcp_list::claude_config(servers);
                 if can_ask {
                     let mut args = vec!["ask-server".to_string(), dir.to_string_lossy().into_owned()];

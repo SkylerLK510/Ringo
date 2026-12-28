@@ -194,6 +194,13 @@ impl Session {
             .collect()
     }
 
+    /// The file of earlier command output that `agent`'s conversation, going on with turn `id`, was told of.
+    pub(super) fn outputs_told(&self, agent: Agent, id: usize) -> Option<PathBuf> {
+        let lane = self.lane(agent, id);
+        let own = |j: &&&Job| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent);
+        lane.iter().rev().find(own)?.outputs.clone()
+    }
+
     /// Whether the last turn of `agent`'s conversation before job `upto` called a connector, here or, with none here
     /// yet, before a restart or `ringo --resume`.
     pub(super) fn reached(&self, agent: Agent, upto: usize) -> bool {
@@ -356,7 +363,16 @@ impl Session {
             ids: Vec<usize>,
             needs_archive: bool,
             pins: usize,
+            outputs_at: String,
         }
+        let outputs_file = self.jobs[id - 1].dir.join("outputs.md");
+        // The agent's own turns alone: its old conversation held their output, and no other agent's.
+        let own: Vec<(usize, PathBuf)> = lane
+            .iter()
+            .filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
+            .map(|j| (j.id, j.dir.clone()))
+            .collect();
+        let with_outputs = self.record_outputs && !own.is_empty() && command_outputs::is_covered(agent.spec().adapter);
         let brief = self.epoch_brief_enabled(agent.spec().adapter);
         let build = |fresh: bool, rich: usize, limit: usize| -> Option<Candidate> {
             let turns = if fresh { &lane[..] } else { &unheard[..] };
@@ -418,9 +434,13 @@ impl Session {
             } else {
                 (String::new(), 0)
             };
+            let outputs_at = match fresh && with_outputs {
+                true => command_outputs::note(&outputs_file),
+                false => String::new(),
+            };
             let mut text = format!(
                 "{head} ({owner_notice}; the replies and steps are the agents' own account \
-                                and can be wrong; the files here are the truth).{whole_at}\n\n{pins}{}\n\n",
+                                and can be wrong; the files here are the truth).{whole_at}\n\n{pins}{}\n\n{outputs_at}",
                 record.trim_end()
             );
             if !self.turn_policy.handoff_instruction.is_empty() {
@@ -442,6 +462,7 @@ impl Session {
                 ids,
                 needs_archive: !whole_at.is_empty(),
                 pins: pinned,
+                outputs_at,
             })
         };
         let mut fresh_built = None;
@@ -690,6 +711,24 @@ impl Session {
         if write_ok && picked.as_ref().is_some_and(|p| p.needs_archive) {
             self.jobs[id - 1].archive = Some(file.clone());
         }
+        if let Some(candidate) = picked.as_mut().filter(|c| !c.outputs_at.is_empty()) {
+            let kept = command_outputs::collect(agent.spec().adapter, &own);
+            let written = kept.map(|k| state_file::replace(&outputs_file, k.text.as_bytes()).map(|()| k.commands));
+            if let Some(Ok(commands)) = written {
+                notes.push(format!(
+                    "ctx {}: what {commands} earlier command(s) printed is kept in {}",
+                    agent.name(),
+                    outputs_file.display()
+                ));
+                self.jobs[id - 1].outputs = Some(outputs_file);
+            } else {
+                // nothing to point to, so the text goes without the pointer
+                candidate.text = candidate.text.replacen(&candidate.outputs_at, "", 1);
+                if let Some(Err(e)) = written {
+                    notes.push(format!("what earlier commands printed could not be kept: {e}"));
+                }
+            }
+        }
         if resume.is_some() && !picked.as_ref().is_some_and(|p| p.fresh) {
             let idle_s = signals_seen.as_ref().and_then(|s| s.idle_s);
             self.jobs[id - 1].opening_resumed = idle_s.zip(base).map(|(idle_s, base)| (idle_s, fills, base));
@@ -890,6 +929,7 @@ impl Session {
                 self.reasoning_so_far.insert((agent, old.clone()), reasoning);
             }
             self.threads.insert(agent, old);
+            self.jobs[id - 1].outputs = self.outputs_told(agent, id); // what that conversation was told of
             if let Some(context) = context {
                 self.context.insert(agent, context);
             }

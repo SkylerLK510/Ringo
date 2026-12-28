@@ -325,7 +325,7 @@ fn is_rule(line: &str) -> bool {
 }
 
 /// What stands for a line of a command that may hold a credential.
-const HIDDEN: &str = "[a line that may hold a credential was left out]";
+pub(crate) const HIDDEN: &str = "[a line that may hold a credential was left out]";
 
 /// Whether a line of a command may hold a credential: it names one, or has a word that looks like a key.
 fn may_hold_secret(line: &str) -> bool {
