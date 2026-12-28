@@ -31,8 +31,8 @@ except ImportError:
 
 TASK_KINDS = ('docs', 'tests', 'config', 'code', 'mixed', 'unknown')
 SUPPORTED_SCHEMAS = ('ringo.check/1', 'ringo.check/2')
-DEFAULT_MIN_STATS_RECEIPTS = 5
-DEFAULT_MIN_AUTO_SAMPLES = 20
+DEFAULT_MIN_STATS_RECEIPTS = int(os.environ.get('RINGO_MIN_STATS_RECEIPTS') or 5)
+DEFAULT_MIN_AUTO_SAMPLES = int(os.environ.get('RINGO_MIN_AUTO_SAMPLES') or 20)
 
 _PASS_VERDICTS = {'done', 'pass'}
 _FAIL_VERDICTS = {'not_done', 'needs_attention', 'fail'}
@@ -47,6 +47,8 @@ _CODE_EXTS = {
     '.rs', '.py', '.ts', '.tsx', '.js', '.jsx', '.go', '.c', '.cc', '.cpp',
     '.h', '.hpp', '.java', '.kt', '.swift', '.rb', '.sh', '.bash', '.zsh',
     '.sql', '.css', '.scss', '.html', '.svelte', '.vue', '.zig', '.lua',
+    '.mjs', '.cjs', '.scala', '.ex', '.exs', '.erl', '.clj', '.hs', '.ml', '.mli',
+    '.cs', '.fs', '.dart', '.php', '.pl', '.groovy', '.tf', '.proto', '.graphql', '.nix', '.cmake',
 }
 
 

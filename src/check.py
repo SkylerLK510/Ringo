@@ -31,6 +31,7 @@ import harness
 import ledger
 import pipelines
 import routing
+import vendors as _vendors
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = 'ringo.check/2'
@@ -38,61 +39,25 @@ CHECKS_FILE = Path('.ringo') / 'checks.json'
 CHECK_TIMEOUT_S = 900
 TAIL = 4000  # characters of each check's output kept in the receipt; the whole output stays in the run folder
 EXIT = {'done': 0, 'not_done': 1, 'needs_attention': 1, 'unverified': 1, 'blocked': 2}
-VENDORS = ('claude', 'codex', 'agy', 'grok', 'unknown')
+VENDORS = _vendors.VENDORS
 CONTEXT_MODES = ('auto', 'full', 'windowed', 'compact', 'structured')
-# The reviewer Ringo picks for each author: always a model from another company when one is installed.
-OTHER_VENDOR = {'claude': ['codex-chatgpt'], 'codex': ['claude'], 'agy': ['claude', 'codex-chatgpt'],
-                'grok': ['claude', 'codex-chatgpt'], 'unknown': ['codex-chatgpt', 'claude']}
+OTHER_VENDOR = _vendors.OTHER_VENDOR
+vendor_of = _vendors.vendor_of
+detect_author = _vendors.detect_author
 
 
 def runs_root():
     return ledger.state_root() / 'checks'
 
 
-def vendor_of(backend):
-    """The company behind a review backend, as far as its name says: presets and the claude:/codex: forms."""
-    name = backend.split('@', 1)[0]
-    if name in ('claude', 'claude-api') or name.startswith('claude:'):
-        return 'claude'
-    if name in ('codex', 'codex-chatgpt', 'codex-search', 'codex-api', 'openai-plan') or name.startswith(('codex:', 'openai-plan:')):
-        return 'codex'
-    if name.startswith('ollama:'):
-        return 'local'
-    return 'unknown'
-
-
 def program_of(backend):
     """The program a backend runs, for the preflight check that it is installed."""
-    name = backend.split('@', 1)[0]
-    if name in ('claude', 'claude-api'):
-        return 'claude'
-    if name in ('codex', 'codex-chatgpt', 'codex-search', 'codex-api'):
-        return 'codex'
-    if name == 'openai-plan' or name.startswith('openai-plan:'):
-        return 'openai-plan'
-    if name.startswith('ollama:'):
-        return 'ollama'
-    command = backend.split(':', 1)[1] if name.startswith(('claude:', 'codex:')) else backend
-    try:
-        words = harness.split_command(command)  # Windows keeps backslashes in paths
-    except ValueError:
-        return None
-    return words[0] if words else None
+    return _vendors.program_of(backend, harness.split_command)
 
 
 def shell_word(word):
     """One word quoted for the platform's shell: sh on POSIX, cmd.exe on Windows."""
     return subprocess.list2cmdline([word]) if os.name == 'nt' else shlex.quote(word)
-
-
-def detect_author(env=None):
-    """The agent this command runs under, from the variables each CLI sets for the commands it runs."""
-    env = os.environ if env is None else env
-    if env.get('CLAUDECODE'):
-        return 'claude'
-    if any(env.get(k) for k in ('CODEX_SANDBOX', 'CODEX_SANDBOX_NETWORK_DISABLED', 'CODEX_THREAD_ID')):
-        return 'codex'
-    return 'unknown'
 
 
 def pick_reviewer(author, which=shutil.which):

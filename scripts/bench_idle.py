@@ -13,9 +13,9 @@ without spawning `ps` or `top`. Linux uses `/proc` for CPU and RSS, including
 CPU from reaped children. Other Unix systems fall back to `ps`.
 
 Examples:
-  /opt/homebrew/bin/python3 scripts/bench_idle.py --duration 15
-  /opt/homebrew/bin/python3 scripts/bench_idle.py --bin cli/target/release/ringo --max-cpu-pct 1.0
-  /opt/homebrew/bin/python3 scripts/bench_idle.py --pid 12345 --gpu --duration 30
+  python3 scripts/bench_idle.py --duration 15
+  python3 scripts/bench_idle.py --bin cli/target/release/ringo --max-cpu-pct 1.0
+  python3 scripts/bench_idle.py --pid 12345 --gpu --duration 30
 """
 
 from __future__ import annotations
@@ -90,7 +90,8 @@ _MACOS_TICK_TO_SEC: float | None = None
 def _init_macos_libproc() -> tuple[ctypes.CDLL, float]:
     global _MACOS_LIBSYSTEM, _MACOS_TICK_TO_SEC
     if _MACOS_LIBSYSTEM is None or _MACOS_TICK_TO_SEC is None:
-        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        import ctypes.util
+        lib = ctypes.CDLL(ctypes.util.find_library("System") or "/usr/lib/libSystem.B.dylib")
         tb = _MachTimebaseInfo()
         lib.mach_timebase_info(ctypes.byref(tb))
         _MACOS_LIBSYSTEM = lib
