@@ -709,9 +709,7 @@ impl AuditSummary {
     }
 }
 
-/// Append-only SHA-256 hash-chained span logger rooted at `<session_dir>/spans.jsonl`. The shell and the local
-/// worker both append to it, so each `record` takes the chain's head from the file under an exclusive lock rather
-/// than from memory: two writers never fork the chain or reuse a span id.
+/// The end of the chain as this writer last left it, so an append need not read the whole file again.
 #[derive(Clone, Debug)]
 struct TraceTailCache {
     len: u64,
@@ -723,6 +721,9 @@ struct TraceTailCache {
 
 const TAIL_VERIFY_BYTES: usize = 128;
 
+/// Append-only SHA-256 hash-chained span logger rooted at `<session_dir>/spans.jsonl`. The shell and the local
+/// worker both append to it, so each `record` takes the chain's head from the file under an exclusive lock rather
+/// than from memory: two writers never fork the chain or reuse a span id.
 #[derive(Clone, Debug)]
 pub struct TraceChain {
     path: std::path::PathBuf,
@@ -1008,12 +1009,15 @@ impl TraceChain {
             }
             _ => None,
         };
+        // a last line another writer left unfinished is closed first, so this span has a line of its own
+        let mut unfinished = false;
         let (line_count, prev_hash) = match cached {
             Some(pair) => pair,
             None => {
                 let mut raw_bytes = Vec::new();
                 f.seek(SeekFrom::Start(0))?;
                 f.read_to_end(&mut raw_bytes)?;
+                unfinished = raw_bytes.last().is_some_and(|b| *b != b'\n');
                 let raw = String::from_utf8_lossy(&raw_bytes);
                 let mut count = 0usize;
                 let mut last_line = None;
@@ -1055,7 +1059,8 @@ impl TraceChain {
             span_hash: String::new(),
         };
         span.span_hash = Self::compute_hash(&span);
-        let mut bytes = serde_json::to_vec(&span)?;
+        let mut bytes = if unfinished { vec![b'\n'] } else { Vec::new() };
+        serde_json::to_writer(&mut bytes, &span)?;
         bytes.push(b'\n');
         f.seek(SeekFrom::End(0))?;
         if let Err(err) = f.write_all(&bytes) {
@@ -1077,7 +1082,9 @@ impl TraceChain {
     /// Verifies SHA-256 hash chain, Merkle root, causal DAG, provenance drift, token reconciliation,
     /// feature activations, and training eligibility for `session_dir`.
     pub fn audit(session_dir: &Path) -> (AuditSummary, Vec<TraceSpan>) {
-        let raw = fs::read_to_string(session_dir.join(SPANS_FILE)).unwrap_or_default();
+        // read as `record` reads it: bytes that are not UTF-8 break the chain at their line, not hide every span
+        let raw = fs::read(session_dir.join(SPANS_FILE)).unwrap_or_default();
+        let raw = String::from_utf8_lossy(&raw);
         let mut spans = Vec::new();
         let mut unreadable = None;
         for (idx, line) in raw.lines().filter(|l| !l.trim().is_empty()).enumerate() {
@@ -2016,6 +2023,60 @@ mod tests {
         let report = TraceChain::format_audit_report(&dir);
         assert!(report.contains("1 thought"), "{report}");
         assert!(report.contains("10 reasoning"), "{report}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_span_after_an_unfinished_or_garbled_line_gets_a_line_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("ringo-trace-tail-{}", crate::task::request_id()));
+        let path = dir.join(SPANS_FILE);
+        let record = |chain: &mut TraceChain| {
+            let kind = SpanKind::ModelCall;
+            let none = (None, None, None, None);
+            chain
+                .record(
+                    None,
+                    "e1-#1",
+                    10,
+                    kind,
+                    "codex",
+                    None,
+                    "a",
+                    Vec::new(),
+                    none.0,
+                    none.1,
+                    none.2,
+                    none.3,
+                )
+                .unwrap()
+        };
+        let mut chain = TraceChain::open(&dir);
+        let first = record(&mut chain);
+        // another writer left out the newline: the span before is whole, and the chain goes on from it
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        let second = record(&mut chain);
+        assert_eq!(
+            (second.span_id.as_str(), &second.prev_hash),
+            ("sp:0002", &first.span_hash)
+        );
+        let third = record(&mut TraceChain::open(&dir));
+        assert_eq!(
+            (third.span_id.as_str(), &third.prev_hash),
+            ("sp:0003", &second.span_hash)
+        );
+        let (summary, _) = TraceChain::audit(&dir);
+        assert!(summary.chain_intact && summary.total_spans == 3, "{summary:?}");
+        // bytes that are not UTF-8 are a break that the audit shows, with the spans around it
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut file, b"{\"torn\xe2\x82").unwrap();
+        drop(file);
+        record(&mut chain);
+        let (summary, _) = TraceChain::audit(&dir);
+        assert_eq!(
+            (summary.chain_intact, summary.total_spans, summary.broken_at),
+            (false, 4, Some(3))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

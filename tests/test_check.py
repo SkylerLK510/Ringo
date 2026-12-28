@@ -1,4 +1,6 @@
 """Offline checks of `ringo check`: fake reviewers only, no model calls."""
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -6,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'src'))
@@ -160,6 +163,22 @@ class CheckTest(unittest.TestCase):
         self.assertTrue(ran.exists())
         self.assertIn('changed since', r['checks_trusted']['why'])
 
+    def test_another_ref_that_is_broken_does_not_hide_where_the_branch_left_main(self):
+        git = lambda *args: check.git(self.repo, *args)
+        base = git('rev-parse', 'HEAD')
+        git('branch', '-M', 'main')
+        git('checkout', '-q', '-b', 'topic')
+        for n in range(2):
+            git('commit', '-q', '--allow-empty', '-m', f'change {n}')
+        self.assertEqual(check.branch_point(self.repo), base)
+        refs = Path(git('rev-parse', '--absolute-git-dir')) / 'refs'
+        (refs / 'heads' / 'broken').write_text('not a commit\n')
+        (refs / 'remotes' / 'origin').mkdir(parents=True)
+        (refs / 'remotes' / 'origin' / 'HEAD').write_text('ref: refs/remotes/origin/gone\n')
+        self.assertEqual(check.branch_point(self.repo), base)
+        git('checkout', '-q', 'main')
+        self.assertIsNone(check.branch_point(self.repo))
+
     def test_a_checks_file_committed_on_the_branch_is_not_trusted_either(self):
         self.git('branch', '-M', 'main')
         self.commit_checks([{'name': 'unit', 'run': PASS}])
@@ -168,6 +187,21 @@ class CheckTest(unittest.TestCase):
         code, r = self.run_check('--no-review')  # uncommitted m.py: base is HEAD, which has the edit
         self.assertEqual(r['verdict'], 'blocked', r)
         self.assertIn('changed since', r['reason'])
+
+    def test_a_failure_to_find_the_branch_point_is_blocked(self):
+        self.commit_checks([{'name': 'unit', 'run': PASS}])
+        real = check.git
+
+        def git(repo, *args, **kwargs):
+            if args[0] == 'for-each-ref':
+                raise RuntimeError('git for-each-ref: broken')
+            return real(repo, *args, **kwargs)
+        with mock.patch.object(check, 'git', git), mock.patch.dict(os.environ, self.env, clear=True), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            code = check.main(['--repo', str(self.repo), '--no-review'])
+        r = json.loads(out.getvalue().strip().splitlines()[-1])
+        self.assertEqual((code, r['verdict']), (2, 'blocked'), r)
+        self.assertIn('for-each-ref: broken', r['reason'])
 
     def test_a_bad_checks_file_is_blocked(self):
         (self.repo / '.ringo').mkdir()

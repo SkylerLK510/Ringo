@@ -144,24 +144,20 @@ class tempfile_index:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
-_DEFAULT_BRANCH_REFS = (
-    ('refs/remotes/origin/HEAD', 'origin/HEAD'),
-    ('refs/remotes/origin/main', 'origin/main'),
-    ('refs/remotes/origin/master', 'origin/master'),
-    ('refs/heads/main', 'main'),
-    ('refs/heads/master', 'master'),
-)
+_DEFAULT_BRANCH_REFS = ('refs/remotes/origin/HEAD', 'refs/remotes/origin/main', 'refs/remotes/origin/master',
+                        'refs/heads/main', 'refs/heads/master')
 
 
 def branch_point(repo, head=None):
     """Where HEAD left the default branch, or None when HEAD is on it (or there is none)."""
     if head is None:
         head = git(repo, 'rev-parse', 'HEAD')
-    refs_raw = git(repo, 'show-ref', check=False)
-    existing = {parts[1] for line in refs_raw.splitlines() if len(parts := line.split(None, 1)) == 2}
-    for full_ref, _short_ref in _DEFAULT_BRANCH_REFS:
-        if full_ref in existing:
-            base = git(repo, 'merge-base', 'HEAD', full_ref, check=False)
+    # Only these refs are asked for, and a failure is raised: checks_changed trusts the answer, so another ref that is
+    # broken or oddly named must not make a branch look like it has no branch point.
+    existing = git(repo, 'for-each-ref', '--format=%(refname)', *_DEFAULT_BRANCH_REFS).splitlines()
+    for ref in _DEFAULT_BRANCH_REFS:
+        if ref in existing:
+            base = git(repo, 'merge-base', 'HEAD', ref, check=False)
             if base and base != head:
                 return base
     return None
@@ -531,7 +527,11 @@ def main(argv=None):
         receipt['change']['note'] = 'base defaulted to head~1'
 
     declared = [c['run'] for c in checks if c.get('declared')]
-    changed = declared and checks_changed(repo, base, branch_base=branch_base)
+    try:
+        changed = declared and checks_changed(repo, base, branch_base=branch_base)
+    except RuntimeError as exc:
+        return blocked(f'who wrote {CHECKS_FILE} cannot be resolved: {exc}', 'fix the repository, then run it again',
+                       folder)
     if changed and not args.trust_checks:
         receipt['checks_to_trust'] = declared
         return blocked(f'{changed}, so its commands were not run: the change being checked could have written them '

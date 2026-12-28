@@ -286,10 +286,6 @@ pub enum Selection {
     Python,
 }
 
-/// The release gate for the native runtime. RINGO_PINNED (set by releases.py when it runs a native release's
-/// bundled binary) is honoured only when this program is that bundle's binary. Without it, any release state
-/// that exists hands the run to Python; with none, this binary runs as checkout code, as ringo.py would run its
-/// own checkout. On platforms other than macOS and Linux the Python runtime always runs.
 fn sha256_file(path: &std::path::Path) -> Result<String> {
     use sha2::Digest;
     let mut file = std::fs::File::open(path)?;
@@ -298,6 +294,10 @@ fn sha256_file(path: &std::path::Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// The release gate for the native runtime. RINGO_PINNED (set by releases.py when it runs a native release's
+/// bundled binary) is honoured only when this program is that bundle's binary. Without it, any release state
+/// that exists hands the run to Python; with none, this binary runs as checkout code, as ringo.py would run its
+/// own checkout. On platforms other than macOS and Linux the Python runtime always runs.
 pub fn select(home: &std::path::Path) -> Result<Selection> {
     if !cfg!(unix) {
         return Ok(Selection::Python);

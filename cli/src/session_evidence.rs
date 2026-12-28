@@ -304,8 +304,7 @@ impl SessionEvidenceStore {
                 break;
             }
             total_lines += 1;
-            let trimmed = buf.strip_suffix('\n').unwrap_or(&buf);
-            let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+            let trimmed = buf.lines().next().unwrap_or(""); // a `\r` is dropped only before a newline
             if total_lines >= req_start && total_lines <= collect_end {
                 if !content.is_empty() {
                     content.push('\n');
@@ -836,6 +835,11 @@ mod tests {
         assert_eq!(clamped.end_line, 3);
         assert_eq!(clamped.total_lines, 3);
         assert!(clamped.content.contains("third"), "{:?}", clamped.content);
+
+        // a carriage return that ends no line is part of the evidence
+        let bare = store.ingest("bash", "test", "first\r\nsecond\r").unwrap();
+        let slice = store.hydrate_lines(&bare.id, 1, 2).unwrap();
+        assert_eq!(slice.content, "    1 | first\n    2 | second\r");
 
         let _ = fs::remove_dir_all(&dir);
     }

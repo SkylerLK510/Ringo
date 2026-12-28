@@ -957,117 +957,8 @@ fn cached_prebuilt(dir: &Path, asset: &ReleaseAsset) -> bool {
         && verify_file_sha256(&dir.join(bin_name()), meta["binary_sha256"].as_str().unwrap_or(""))
 }
 
-/// Extracts the member path from a `tar -tvf` listing line (supporting both GNU and BSD tar formats).
-fn is_hhmm(tok: &str) -> bool {
-    let b = tok.as_bytes();
-    b.len() == 5
-        && b[0].is_ascii_digit()
-        && b[1].is_ascii_digit()
-        && b[2] == b':'
-        && b[3].is_ascii_digit()
-        && b[4].is_ascii_digit()
-}
-
-fn is_iso_date(tok: &str) -> bool {
-    let b = tok.as_bytes();
-    b.len() == 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b.iter()
-            .enumerate()
-            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
-}
-
-fn is_bsd_month(tok: &str) -> bool {
-    matches!(
-        tok,
-        "Jan" | "Feb" | "Mar" | "Apr" | "May" | "Jun" | "Jul" | "Aug" | "Sep" | "Oct" | "Nov" | "Dec"
-    )
-}
-
-fn tar_verbose_member_name(line: &str) -> Option<&str> {
-    if !line.starts_with(['-', 'd']) || line.contains('\r') {
-        return None;
-    }
-    // Advance past whitespace-delimited fields while tracking exact byte offsets so spaces in filenames stay intact.
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut tokens: [(&str, usize); 8] = [("", 0); 8];
-    let mut count = 0;
-    while count < 8 {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        tokens[count] = (&line[start..i], i);
-        count += 1;
-    }
-    // GNU tar: perms owner/group size YYYY-MM-DD HH:MM name (5 fields before name)
-    if count >= 5 && tokens[2].0.bytes().all(|b| b.is_ascii_digit()) && is_iso_date(tokens[3].0) && is_hhmm(tokens[4].0)
-    {
-        return line[tokens[4].1..].strip_prefix(' ').filter(|n| !n.is_empty());
-    }
-    // BSD/macOS tar: perms links owner group size Mon DD (HH:MM|YYYY) name (8 fields before name)
-    if count == 8
-        && tokens[1].0.bytes().all(|b| b.is_ascii_digit())
-        && tokens[4].0.bytes().all(|b| b.is_ascii_digit())
-        && is_bsd_month(tokens[5].0)
-        && (1..=2).contains(&tokens[6].0.len())
-        && tokens[6].0.bytes().all(|b| b.is_ascii_digit())
-        && (is_hhmm(tokens[7].0) || (tokens[7].0.len() == 4 && tokens[7].0.bytes().all(|b| b.is_ascii_digit())))
-    {
-        return line[tokens[7].1..].strip_prefix(' ').filter(|n| !n.is_empty());
-    }
-    None
-}
-
 /// The names in an archive, refused when one would land outside the folder it is unpacked into.
 fn safe_members(archive: &Path) -> Result<(), String> {
-    let types = Command::new("tar")
-        .arg("-tvf")
-        .arg(archive)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|e| format!("tar could not run: {e}"))?;
-    if !types.status.success() {
-        return Err("it is not an archive tar can read".into());
-    }
-    let listing = String::from_utf8_lossy(&types.stdout);
-    let mut parsed_names: Vec<&str> = Vec::new();
-    let mut all_parsed = true;
-    for line in listing.lines() {
-        if !line.starts_with(['-', 'd']) {
-            return Err("it contains links or special files".into());
-        }
-        if all_parsed {
-            if let Some(name) = tar_verbose_member_name(line) {
-                parsed_names.push(name);
-            } else {
-                all_parsed = false;
-            }
-        }
-    }
-    let bad_name = |n: &str| {
-        n.starts_with('/')
-            || n.trim_start().starts_with('/')
-            || n.contains('\\')
-            || n.contains(':')
-            || n.split('/').any(|part| part == "..")
-    };
-    if all_parsed {
-        return match parsed_names.into_iter().find(|n| bad_name(n)) {
-            Some(bad) => Err(format!("it holds a file outside its folder ({bad})")),
-            None => Ok(()),
-        };
-    }
-    // Fallback for unusual tar output formats.
     let out = Command::new("tar")
         .arg("-tf")
         .arg(archive)
@@ -1078,8 +969,25 @@ fn safe_members(archive: &Path) -> Result<(), String> {
     if !out.status.success() {
         return Err("it is not an archive tar can read".into());
     }
+    let types = Command::new("tar")
+        .arg("-tvf")
+        .arg(archive)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| format!("tar could not run: {e}"))?;
+    if !types.status.success()
+        || String::from_utf8_lossy(&types.stdout)
+            .lines()
+            .any(|line| !line.starts_with(['-', 'd']))
+    {
+        return Err("it contains links or special files".into());
+    }
     let names = String::from_utf8_lossy(&out.stdout);
-    match names.lines().find(|n| bad_name(n)) {
+    match names
+        .lines()
+        .find(|n| n.starts_with('/') || n.contains('\\') || n.contains(':') || n.split('/').any(|part| part == ".."))
+    {
         Some(bad) => Err(format!("it holds a file outside its folder ({bad})")),
         None => Ok(()),
     }
@@ -3754,37 +3662,5 @@ print(rid)
         drop(_held_orphan_lock);
         drop(_held_old_lock);
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn tar_verbose_member_name_parses_gnu_bsd_and_rejects_ambiguous() {
-        assert_eq!(
-            tar_verbose_member_name("-rw-r--r-- root/root 123 2026-01-02 03:04 dir/my file.txt"),
-            Some("dir/my file.txt")
-        );
-        assert_eq!(
-            tar_verbose_member_name("-rw-r--r--  1 user staff  42 Jan  5 12:34 dir/bsd file.txt"),
-            Some("dir/bsd file.txt")
-        );
-        assert_eq!(
-            tar_verbose_member_name("drwxr-xr-x  0 user staff   0 Dec 27  2026 dir/"),
-            Some("dir/")
-        );
-        assert_eq!(
-            tar_verbose_member_name("lrwxr-xr-x  0 user staff   0 Dec 27 12:34 a -> b"),
-            None
-        );
-        assert_eq!(
-            tar_verbose_member_name("-rw-r--r--  1 user Domain Users 42 Jan  5 12:34 dir/a.txt"),
-            None
-        );
-        assert_eq!(
-            tar_verbose_member_name("-rw-r--r-- root/root 123 2026-01-02 03:04 "),
-            None
-        );
-        assert_eq!(
-            tar_verbose_member_name("-rw-r--r-- root/root 123 2026-01-02 03:04 a\rb"),
-            None
-        );
     }
 }
