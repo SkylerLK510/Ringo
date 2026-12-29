@@ -213,14 +213,53 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+fn mcp_config_paths(
+    home: Option<&std::path::Path>,
+    claude_dir: Option<&std::path::Path>,
+    codex_home: Option<&std::path::Path>,
+    xdg_config: Option<&std::path::Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !paths.contains(&p) {
+            paths.push(p);
+        }
+    };
+    if let Some(dir) = claude_dir {
+        push_unique(dir.join(".claude.json"));
+        push_unique(dir.join("settings.json"));
+    } else if let Some(h) = home {
+        push_unique(h.join(".claude.json"));
+        push_unique(h.join(".claude").join("settings.json"));
+    }
+    if let Some(dir) = codex_home {
+        push_unique(dir.join("config.toml"));
+    } else if let Some(h) = home {
+        push_unique(h.join(".codex").join("config.toml"));
+    }
+    if let Some(xdg) = xdg_config {
+        push_unique(xdg.join("claude").join("settings.json"));
+        push_unique(xdg.join("codex").join("config.toml"));
+    }
+    paths
+}
+
 /// Reads local Claude Code and Codex config files once to detect configured MCP servers (zero model calls).
 fn mcp_config_blob() -> String {
-    let Some(home) = home_dir() else { return String::new() };
-    let paths = [
-        home.join(".claude.json"),
-        home.join(".claude").join("settings.json"),
-        home.join(".codex").join("config.toml"),
-    ];
+    let home = home_dir();
+    let claude_dir = env_path("CLAUDE_CONFIG_DIR");
+    let codex_home = env_path("CODEX_HOME");
+    let xdg_config = env_path("XDG_CONFIG_HOME");
+    let paths = mcp_config_paths(
+        home.as_deref(),
+        claude_dir.as_deref(),
+        codex_home.as_deref(),
+        xdg_config.as_deref(),
+    );
     let mut blob = String::new();
     for p in paths {
         if let Ok(text) = std::fs::read_to_string(&p) {
@@ -256,18 +295,30 @@ fn probe_github() -> (bool, String) {
 }
 
 fn probe_git(repo: &Path) -> (bool, String) {
-    let ver = Command::new("git").arg("--version").stdin(Stdio::null()).output();
+    let (ver, remote) = std::thread::scope(|s| {
+        let h_ver = s.spawn(|| Command::new("git").arg("--version").stdin(Stdio::null()).output());
+        let h_rem = s.spawn(|| {
+            Command::new("git")
+                .args(["remote", "get-url", "origin"])
+                .current_dir(repo)
+                .stdin(Stdio::null())
+                .output()
+        });
+        (
+            h_ver
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("git version probe panicked"))),
+            h_rem
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("git remote probe panicked"))),
+        )
+    });
     let Ok(v) = ver else {
         return (false, "git not installed".into());
     };
     if !v.status.success() {
         return (false, "git not runnable".into());
     }
-    let remote = Command::new("git")
-        .args(["remote", "get-url", "origin"])
-        .current_dir(repo)
-        .stdin(Stdio::null())
-        .output();
     match remote {
         Ok(r) if r.status.success() => {
             let url = String::from_utf8_lossy(&r.stdout).trim().to_string();
@@ -590,5 +641,41 @@ mod tests {
         assert_eq!(find_connector("ClickUp").unwrap().id, "clickup");
         assert_eq!(find_connector("confluence").unwrap().id, "jira");
         assert!(find_connector("unknown_service").is_none());
+    }
+}
+
+#[cfg(test)]
+mod mcp_config_path_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn mcp_config_paths_respects_claude_codex_and_xdg_env() {
+        let paths = mcp_config_paths(
+            Some(Path::new("/home/u")),
+            Some(Path::new("/custom/claude")),
+            Some(Path::new("/custom/codex")),
+            Some(Path::new("/custom/xdg")),
+        );
+        assert!(paths.contains(&PathBuf::from("/custom/claude/.claude.json")));
+        assert!(paths.contains(&PathBuf::from("/custom/claude/settings.json")));
+        assert!(paths.contains(&PathBuf::from("/custom/codex/config.toml")));
+        assert!(paths.contains(&PathBuf::from("/custom/xdg/claude/settings.json")));
+        assert!(!paths.contains(&PathBuf::from("/home/u/.claude.json")));
+        assert!(!paths.contains(&PathBuf::from("/home/u/.codex/config.toml")));
+    }
+
+    #[test]
+    fn mcp_config_paths_falls_back_to_home_and_handles_empty() {
+        let paths = mcp_config_paths(Some(Path::new("/home/u")), None, None, None);
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/home/u/.claude.json"),
+                PathBuf::from("/home/u/.claude/settings.json"),
+                PathBuf::from("/home/u/.codex/config.toml"),
+            ]
+        );
+        assert!(mcp_config_paths(None, None, None, None).is_empty());
     }
 }

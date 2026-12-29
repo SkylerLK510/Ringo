@@ -10,7 +10,7 @@ Ringo runs a task as isolated, single-turn model calls assembled in code, prefer
 ## Hard stops
 
 - **`RINGO_PIPELINE_CHILD` is set:** never start Ringo; do the task directly.
-- **Only `RINGO_CHILD` is set:** `review`, `design`, `check`, `wait` and `last` only.
+- **Only `RINGO_CHILD` is set:** `review`, `design`, `check`, `wait`, `last`, `verdict`, `note` and `learn` only.
 - One bounded run per task. Never prepopulate review, grade, or evidence files, and never substitute your own review or a fake backend for Ringo's.
 
 ## When to offload

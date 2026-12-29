@@ -194,37 +194,128 @@ impl SessionEvidenceStore {
 
     /// Lists all indexed evidence entries in insertion order (deduplicated by ID).
     pub fn list_entries(&self) -> Vec<EvidenceEntry> {
-        let Ok(raw) = fs::read_to_string(&self.index_path) else {
+        let Ok(file) = fs::File::open(&self.index_path) else {
             return Vec::new();
         };
+        let mut reader = io::BufReader::new(file);
+        let mut buf = Vec::new();
         let mut seen = HashMap::new();
         let mut out = Vec::new();
-        for line in raw.lines() {
-            if let Ok(entry) = serde_json::from_str::<EvidenceEntry>(line)
-                && seen.insert(entry.id.clone(), ()).is_none()
-            {
-                out.push(entry);
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    let trimmed = line.strip_suffix('\n').unwrap_or(&line);
+                    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+                    if let Ok(entry) = serde_json::from_str::<EvidenceEntry>(trimmed)
+                        && seen.insert(entry.id.clone(), ()).is_none()
+                    {
+                        out.push(entry);
+                    }
+                }
             }
         }
         out
     }
 
+    /// Counts unique indexed evidence entries while streaming line-by-line (matching `list_entries` schema validation).
+    pub fn count_entries(&self) -> usize {
+        let Ok(file) = fs::File::open(&self.index_path) else {
+            return 0;
+        };
+        let mut reader = io::BufReader::new(file);
+        let mut buf = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    let trimmed = line.strip_suffix('\n').unwrap_or(&line);
+                    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+                    if let Ok(entry) = serde_json::from_str::<EvidenceEntry>(trimmed) {
+                        seen.insert(entry.id);
+                    }
+                }
+            }
+        }
+        seen.len()
+    }
+
+    fn resolve_path(&self, id: &str) -> Result<(PathBuf, bool), String> {
+        if id == "record" || id == "record.md" {
+            Ok((self.session_dir.join("record.md"), true))
+        } else {
+            Ok((self.blob_path(id)?, false))
+        }
+    }
+
     /// Reads the raw text of an evidence handle (or `"record.md"` for the session's conversation record).
     pub fn read_raw(&self, id: &str) -> Result<String, String> {
-        if id == "record" || id == "record.md" {
-            let path = self.session_dir.join("record.md");
-            return fs::read_to_string(&path).map_err(|e| format!("session record.md not available: {e}"));
-        }
-        let path = self.blob_path(id)?;
-        fs::read_to_string(&path).map_err(|_| format!("evidence '{id}' not found in {}", self.root.display()))
+        let (path, is_record) = self.resolve_path(id)?;
+        fs::read_to_string(&path).map_err(|e| {
+            if is_record {
+                format!("session record.md not available: {e}")
+            } else {
+                format!("evidence '{id}' not found in {}", self.root.display())
+            }
+        })
     }
 
     /// Hydrates a 1-indexed inclusive line slice from an evidence handle, enforcing Guardrail G4
     /// (`MAX_HYDRATE_LINES` cap per call).
     pub fn hydrate_lines(&self, id: &str, start_line: usize, end_line: usize) -> Result<HydrationSlice, String> {
-        let raw = self.read_raw(id)?;
-        let lines: Vec<&str> = raw.lines().collect();
-        let total_lines = lines.len();
+        use std::fmt::Write as FmtWrite;
+        let (path, is_record) = self.resolve_path(id)?;
+        let file = fs::File::open(&path).map_err(|e| {
+            if is_record {
+                format!("session record.md not available: {e}")
+            } else {
+                format!("evidence '{id}' not found in {}", self.root.display())
+            }
+        })?;
+        let mut reader = io::BufReader::new(file);
+        let req_start = start_line.max(1);
+        let req_end = if end_line == 0 {
+            req_start.saturating_add(MAX_HYDRATE_LINES - 1)
+        } else {
+            end_line.max(req_start)
+        };
+        let cap_end = req_start.saturating_add(MAX_HYDRATE_LINES - 1);
+        let collect_end = req_end.min(cap_end);
+
+        let mut buf = String::new();
+        let mut content = String::new();
+        let mut last_line = String::new();
+        let mut total_lines = 0usize;
+        loop {
+            buf.clear();
+            let n = reader.read_line(&mut buf).map_err(|e| {
+                if is_record {
+                    format!("session record.md not available: {e}")
+                } else {
+                    format!("evidence '{id}' not found in {}", self.root.display())
+                }
+            })?;
+            if n == 0 {
+                break;
+            }
+            total_lines += 1;
+            let trimmed = buf.lines().next().unwrap_or(""); // a `\r` is dropped only before a newline
+            if total_lines >= req_start && total_lines <= collect_end {
+                if !content.is_empty() {
+                    content.push('\n');
+                }
+                let _ = write!(content, "{total_lines:>5} | {trimmed}");
+            }
+            if req_start > total_lines {
+                last_line.clear();
+                last_line.push_str(trimmed);
+            }
+        }
         if total_lines == 0 {
             return Ok(HydrationSlice {
                 id: id.to_string(),
@@ -245,14 +336,9 @@ impl SessionEvidenceStore {
         let max_end = start.saturating_add(MAX_HYDRATE_LINES - 1);
         let truncated = requested_end > max_end && max_end < total_lines;
         let actual_end = requested_end.min(max_end).min(total_lines);
-
-        let mut content = String::new();
-        for (offset, line) in lines[(start - 1)..actual_end].iter().enumerate() {
-            let ln = start + offset;
-            if !content.is_empty() {
-                content.push('\n');
-            }
-            content.push_str(&format!("{ln:>5} | {line}"));
+        if req_start > total_lines {
+            content.clear();
+            let _ = write!(content, "{total_lines:>5} | {last_line}");
         }
         let warning = truncated.then(|| {
             format!(
@@ -606,12 +692,7 @@ fn handle_search(store: &SessionEvidenceStore, args: &Value) -> Result<String, S
 
 fn handle_ledger_read(session_dir: &Path) -> Result<String, String> {
     let ledger = crate::state_ledger::StateLedger::load(session_dir);
-    let brief = ledger.render_epoch_brief(
-        0,
-        SessionEvidenceStore::open(session_dir).list_entries().len(),
-        None,
-        true,
-    );
+    let brief = ledger.render_epoch_brief(0, SessionEvidenceStore::open(session_dir).count_entries(), None, true);
     Ok(brief.xml)
 }
 
@@ -728,6 +809,37 @@ mod tests {
             .collect();
         assert_eq!(replies.len(), 1);
         assert_eq!(replies[0]["id"], 7);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn count_entries_matches_list_entries_on_malformed_lines_and_hydrate_clamps() {
+        let dir = temp_dir("count-parity");
+        let store = SessionEvidenceStore::open(&dir);
+        let entry = store.ingest("bash", "test", "first\nsecond\nthird\n").unwrap();
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("evidence").join("index.jsonl"))
+            .unwrap();
+        use std::io::Write;
+        f.write_all(b"{\"id\":\"partial-only\"}\n").unwrap();
+        f.write_all(b"\xff\xfeinvalid-utf8\n").unwrap();
+        drop(f);
+
+        assert_eq!(store.count_entries(), 1);
+        assert_eq!(store.list_entries().len(), 1);
+
+        let clamped = store.hydrate_lines(&entry.id, 999, 1005).unwrap();
+        assert_eq!(clamped.start_line, 3);
+        assert_eq!(clamped.end_line, 3);
+        assert_eq!(clamped.total_lines, 3);
+        assert!(clamped.content.contains("third"), "{:?}", clamped.content);
+
+        // a carriage return that ends no line is part of the evidence
+        let bare = store.ingest("bash", "test", "first\r\nsecond\r").unwrap();
+        let slice = store.hydrate_lines(&bare.id, 1, 2).unwrap();
+        assert_eq!(slice.content, "    1 | first\n    2 | second\r");
 
         let _ = fs::remove_dir_all(&dir);
     }

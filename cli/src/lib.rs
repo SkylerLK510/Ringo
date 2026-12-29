@@ -1784,7 +1784,13 @@ pub fn release_home(exe: Option<&Path>, state: &Path, commit: &str) -> PathBuf {
 }
 
 fn release_runtime_home(exe: Option<&Path>, state: &Path, commit: &str) -> (PathBuf, &'static str) {
-    if let Some(dir) = exe.and_then(Path::parent).filter(|dir| dir.join("ringo.py").is_file()) {
+    // A hand-unpacked install can still have the previous release's runtime beside the replaced binary.
+    if let Some(dir) = exe.and_then(Path::parent).filter(|dir| dir.join("ringo.py").is_file())
+        && std::fs::read_to_string(dir.join(".ringo-commit")).map_or_else(
+            |err| err.kind() == std::io::ErrorKind::NotFound,
+            |id| id.trim() == commit,
+        )
+    {
         return (dir.to_path_buf(), "beside executable");
     }
     (state.join("install").join(commit), "installed runtime bundle")
@@ -1859,7 +1865,7 @@ fn load_global_cache_ttl(root: &Path) -> HashMap<Agent, context_policy::LearnedT
     let pairs = read_global_cache_ttl(root).unwrap_or_default();
     let known = pairs.into_iter().filter_map(|(name, learned)| {
         let agent = Agent::from_name(&name)?;
-        let default_s = agent.spec().adapter.protocol().cache_ttl_s();
+        let default_s = agent.spec().adapter.protocol().cache_ttl_s()?;
         learned.holds(default_s, now).then_some((agent, learned))
     });
     known.collect()
@@ -2821,7 +2827,9 @@ impl Session {
         let now = limits::unix_now();
         for (name, learned) in observed_ttls {
             if let Some(agent) = Agent::from_name(&name) {
-                let default_s = agent.spec().adapter.protocol().cache_ttl_s();
+                let Some(default_s) = agent.spec().adapter.protocol().cache_ttl_s() else {
+                    continue;
+                };
                 if !learned.holds(default_s, now) {
                     continue;
                 }
@@ -3358,7 +3366,8 @@ impl Session {
     /// What the cost model takes `agent`'s tokens to cost (see `context_policy::Price`).
     pub fn price_of(&self, agent: Agent) -> context_policy::Price {
         self.context_price
-            .unwrap_or_else(|| agent.spec().adapter.protocol().price_model())
+            .or_else(|| agent.spec().adapter.protocol().price_model())
+            .unwrap_or(context_policy::Price::TOKENS)
     }
 
     /// Pure preview of what Ringo's adaptive compaction policy will do on `agent`'s next turn (zero I/O, zero model calls).
@@ -3379,7 +3388,7 @@ impl Session {
             .collect();
         let last = mine.last();
         let idle_s = self.idle_secs(agent, last.map(|j| **j));
-        let ttl_s = self.effective_cache_ttl_s(agent);
+        let ttl_s = self.effective_cache_ttl_s(agent)?;
         let cold = idle_s.is_some_and(|i| i > ttl_s);
         let price = self.price_of(agent);
         // Estimate lean handoff record size without running git diff; bounded conservatively at 1.5k tokens if unknown.
@@ -3415,13 +3424,15 @@ impl Session {
     }
 
     /// How long `agent`'s prompt cache is taken to live, in seconds: as its own resumed turns showed lately, or else
-    /// the adapter's assumption.
-    pub(crate) fn effective_cache_ttl_s(&self, agent: Agent) -> u64 {
-        let default_s = agent.spec().adapter.protocol().cache_ttl_s();
-        self.observed_cache_ttl
-            .get(&agent)
-            .filter(|l| l.holds(default_s, limits::unix_now()))
-            .map_or(default_s, |l| l.ttl_s)
+    /// the adapter's assumption. Returns `None` for adapters without a measured or defined cache TTL.
+    pub(crate) fn effective_cache_ttl_s(&self, agent: Agent) -> Option<u64> {
+        let default_s = agent.spec().adapter.protocol().cache_ttl_s()?;
+        Some(
+            self.observed_cache_ttl
+                .get(&agent)
+                .filter(|l| l.holds(default_s, limits::unix_now()))
+                .map_or(default_s, |l| l.ttl_s),
+        )
     }
 
     /// What the opening call of a resumed turn that finished says about how long the agent's cache lives. Only a call
@@ -3451,8 +3462,8 @@ impl Session {
             read: read.saturating_sub(base),
             uncached: input.saturating_sub(read),
         };
-        let default_s = agent.spec().adapter.protocol().cache_ttl_s();
-        let was = self.effective_cache_ttl_s(agent);
+        let default_s = agent.spec().adapter.protocol().cache_ttl_s()?;
+        let was = self.effective_cache_ttl_s(agent)?;
         let own = self.observed_cache_ttl.get(&agent).copied();
         let learn = |shared: Option<context_policy::LearnedTtl>| {
             // what another session learned since counts, and this turn adds to it
@@ -3467,7 +3478,7 @@ impl Session {
             Some(learned) => self.observed_cache_ttl.insert(agent, learned),
             None => self.observed_cache_ttl.remove(&agent),
         };
-        let now = self.effective_cache_ttl_s(agent);
+        let now = self.effective_cache_ttl_s(agent)?;
         (now != was).then(|| {
             format!(
                 "ctx {}: its cache is now taken to live {}m, not {}m, as its resumed turns showed",
@@ -3500,7 +3511,7 @@ impl Session {
         if before.is_some_and(|j| j.model.is_some() && job.model.is_some() && j.model != job.model) {
             return None;
         }
-        let ttl_s = self.effective_cache_ttl_s(agent);
+        let ttl_s = self.effective_cache_ttl_s(agent)?;
         if idle_s > ttl_s {
             return None;
         }
@@ -3542,8 +3553,8 @@ impl Session {
             .find(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
             .copied();
         let idle_s = self.idle_secs(agent, last)?;
-        let ttl_s = self.effective_cache_ttl_s(agent);
-        let default_s = agent.spec().adapter.protocol().cache_ttl_s();
+        let ttl_s = self.effective_cache_ttl_s(agent)?;
+        let default_s = agent.spec().adapter.protocol().cache_ttl_s()?;
         Some(CacheWarmth {
             idle_s,
             ttl_s,
@@ -3606,24 +3617,25 @@ impl Session {
             let last = mine.last();
             let idle_s = self.idle_secs(agent, last.map(|j| **j));
             let ttl_s = self.effective_cache_ttl_s(agent);
-            let measured = if ttl_s != agent.spec().adapter.protocol().cache_ttl_s() {
-                format!(", ttl {}m measured", ttl_s / 60)
-            } else {
-                String::new()
+            let default_ttl_s = agent.spec().adapter.protocol().cache_ttl_s();
+            let measured = match (ttl_s, default_ttl_s) {
+                (Some(t), Some(d)) if t != d => format!(", ttl {}m measured", t / 60),
+                _ => String::new(),
             };
-            let warmth = match idle_s {
+            let warmth = match (idle_s, ttl_s) {
                 // how long this agent's cache lives is not known, so nothing is said of it
-                Some(i) if !agent.spec().adapter.capabilities().supports_adaptive_compaction => {
+                (Some(i), None) => format!("— ({}m idle)", i / 60),
+                (Some(i), _) if !agent.spec().adapter.capabilities().supports_adaptive_compaction => {
                     format!("— ({}m idle)", i / 60)
                 }
-                Some(i) if i > ttl_s => format!("cold ({}m idle{measured})", i / 60),
-                Some(i) => format!(
+                (Some(i), Some(t)) if i > t => format!("cold ({}m idle{measured})", i / 60),
+                (Some(i), Some(t)) => format!(
                     "warm · {} ({}m idle{measured})",
-                    format_cache_remaining(ttl_s.saturating_sub(i)),
+                    format_cache_remaining(t.saturating_sub(i)),
                     i / 60
                 ),
-                None if !measured.is_empty() => format!("— (ttl {}m measured)", ttl_s / 60),
-                None => "—".into(),
+                (None, Some(t)) if !measured.is_empty() => format!("— (ttl {}m measured)", t / 60),
+                (None, _) => "—".into(),
             };
             let base_parts = self.last_base_parts.get(&agent);
             let base_detail = base_parts
@@ -6809,7 +6821,7 @@ impl Session {
             let acp = job.speaks_acp();
             let limit = match acp {
                 true => limits::ACP_START_LIMIT,
-                false => limits::CODEX_RETRY_STALL,
+                false => limits::codex_retry_stall(),
             };
             let stalled = {
                 let mut w = job.retry.lock().unwrap_or_else(|e| e.into_inner());
@@ -6821,7 +6833,7 @@ impl Session {
                                  that it is signed in",
                                 limit.as_secs()
                             ),
-                            false => limits::retry_stall_message(&w.last),
+                            false => limits::retry_stall_message_for(limit, &w.last),
                         };
                         w.stalled = Some(message.clone());
                         w.stopped_at.get_or_insert(now);
@@ -13385,12 +13397,12 @@ sleep 10 & wait $!"#;
         resumed_turn(&mut s, agent, 900, 12_000, "m");
         assert_eq!(
             s.effective_cache_ttl_s(agent),
-            default_s,
+            Some(default_s),
             "one miss may have another cause"
         );
         assert!(!s.context_report(&[agent]).contains("m measured"));
         let id = resumed_turn(&mut s, agent, 700, 12_000, "m");
-        assert_eq!(s.effective_cache_ttl_s(agent), 870);
+        assert_eq!(s.effective_cache_ttl_s(agent), Some(870));
         assert!(
             s.jobs[id - 1]
                 .log
@@ -13404,10 +13416,10 @@ sleep 10 & wait $!"#;
         fs::create_dir_all(&next_state).unwrap();
         let mut next = Session::with_state_home(&s.repo.clone(), &next_state, &s.home.clone()).unwrap();
         assert!(next.go_on(&kept).is_some());
-        assert_eq!(next.effective_cache_ttl_s(agent), 870);
+        assert_eq!(next.effective_cache_ttl_s(agent), Some(870));
         // it is dropped once old, as a shorter life makes sure no longer idle is ever resumed and seen to hit
         next.observed_cache_ttl.get_mut(&agent).unwrap().at -= context_policy::LEARN_TTL_LIFE_S;
-        assert_eq!(next.effective_cache_ttl_s(agent), default_s);
+        assert_eq!(next.effective_cache_ttl_s(agent), Some(default_s));
     }
 
     #[test]
@@ -13416,14 +13428,14 @@ sleep 10 & wait $!"#;
         for model in ["a", "b", "a", "b"] {
             resumed_turn(&mut s, agent, 900, 0, model);
         }
-        assert_eq!(s.effective_cache_ttl_s(agent), context_policy::CODEX_TTL_S);
+        assert_eq!(s.effective_cache_ttl_s(agent), Some(context_policy::CODEX_TTL_S));
         for _ in 0..3 {
             let id = s.new_job(Kind::Agent { agent, write: false }, "go on").unwrap();
             s.jobs[id - 1].opening_resumed = Some((900, 60_000, 10_000));
             s.jobs[id - 1].call_inputs = vec![61_000]; // no cache count: unknown, not a miss
             s.end_with(id, Status::Done, "ok".into());
         }
-        assert_eq!(s.effective_cache_ttl_s(agent), context_policy::CODEX_TTL_S);
+        assert_eq!(s.effective_cache_ttl_s(agent), Some(context_policy::CODEX_TTL_S));
     }
 
     #[test]
@@ -13541,7 +13553,7 @@ sleep 10 & wait $!"#;
         for corrupt in ["", "{not json", r#"{"codex": 5}"#, r#"[["codex", {"ttl_s": "long"}]]"#] {
             fs::write(&file, corrupt).unwrap();
             let mut s = open();
-            assert_eq!(s.effective_cache_ttl_s(agent), default_s);
+            assert_eq!(s.effective_cache_ttl_s(agent), Some(default_s));
             resumed_turn(&mut s, agent, 900, 12_000, "m");
             let kept = read_global_cache_ttl(&state).unwrap();
             assert_eq!((kept.len(), kept[0].1.missed_s), (1, Some(900)), "{corrupt}");
@@ -13561,14 +13573,14 @@ sleep 10 & wait $!"#;
         let (mut one, mut two) = (open(), open());
         resumed_turn(&mut one, agent, 900, 12_000, "m");
         resumed_turn(&mut two, agent, 700, 12_000, "m");
-        assert_eq!(two.effective_cache_ttl_s(agent), 870);
+        assert_eq!(two.effective_cache_ttl_s(agent), Some(870));
 
         // a session that holds something older takes the newer life, though its own turn shows nothing new
         let mut stale = open();
         stale.observed_cache_ttl.insert(agent, entry(1_200, default_s, 600));
         write(&[("codex", entry(700, default_s, 60))]);
         resumed_turn(&mut stale, agent, 60, 12_000, "m");
-        assert_eq!(stale.effective_cache_ttl_s(agent), 700);
+        assert_eq!(stale.effective_cache_ttl_s(agent), Some(700));
         assert_eq!(read_global_cache_ttl(&state).unwrap()[0].1.ttl_s, 700);
         // and one whose own is past its time does not remove it
         stale
@@ -13597,7 +13609,7 @@ sleep 10 & wait $!"#;
         let mut s = open();
         resumed_turn(&mut s, agent, 900, 12_000, "m");
         resumed_turn(&mut s, agent, 700, 12_000, "m");
-        assert_eq!(s.effective_cache_ttl_s(agent), 870);
+        assert_eq!(s.effective_cache_ttl_s(agent), Some(870));
         assert!(s.diagnostics.iter().any(|d| d.source == "cache_ttl"));
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -13617,21 +13629,21 @@ sleep 10 & wait $!"#;
         // Session 1 sees the first early miss; not yet shortened, but persisted globally.
         let mut s1 = Session::with_state_home(&repo, &state_home, &home).unwrap();
         resumed_turn(&mut s1, agent, 900, 12_000, "m");
-        assert_eq!(s1.effective_cache_ttl_s(agent), default_s);
+        assert_eq!(s1.effective_cache_ttl_s(agent), Some(default_s));
         assert!(state_home.join(GLOBAL_CACHE_TTL).exists());
 
         // Brand-new Session 2 (no --resume) loads the first miss and shortens on the second miss.
         let mut s2 = Session::with_state_home(&repo, &state_home, &home).unwrap();
         resumed_turn(&mut s2, agent, 700, 12_000, "m");
-        assert_eq!(s2.effective_cache_ttl_s(agent), 870);
+        assert_eq!(s2.effective_cache_ttl_s(agent), Some(870));
 
         // `/clear` (`forget`) preserves learned provider TTL.
         s2.forget();
-        assert_eq!(s2.effective_cache_ttl_s(agent), 870);
+        assert_eq!(s2.effective_cache_ttl_s(agent), Some(870));
 
         // Brand-new Session 3 immediately starts with the shortened TTL.
         let mut s3 = Session::with_state_home(&repo, &state_home, &home).unwrap();
-        assert_eq!(s3.effective_cache_ttl_s(agent), 870);
+        assert_eq!(s3.effective_cache_ttl_s(agent), Some(870));
 
         // `go_on` keeps fresher global TTL over a stale `resume.json` entry.
         let stale = context_policy::LearnedTtl {
@@ -13644,7 +13656,7 @@ sleep 10 & wait $!"#;
         old_session.observed_cache_ttl.insert(agent, stale);
         let kept = old_session.keep(None).unwrap();
         assert!(s3.go_on(&kept).is_some());
-        assert_eq!(s3.effective_cache_ttl_s(agent), 870);
+        assert_eq!(s3.effective_cache_ttl_s(agent), Some(870));
 
         // Expired global entries are ignored on load.
         let expired = context_policy::LearnedTtl {
@@ -13656,7 +13668,7 @@ sleep 10 & wait $!"#;
         let raw = serde_json::to_vec(&vec![(agent.name(), expired)]).unwrap();
         state_file::replace(&state_home.join(GLOBAL_CACHE_TTL), &raw).unwrap();
         let s4 = Session::with_state_home(&repo, &state_home, &home).unwrap();
-        assert_eq!(s4.effective_cache_ttl_s(agent), default_s);
+        assert_eq!(s4.effective_cache_ttl_s(agent), Some(default_s));
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -15187,6 +15199,9 @@ mod release_home_tests {
         );
         std::fs::write(dir.join("ringo.py"), "").unwrap();
         assert_eq!(super::release_home(Some(&exe), &dir, "commit"), dir);
+        std::fs::write(dir.join(".ringo-commit"), "commit\n").unwrap();
+        assert_eq!(super::release_home(Some(&exe), &dir, "commit"), dir);
+        assert_eq!(super::release_home(Some(&exe), &dir, "new"), dir.join("install/new"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

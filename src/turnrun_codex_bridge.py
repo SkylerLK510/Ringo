@@ -13,7 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from turnrun_native_bridge import Bridge, FRAME_BYTES
 
 CLI = '/opt/codex'
-MODEL = 'gpt-6-luna'
+DEFAULT_MODEL = os.environ.get('RINGO_CODEX_MODEL') or 'gpt-6-luna'
+MODEL = DEFAULT_MODEL
 DISABLED = ('shell_tool', 'apps', 'plugins', 'hooks', 'multi_agent', 'multi_agent_v2',
             'code_mode', 'code_mode_only', 'code_mode_host', 'image_generation',
             'view_image', 'goals', 'memories', 'browser_use', 'computer_use',
@@ -28,9 +29,10 @@ def environment(proxy):
             'HTTPS_PROXY': proxy, 'HTTP_PROXY': proxy, 'NO_PROXY': '127.0.0.1,localhost'}
 
 
-def arguments(offline_url=None):
+def arguments(offline_url=None, model=None):
+    selected = model or MODEL
     args = [CLI, 'app-server', '--strict-config']
-    config = {'model': MODEL, 'model_provider': 'openai', 'model_reasoning_effort': 'low',
+    config = {'model': selected, 'model_provider': 'openai', 'model_reasoning_effort': 'low',
               'model_catalog_json': '/opt/ringo/models.json', 'web_search': 'disabled',
               'analytics.enabled': False, 'tools.update_plan.enabled': False,
               'tools.experimental_request_user_input.enabled': False, 'agents.enabled': False,
@@ -59,14 +61,15 @@ class CodexBridge(Bridge):
     authority = 'chatgpt.com:443'
 
     def run(self, request, offline=False):
-        if request['model'] != MODEL or request['prompt'] == '/compact':
+        model = request.get('model') or MODEL
+        if not isinstance(model, str) or not model.strip() or request['prompt'] == '/compact':
             raise ValueError('unsupported Codex profile request')
         persistent = request.get('persistent', False)
         for folder in ('home', 'config', 'empty'):
             Path('/tmp/native', folder).mkdir(parents=True, exist_ok=persistent)
         proxy = self.server(proxy=True)
         fake = fake_provider() if offline else None
-        args = arguments(f'http://127.0.0.1:{fake.server_port}/v1' if fake else None)
+        args = arguments(f'http://127.0.0.1:{fake.server_port}/v1' if fake else None, model=model)
         # Fetch the exact worker schema over the existing controller-only MCP wire.
         # Codex receives it as one dynamic app-server tool; there are no MCP plugins,
         # native shell tools, file editors, connectors, skills or model delegation.
@@ -117,7 +120,7 @@ class CodexBridge(Bridge):
                     del auth
                 request.pop('oauth_token', None)
                 resume = request.get('resume')
-                params = {'model': MODEL, 'modelProvider': 'replay' if offline else 'openai',
+                params = {'model': model, 'modelProvider': 'replay' if offline else 'openai',
                           'cwd': '/tmp/native/empty', 'approvalPolicy': 'never', 'sandbox': 'read-only',
                           'developerInstructions': request['instruction']}
                 if resume is None:
@@ -129,7 +132,7 @@ class CodexBridge(Bridge):
                     method = 'thread/resume'
                 thread = call(2, method, params)
                 result = thread['result']
-                if result.get('model') != MODEL or result.get('modelProvider') != ('replay' if offline else 'openai'):
+                if result.get('model') != model or result.get('modelProvider') != ('replay' if offline else 'openai'):
                     raise ValueError('Codex model or provider changed')
                 sid = result.get('thread', {}).get('id')
                 if not sid or resume is not None and sid != resume:
@@ -140,7 +143,7 @@ class CodexBridge(Bridge):
                     result['modelProvider'] = 'openai'
                 self.emit(type='event', event=thread)
                 send({'id': 3, 'method': 'turn/start', 'params': {'threadId': sid,
-                    'input': [{'type': 'text', 'text': request['prompt']}], 'effort': 'low', 'model': MODEL}})
+                    'input': [{'type': 'text', 'text': request['prompt']}], 'effort': 'low', 'model': model}})
                 total, calls, reports = 0, 0, 0
                 for _ in range(4096):
                     message = read()

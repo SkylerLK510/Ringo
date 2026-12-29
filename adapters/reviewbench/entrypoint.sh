@@ -18,12 +18,19 @@ timeout="${RB_CONFIG_TIMEOUT:-780}"  # seconds per call; two attempts fit the de
 
 spec="$backend"
 if [ -n "$model" ]; then
-  if [ "$backend" != claude ]; then
-    echo "ringo-adapter: RB_CONFIG_MODEL works only with RB_CONFIG_BACKEND=claude; for $backend set the model in a claude:/codex: command" >&2
-    exit 2
-  fi
-  spec="claude:$(PYTHONPATH="$ringo/src:$ringo" python3 -c 'import shlex, sys, backends, harness
+  case "$backend" in
+    claude)
+      spec="claude:$(PYTHONPATH="$ringo/src:$ringo" python3 -c 'import shlex, sys, backends, harness
 print(shlex.join(harness.with_model(shlex.split(backends.JUDGE_PRESETS["claude"]), sys.argv[1])))' "$model")"
+      ;;
+    codex|codex-chatgpt|codex-search)
+      spec="${backend}@${model}"
+      ;;
+    *)
+      echo "ringo-adapter: RB_CONFIG_MODEL works only with claude/codex presets; for $backend set the model in a claude:/codex: command" >&2
+      exit 2
+      ;;
+  esac
 fi
 # The benchmark names any configuration label whose value never appears in the agent's output.
 echo "ringo settings: backend=$backend model=${model:-backend-default} pipeline=${pipeline:-built-in} timeout=$timeout agent=$agent"

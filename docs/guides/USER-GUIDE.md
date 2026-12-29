@@ -509,7 +509,7 @@ or a file name.
 | `/status` | alias for `/doctor` |
 | `/env [COMMAND]` | SSH, Docker and Podman run agents and edit files on the selected target. Cloud adds prompt context only. Remote turns support in-place edits and checks. Copies and automatic model review require a local workspace |
 | `/dev` | toggle prompt-assembly diagnostics |
-| `/update` | update the agents that are out of date, with no tokens; `/update auto on` installs only tested versions with a version-pinned package manager when Ringo opens. If you use releases, it also checks whether the pipelines' release is behind this Ringo |
+| `/update` | switch Ringo to the published release and update the agents that are out of date, with no tokens; `/update auto on` installs only tested versions with a version-pinned package manager when Ringo opens. If you use releases, it also checks whether the pipelines' release is behind this Ringo |
 | `/update check` | re-check Ringo, connected agents, and pipelines for updates right now |
 | `/update status` | show current Ringo and connected agent versions and update status |
 | `/update approve` | move the pipelines to the release `/update` checked |
@@ -535,9 +535,10 @@ The choice applies from the next turn and is kept for the next shell; `/context`
 `RINGO_CONTEXT=adaptive|static|off`, set before starting Ringo, overrides the saved choice for that shell. See
 [One conversation](../reference/SHELL.md#one-conversation-and-a-fresh-start).
 
-When a newer Ringo is there, the top line says so until you have it: `↑ update ready · /restart` when Ringo has
-built it for you, or `↑ update available · /update` when your copy is one you update yourself, and `/update` then
-says how.
+Prebuilt copies check for releases on startup and every five minutes. When the top line says
+`↑ update ready · /restart`, restart after your jobs finish or quit to apply the update on exit.
+If the header says `↑ update available · /update`, your build requires a manual update.
+Use `ringo update --ringo-only` from your terminal to update just Ringo.
 
 ## What it costs
 

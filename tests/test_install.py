@@ -36,10 +36,11 @@ class InstallScriptTest(unittest.TestCase):
         self.feed, self.state, self.bin = root / "feed", root / "state", root / "bin"
         self.dest = self.state / "install" / COMMIT
         payload = root / "payload"
-        for folder in ("prompts", "plans", "local_worker", "src"):
+        for folder in ("prompts", "plans", "local_worker", "src", "scripts"):
             (payload / folder).mkdir(parents=True)
         (payload / "ringo").write_text(BINARY)
         (payload / "ringo.py").write_text("# runtime\n")
+        (payload / "scripts" / "bench_latency.py").write_text("# latency bench\n")
         (payload / "prompts" / "p.md").write_text("prompt\n")
         (payload / "src" / "backend.py").write_text("# bundled backend\n")
         (payload / ".ringo-commit").write_text(COMMIT + "\n")
@@ -72,15 +73,45 @@ class InstallScriptTest(unittest.TestCase):
 
     def test_installs_the_runtime_with_the_binary_and_keeps_it_on_a_second_install(self):
         self.assert_installed(self.install())
-        kept = self.dest / "kept"
-        kept.write_text("")
+        kept = self.dest.stat().st_ino
         self.assert_installed(self.install())
-        self.assertTrue(kept.exists(), "a whole bundle is kept, not unpacked again")
+        self.assertEqual(self.dest.stat().st_ino, kept, "a whole bundle is kept, not unpacked again")
 
     def test_a_binary_an_older_ringo_staged_alone_is_replaced_with_the_whole_bundle(self):
         self.dest.mkdir(parents=True)
         (self.dest / "ringo").write_text("staged by Ringo before #126\n")
         self.assert_installed(self.install())
+
+    def test_installer_ignores_local_python_modules_and_repairs_extras_and_links(self):
+        (self.root / "hashlib.py").write_text("raise RuntimeError('unexpected import')")
+        self.assert_installed(self.install())
+        extra = self.dest / "src" / "extra.py"
+        extra.write_text("# not in the archive")
+        prompt = self.dest / "prompts" / "p.md"
+        prompt.unlink()
+        prompt.symlink_to(self.root / "payload" / "prompts" / "p.md")
+        self.assert_installed(self.install())
+        self.assertFalse(prompt.is_symlink())
+        self.assertFalse(extra.exists())
+
+    def test_unexpected_release_commit_leaves_existing_install_intact(self):
+        self.assert_installed(self.install())
+        manifest = self.feed / "manifest.json"
+        manifest.write_text(manifest.read_text().replace(COMMIT, "a" * 40))
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("archive commit", result.stderr)
+        self.assertEqual((self.bin / "ringo").read_text(), BINARY)
+
+    def test_source_worktree_needs_matching_runtime_but_no_archive_marker(self):
+        shutil.copytree(self.root / "payload", self.dest)
+        (self.dest / ".ringo-commit").unlink()
+        (self.dest / ".git").write_text("worktree marker")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.dest / ".git").exists())
+        (self.dest / "src" / "backend.py").write_text("changed")
+        self.assertNotEqual(self.install().returncode, 0)
 
     def test_a_damaged_bundle_is_replaced(self):
         self.assert_installed(self.install())
@@ -107,6 +138,22 @@ class InstallScriptTest(unittest.TestCase):
         (self.dest / "src" / "backend.py").unlink()
         self.assert_installed(self.install())
 
+    def test_printed_path_command_selects_this_install_with_shell_metacharacters(self):
+        self.bin = self.root / "user's bin $(exit 1)"
+        result = self.install()
+        self.assert_installed(result)
+        command = next(line for line in result.stdout.splitlines() if "export PATH=" in line)
+        active = subprocess.check_output(["sh", "-c", command + "\ncommand -v ringo"], text=True)
+        self.assertEqual(active.strip(), str(self.bin / "ringo"))
+
+    def test_failed_download_keeps_the_working_install(self):
+        self.assert_installed(self.install())
+        next(self.feed.glob("*.tar.gz")).unlink()
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not download", result.stderr)
+        self.assertEqual((self.bin / "ringo").read_text(), BINARY)
+
     def test_github_cli_fallback_replaces_a_partial_curl_download(self):
         tools = self.root / "tools"
         tools.mkdir()
@@ -122,6 +169,10 @@ done
 exit 2
 ''',
             "gh": '''#!/bin/sh
+if [ "$1" = attestation ]; then
+  echo "$@" > "$FIXTURE_RELEASE/verify-args"
+  exit "${VERIFY_STATUS:-0}"
+fi
 test "$1" = release && test "$2" = download && test "$3" = latest || exit 2
 test "$6" = -p && test "$8" = -O && test ! -e "$9" || exit 2
 cp "$FIXTURE_RELEASE/$7" "$9"
@@ -130,15 +181,22 @@ cp "$FIXTURE_RELEASE/$7" "$9"
             stub = tools / name
             stub.write_text(source)
             stub.chmod(0o755)
-        self.assert_installed(self.install(
-            PATH=f"{tools}:{os.environ.get('PATH', '')}",
-            RINGO_RELEASE_REPO="SkylerLK510/Ringo",
-            RINGO_RELEASE_TAG="latest",
-            RINGO_RELEASE_URL="",
-            FIXTURE_RELEASE=str(self.feed),
-            GH_TOKEN="",
-            GITHUB_TOKEN="",
-        ))
+        options = dict(PATH=f"{tools}:{os.environ.get('PATH', '')}", RINGO_RELEASE_REPO="SkylerLK510/Ringo",
+                       RINGO_RELEASE_TAG="latest", RINGO_RELEASE_URL="", FIXTURE_RELEASE=str(self.feed),
+                       GH_TOKEN="", GITHUB_TOKEN="")
+        self.assertNotEqual(self.install(**options).returncode, 0, "no proof")
+        digest = hashlib.sha256((self.feed / "manifest.json").read_bytes()).hexdigest()
+        (self.feed / f"manifest-{digest}.jsonl").write_text("fixture")
+        self.assertNotEqual(self.install(VERIFY_STATUS="1", **options).returncode, 0)
+        self.assertFalse((self.bin / "ringo").exists())
+        self.assert_installed(self.install(**options))
+        flags = (self.feed / "verify-args").read_text()
+        self.assertIn("--source-ref refs/heads/main", flags)
+        self.assertIn("--source-digest " + COMMIT, flags)
+        self.assertIn("--signer-workflow SkylerLK510/Ringo/.github/workflows/release.yml", flags)
+        # the same repository in another case is no way around the signature
+        options["RINGO_RELEASE_REPO"] = "skylerlk510/ringo"
+        self.assertNotEqual(self.install(VERIFY_STATUS="1", **options).returncode, 0)
 
     def install_with_ringo_first_on_path(self, existing_dir):
         env = dict(
@@ -217,6 +275,48 @@ cp "$FIXTURE_RELEASE/$7" "$9"
         self.assertEqual((self.bin / "ringo").read_text(), BINARY)
         self.assertIn("shadow", result.stderr)
         self.assertIn(str(shadow_bin), result.stderr)
+        self.assertIn("export PATH=", result.stdout)
+
+
+    def test_rejects_archive_missing_src_or_bench_latency(self):
+        for omitted in ("src", "scripts/bench_latency.py"):
+            with self.subTest(omitted=omitted):
+                payload = self.root / f"incomplete-{omitted.replace('/', '_')}"
+                for folder in ("prompts", "plans", "local_worker", "src", "scripts"):
+                    if folder != omitted:
+                        (payload / folder).mkdir(parents=True)
+                (payload / "ringo").write_text(BINARY)
+                (payload / "ringo.py").write_text("# runtime\n")
+                if omitted != "scripts/bench_latency.py":
+                    (payload / "scripts" / "bench_latency.py").write_text("# bench\n")
+                if omitted != "src":
+                    (payload / "src" / "backend.py").write_text("# backend\n")
+                name = f"ringo-{TARGET}-bad.tar.gz"
+                with tarfile.open(self.feed / name, "w:gz") as archive:
+                    for path in sorted(payload.rglob("*")):
+                        archive.add(path, arcname=path.relative_to(payload).as_posix(), recursive=False)
+                digest = hashlib.sha256((self.feed / name).read_bytes()).hexdigest()
+                (self.feed / "manifest.json").write_text(json.dumps(
+                    {"tag": "latest", "commit": COMMIT, "assets": {TARGET: {"name": name, "sha256": digest}}}))
+                result = self.install()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("missing its binary or runtime files", result.stderr)
+
+    def test_unsupported_target_error_lists_available_targets(self):
+        (self.feed / "manifest.json").write_text(json.dumps({
+            "tag": "latest",
+            "commit": COMMIT,
+            "assets": {"aarch64-apple-darwin": {"name": "ringo.tar.gz", "sha256": "0" * 64}},
+        }))
+        if TARGET == "aarch64-apple-darwin":
+            (self.feed / "manifest.json").write_text(json.dumps({
+                "tag": "latest",
+                "commit": COMMIT,
+                "assets": {"x86_64-unknown-linux-gnu": {"name": "ringo.tar.gz", "sha256": "0" * 64}},
+            }))
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("available:", result.stderr)
 
 
 @unittest.skipUnless(TARGET and shutil.which("sh") and shutil.which("git"), "install_local.sh is for macOS and Linux")

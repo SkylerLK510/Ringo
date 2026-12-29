@@ -14,11 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install pinned Rust style tools
-        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+        run: rustup show active-toolchain
       - name: Check Rust formatting
-        run: cargo +1.99.1 fmt --manifest-path cli/Cargo.toml --all --check
+        run: cargo fmt --manifest-path cli/Cargo.toml --all --check
       - name: Lint all Rust targets
-        run: cargo +1.99.1 clippy --manifest-path cli/Cargo.toml --locked --all-targets --all-features -- -D warnings
+        run: cargo clippy --manifest-path cli/Cargo.toml --locked --all-targets --all-features -- -D warnings
 
   python-lint:
     runs-on: ubuntu-latest

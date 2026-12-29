@@ -163,11 +163,14 @@ class OllamaHttpAdapter(InferenceAdapter):
                 "seed": self._config.seed,
             },
         }
-        request["options"].update(self._config.options)
+        # read_timeout_s is ours, not a setting of the model.
+        request["options"].update({k: v for k, v in self._config.options.items() if k != "read_timeout_s"})
         fingerprint = digest_json(request)
         operation_id = "call-" + uuid4().hex[:16]
         body = json.dumps(request).encode("utf-8")
-        conn = http.client.HTTPConnection(self._host, self._port, timeout=5.0)
+        max_read = float(self._config.options.get("read_timeout_s", 30.0))
+        timeout = max(0.1, min(max_read, stop.deadline.remaining()))
+        conn = http.client.HTTPConnection(self._host, self._port, timeout=timeout)
         guard: SocketGuard | None = None
         try:
             conn.connect()

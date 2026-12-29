@@ -37,7 +37,12 @@ impl Session {
         if job.talk || source < self.start || job.peer_task != self.selected_task {
             return Err("cannot transfer a discussion or a superseded task".into());
         }
-        if !matches!(target.spec().adapter, Adapter::Codex | Adapter::Claude) {
+        if !target
+            .spec()
+            .adapter
+            .capabilities()
+            .supports_verifiable_subscription_handoff
+        {
             return Err("handoff requires a peer with verifiable subscription sign-in".into());
         }
         if job.queued_transfer {

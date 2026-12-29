@@ -684,6 +684,7 @@ struct Stream {
 
 /// The input as rows of at most `width` columns (a newline starts a row; a wide character takes two columns), and the
 /// cursor's (row, column).
+#[cfg(test)]
 fn input_rows(input: &[char], cursor: usize, width: usize) -> (Vec<String>, (usize, usize)) {
     let layout = input_layout(input, cursor, width);
     (layout.rows, layout.at)
@@ -1325,6 +1326,8 @@ struct App {
     /// The conversation, and each entry fitted to `fitted_w` (fitted lazily; all again when the width changes).
     out: Vec<Out>,
     fitted: Vec<FittedLines>,
+    /// Prefix sums of `fitted` entry row counts (`fitted_ends[i] == sum(fitted[0..=i].len())`).
+    fitted_ends: Vec<usize>,
     /// Streaming edits to already fitted entries, in the current (pre-trim) index space.
     refit: Vec<usize>,
     fitted_w: usize,
@@ -1378,7 +1381,7 @@ struct App {
     restart: bool,
     /// What Ringo's own update said last, and the binary it built: put in place when the shell ends or restarts.
     updated: Option<String>,
-    staged: Option<PathBuf>,
+    staged: Option<crate::updates::StagedUpdate>,
     setup: bool,
     access: crate::connect::AccessConfig,
     label: String,
@@ -1487,11 +1490,11 @@ struct Live {
     ask: Option<(String, Vec<Line<'static>>)>,
     ask_h: u16,
     typing: bool,
-    rows: Vec<String>,
-    at: (usize, usize),
+    layout: InputLayout,
     /// The first input row shown, and how many are.
     top: usize,
     shown: usize,
+    entries: Vec<(String, String, String)>,
     menu: Vec<Line<'static>>,
     /// What the input starts with: " claude ❯ ", the agent the line goes to (see `target`), and its width.
     mark: Vec<Span<'static>>,
@@ -1775,6 +1778,7 @@ impl App {
             cleared: None,
             out: Vec::new(),
             fitted: Vec::new(),
+            fitted_ends: Vec::new(),
             refit: Vec::new(),
             fitted_w: 0,
             saved_rows: Vec::new(),
@@ -2297,6 +2301,56 @@ impl App {
         self.last = 0;
     }
 
+    /// Only an actionable update belongs in the persistent header. A failed check
+    /// leaves a previously verified download available for restart.
+    fn report_update(&mut self, news: crate::updates::Outcome, asked: bool) {
+        use crate::updates::Outcome;
+        let (line, bin) = match news {
+            Outcome::Staged(line, bin) if bin.path.is_file() => (line, Some(bin)),
+            Outcome::Staged(..) => {
+                self.record_failure("update-ringo", "the staged binary disappeared");
+                if asked {
+                    self.say("  Ringo update missing. Run /update again.");
+                }
+                return;
+            }
+            // A manual update of a custom build can already be waiting for restart.
+            Outcome::Available(_) if self.staged.as_ref().is_some_and(|bin| bin.path.is_file()) => {
+                if asked {
+                    self.say("  Ringo update ready. Use /restart to apply it.");
+                }
+                return;
+            }
+            Outcome::Available(line) => (line, None),
+            Outcome::Unavailable => {
+                if asked {
+                    self.say("  Automatic Ringo checks are disabled. Use /update to install explicitly.");
+                }
+                return;
+            }
+            Outcome::Failed(line) => {
+                self.record_failure("update-ringo", line.trim().to_string());
+                if asked {
+                    self.say(line);
+                }
+                return;
+            }
+            Outcome::Current => {
+                if asked {
+                    self.say("  Ringo is up to date.");
+                }
+                self.updated = None;
+                self.staged = None;
+                return;
+            }
+        };
+        if asked || self.updated.as_ref() != Some(&line) {
+            self.say(&line);
+        }
+        self.staged = bin;
+        self.updated = Some(line);
+    }
+
     /// Records an internal or background failure so nothing fails silently; when `/dev` mode is on, prints it live.
     fn record_failure(&mut self, source: &str, detail: impl Into<String>) {
         self.s.record_diagnostic(source, detail);
@@ -2520,6 +2574,7 @@ impl App {
                             Some(Out::Looked(n)) if self.last == id => {
                                 n[at] += 1;
                                 self.fitted.truncate(self.out.len() - 1);
+                                self.fitted_ends.truncate(self.out.len() - 1);
                                 self.saved_rows.truncate(self.out.len() - 1);
                             }
                             _ => {
@@ -5143,6 +5198,7 @@ impl App {
                 self.s.name.clear(); // it named the conversation that ended
                 self.out.clear();
                 self.fitted.clear();
+                self.fitted_ends.clear();
                 self.saved_rows.clear();
                 self.streams.clear();
                 self.scroll = 0;
@@ -5466,6 +5522,7 @@ impl App {
                     Some(theme) => {
                         self.theme = theme;
                         self.fitted.clear(); // the conversation in the new colours
+                        self.fitted_ends.clear();
                         self.saved_rows.clear();
                         match crate::theme::save(theme.name) {
                             Ok(()) => Some(format!("  theme: {} (saved for next time)", theme.name)),
@@ -5990,8 +6047,8 @@ impl App {
         let word = before.rsplit([' ', '\n']).next().unwrap_or("");
         if word.starts_with('@') {
             self.want_files();
-            let names = self.file_names.clone().unwrap_or_default();
-            rows.extend(ringo_cli::mentions::menu_rows(word, &names));
+            let names = self.file_names.as_deref().unwrap_or(&[]);
+            rows.extend(ringo_cli::mentions::menu_rows(word, names));
         }
         rows
     }
@@ -7001,18 +7058,28 @@ impl App {
 
     /// The entry a row of the fitted conversation is in, and which of its rows it is (a row past the end: past the
     /// last entry).
-    fn place(&self, mut row: usize) -> (usize, usize) {
-        let entry = self
-            .fitted
-            .iter()
-            .position(|rows| row.checked_sub(rows.len()).map(|rest| row = rest).is_none());
-        (entry.unwrap_or(self.fitted.len()), row)
+    fn place(&self, row: usize) -> (usize, usize) {
+        let i = self.fitted_ends.partition_point(|&end| end <= row);
+        if i < self.fitted.len() {
+            let start = if i == 0 { 0 } else { self.fitted_ends[i - 1] };
+            (i, row - start)
+        } else {
+            let total = self.fitted_ends.last().copied().unwrap_or(0);
+            (self.fitted.len(), row - total)
+        }
     }
 
     /// The row of the fitted conversation that a row of an entry is now; a row its entry no longer has (fitted
     /// again, it came out shorter) is its last.
     fn row_of(&self, (entry, row): (usize, usize)) -> usize {
-        let before: usize = self.fitted.iter().take(entry).map(FittedLines::len).sum();
+        let before = if entry == 0 {
+            0
+        } else {
+            self.fitted_ends
+                .get(entry - 1)
+                .copied()
+                .unwrap_or_else(|| self.fitted_ends.last().copied().unwrap_or(0))
+        };
         before
             + self
                 .fitted
@@ -7098,37 +7165,51 @@ impl App {
         let Some((a, b)) = self.selection() else {
             return String::new();
         };
-        self.fitted
-            .iter()
-            .flat_map(FittedLines::iter)
-            .enumerate()
-            .skip(a.0)
-            .take(b.0 - a.0 + 1)
-            .map(|(r, line)| {
+        let (start_entry, start_offset) = self.place(a.0);
+        if start_entry >= self.fitted.len() {
+            return String::new();
+        }
+        let count = b.0.saturating_sub(a.0) + 1;
+        let mut out = Vec::with_capacity(count.min(64));
+        let mut r = a.0;
+        for (i, entry) in self.fitted[start_entry..].iter().enumerate() {
+            let skip = if i == 0 { start_offset } else { 0 };
+            for line in entry.iter().skip(skip) {
                 let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
                 let from = if r == a.0 { a.1 } else { 0 };
                 let to = if r == b.0 { b.1 + 1 } else { usize::MAX };
-                slice_cols(&text, from, to).trim_end().to_string()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+                out.push(slice_cols(&text, from, to).trim_end().to_string());
+                if r == b.0 {
+                    return out.join("\n");
+                }
+                r += 1;
+            }
+        }
+        out.join("\n")
     }
 
     /// Fits the entries not yet fitted to `width` (every entry after the width changed); the conversation's rows.
     fn fit_to(&mut self, width: usize) -> usize {
         // A stream can precede hundreds of unchanged entries from another job.
         // Refit it alone, before trimming can shift indices. A resize rebuilds everything.
+        let mut dirty_from: Option<usize> = None;
         for at in self.refit.drain(..) {
             if width == self.fitted_w
                 && let Some(rows) = self.fitted.get_mut(at)
             {
                 *rows = self.out[at].fitted_rows(width, &self.theme);
+                dirty_from = Some(dirty_from.map_or(at, |d| d.min(at)));
             }
         }
         if self.out.len() > KEEP {
             let extra = self.out.len() - KEEP;
             self.out.drain(..extra);
-            self.fitted.drain(..extra.min(self.fitted.len()));
+            let drop_n = extra.min(self.fitted.len());
+            self.fitted.drain(..drop_n);
+            if drop_n > 0 {
+                self.fitted_ends.drain(..drop_n.min(self.fitted_ends.len()));
+                dirty_from = Some(0);
+            }
             self.saved_rows.drain(..extra.min(self.saved_rows.len()));
             self.streams
                 .retain(|_, s| s.at.checked_sub(extra).map(|n| s.at = n).is_some());
@@ -7141,13 +7222,31 @@ impl App {
         }
         if width != self.fitted_w {
             self.fitted.clear();
+            self.fitted_ends.clear();
             self.fitted_w = width;
+            dirty_from = None;
+        } else if self.fitted_ends.len() != self.fitted.len() {
+            self.fitted_ends.clear();
+            dirty_from = Some(0);
         }
         while self.fitted.len() < self.out.len() {
             let rows = self.out[self.fitted.len()].fitted_rows(width, &self.theme);
+            let len = rows.len();
             self.fitted.push(rows);
+            if dirty_from.is_none() {
+                let end = self.fitted_ends.last().copied().unwrap_or(0).saturating_add(len);
+                self.fitted_ends.push(end);
+            }
         }
-        self.fitted.iter().map(FittedLines::len).sum()
+        if let Some(from) = dirty_from {
+            self.fitted_ends.truncate(from);
+            let mut sum = if from == 0 { 0 } else { self.fitted_ends[from - 1] };
+            for rows in &self.fitted[from..] {
+                sum = sum.saturating_add(rows.len());
+                self.fitted_ends.push(sum);
+            }
+        }
+        self.fitted_ends.last().copied().unwrap_or(0)
     }
 
     /// The conversation's rows that fit `area`, scrolled as set, with the selection shown. Scrolled up, the row at
@@ -7170,10 +7269,12 @@ impl App {
         self.scroll = self.scroll.min(total.saturating_sub(h));
         let top = total.saturating_sub(h + self.scroll);
         self.scrolled = self.scroll;
-        self.anchor = (self.scroll > 0).then(|| self.place(top));
-        // Borrow visible rows directly, walking from whichever end is closer.
-        let rows = self.fitted.iter().flat_map(FittedLines::iter).chain(live_rows.iter());
+        let start_place = self.place(top);
+        self.anchor = (self.scroll > 0).then_some(start_place);
+        // Jump directly to the first visible entry via prefix sums instead of skipping from an end.
+        let (start_entry, start_offset) = start_place;
         let visible = h.min(total);
+        let mut painted = 0;
         let mut paint = |i: usize, line: &Line<'_>| {
             let row = Rect {
                 y: area.y + i as u16,
@@ -7182,13 +7283,31 @@ impl App {
             };
             paint_row(f.buffer_mut(), row, line);
         };
-        if self.scroll < top {
-            for (i, line) in rows.rev().skip(self.scroll).take(visible).enumerate() {
-                paint(visible - 1 - i, line);
+        if start_entry < self.fitted.len() {
+            for (idx, entry) in self.fitted[start_entry..].iter().enumerate() {
+                let skip = if idx == 0 { start_offset } else { 0 };
+                for line in entry.iter().skip(skip) {
+                    if painted >= visible {
+                        break;
+                    }
+                    paint(painted, line);
+                    painted += 1;
+                }
+                if painted >= visible {
+                    break;
+                }
+            }
+            for line in &live_rows {
+                if painted >= visible {
+                    break;
+                }
+                paint(painted, line);
+                painted += 1;
             }
         } else {
-            for (i, line) in rows.skip(top).take(visible).enumerate() {
-                paint(i, line);
+            for line in live_rows.iter().skip(start_offset).take(visible) {
+                paint(painted, line);
+                painted += 1;
             }
         }
         // until the owner says something: where to start, centred a third of the way down, under any notes
@@ -7359,9 +7478,9 @@ impl App {
             mark = vec![Span::styled(if w >= 3 { " ❯ " } else { "❯" }, t.focus)];
         }
         let mark_w = mark.iter().map(|s| cols(&s.content)).sum::<usize>();
-        let (rows, at) = input_rows(&self.input, self.cursor, w.saturating_sub(mark_w));
-        let shown = rows.len().min((height / 4).clamp(1, 10) as usize);
-        let top = (at.0 + 1).saturating_sub(shown);
+        let layout = input_layout(&self.input, self.cursor, w.saturating_sub(mark_w));
+        let shown = layout.rows.len().min((height / 4).clamp(1, 10) as usize);
+        let top = (layout.at.0 + 1).saturating_sub(shown);
         let entries = if typing { self.menu_entries() } else { Vec::new() };
         let room = ((height / 4).clamp(1, 6) as usize)
             .min((height as usize).saturating_sub(4 + shown + ask_h as usize + queue.len()));
@@ -7401,10 +7520,10 @@ impl App {
             ask,
             ask_h,
             typing,
-            rows,
-            at,
+            layout,
             top,
             shown,
+            entries,
             menu,
             mark,
             mark_w,
@@ -7462,7 +7581,17 @@ impl App {
     }
 
     /// The side panel: the cat, then what is going on, section by section, at most `height` rows of `width`.
+    #[cfg(test)]
     fn panel(&self, width: usize, height: usize) -> Vec<Line<'static>> {
+        self.panel_with_cache(width, height, self.cache_line().as_ref())
+    }
+
+    fn panel_with_cache(
+        &self,
+        width: usize,
+        height: usize,
+        cache_line: Option<&(String, Style)>,
+    ) -> Vec<Line<'static>> {
         let t = &self.theme;
         let head = |text: &str| Line::styled(text.to_string(), t.focus.add_modifier(Modifier::BOLD));
         let fit = |text: &str| one_row(text, width);
@@ -7588,8 +7717,8 @@ impl App {
             {
                 out.push(Line::styled(fit("next turn: compact (adaptive)"), t.ok));
             }
-            if let Some((label, style)) = self.cache_line() {
-                out.push(Line::styled(fit(&label), style));
+            if let Some((label, style)) = cache_line {
+                out.push(Line::styled(fit(label), *style));
             }
             if let Kind::Agent { agent, .. } = job.kind
                 && let Some(thread) = self.s.trace_thread(agent)
@@ -7785,7 +7914,8 @@ impl App {
             head,
         );
         self.drawn_look = self.look();
-        self.drawn_cache = self.cache_line().filter(|_| live.panel).map(|(text, _)| text);
+        let cache_line = if live.panel { self.cache_line() } else { None };
+        self.drawn_cache = cache_line.as_ref().map(|(text, _)| text.clone());
         // the conversation, and the side panel beside it behind a bar
         let (view, split) = if live.panel {
             let [view, bar, side] =
@@ -7803,7 +7933,7 @@ impl App {
                 ..side
             };
             f.render_widget(
-                Paragraph::new(self.panel(side.width as usize, side.height as usize)),
+                Paragraph::new(self.panel_with_cache(side.width as usize, side.height as usize, cache_line.as_ref())),
                 side,
             );
             (view, Some(bar.x))
@@ -7821,8 +7951,8 @@ impl App {
             }
         }
         self.conversation(f, view, live.panel);
-        f.render_widget(Paragraph::new(live.queue.clone()), below);
-        f.render_widget(Paragraph::new(live.menu.clone()), menu);
+        f.render_widget(Paragraph::new(live.queue), below);
+        f.render_widget(Paragraph::new(live.menu), menu);
         if let Some((title, lines)) = &live.ask {
             // The request, wrapped, from its first line, under a rule in the warning colour: a long one shows how
             // much more there is (all of it is in the conversation above), and the answers stay at the end.
@@ -7847,7 +7977,7 @@ impl App {
             f.render_widget(Paragraph::new(shown).block(frame), asked);
         }
         if live.typing {
-            let entries = self.menu_entries();
+            let entries = &live.entries;
             let hint = match &self.toast {
                 Some((text, at)) if at.elapsed() < TOAST => text.clone(),
                 // Scrolled away from live output, paging keeps moving through the conversation even with a picker.
@@ -7905,7 +8035,7 @@ impl App {
                             + if self.input.is_empty() {
                                 cols("Tell Ringo what you want to do") + 3
                             } else {
-                                cols(&live.rows[0]) + 3
+                                cols(&live.layout.rows[0]) + 3
                             },
                     );
                     ["Shift-Tab mode · Ctrl-J newline · ? keys", "Shift-Tab mode · ? keys"]
@@ -7945,7 +8075,8 @@ impl App {
                 };
                 vec![marked(Span::styled(ask, t.dim))]
             } else {
-                live.rows
+                live.layout
+                    .rows
                     .iter()
                     .enumerate()
                     .skip(live.top)
@@ -7969,9 +8100,8 @@ impl App {
             }
             f.render_widget(Paragraph::new(rows), input);
             if let Some(range) = self.input_selection() {
-                let layout = input_layout(&self.input, self.cursor, w.saturating_sub(live.mark_w));
                 for i in range {
-                    let (row, col) = layout.positions[i];
+                    let (row, col) = live.layout.positions[i];
                     if row < live.top || row >= live.top + live.shown.min(input.height as usize) {
                         continue;
                     }
@@ -7987,8 +8117,8 @@ impl App {
             }
             if (live.ask.is_none() || !self.input.is_empty()) && input.width > 0 && input.height > 0 {
                 f.set_cursor_position((
-                    input.x + (live.mark_w + live.at.1).min(input.width as usize - 1) as u16,
-                    input.y + (live.at.0 - live.top).min(input.height as usize - 1) as u16,
+                    input.x + (live.mark_w + live.layout.at.1).min(input.width as usize - 1) as u16,
+                    input.y + (live.layout.at.0 - live.top).min(input.height as usize - 1) as u16,
                 ));
             }
         }
@@ -8492,6 +8622,7 @@ impl App {
             }
         }
         self.fitted.clear();
+        self.fitted_ends.clear();
         self.saved_rows.clear();
         self.spoke = !self.out.is_empty();
     }
@@ -8787,7 +8918,9 @@ pub fn run(start: Start) -> ExitCode {
         });
         let _ = check.send((false, result));
     });
-    // Ringo's own update: when the shell opens, then hourly, one at a time
+    // The release feed is cheap to check. Source builds may need to fetch Git history.
+    let update_interval = Duration::from_secs(if ringo_cli::is_release_build() { 5 * 60 } else { 3600 });
+    let mut check_requested = false;
     let (updated, update_news) = std::sync::mpsc::channel();
     // (the outcome, and whether the owner asked for it: a background failure is recorded for /dev)
     let update_ringo = |tx: std::sync::mpsc::Sender<(crate::updates::Outcome, bool)>, exe: PathBuf| {
@@ -8849,7 +8982,7 @@ pub fn run(start: Start) -> ExitCode {
                 app.s.next_idle_deadline(),
                 app.next_schedule_deadline(),
                 app.next_watch_deadline(),
-                (!updating).then(|| updated_at + Duration::from_secs(3600)),
+                (!updating).then(|| updated_at + update_interval),
             ],
         );
         if event::poll(wait).unwrap_or(false) {
@@ -9041,6 +9174,7 @@ pub fn run(start: Start) -> ExitCode {
         }
         if app.recheck {
             app.recheck = false;
+            check_requested = true;
             let (check, check_agents, check_state) = (notes.clone(), app.agents.clone(), state.clone());
             std::thread::spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -9080,37 +9214,13 @@ pub fn run(start: Start) -> ExitCode {
             });
         }
         if let Ok((news, asked)) = update_news.try_recv() {
-            use crate::updates::Outcome;
             updating = false;
-            let (line, bin) = match news {
-                Outcome::Staged(line, bin) => (Some(line), Some(bin).filter(|b| b.is_file())),
-                Outcome::Available(line) => (Some(line), None),
-                Outcome::Unavailable => {
-                    app.record_failure(
-                        "update-ringo",
-                        "update check unavailable (offline or release manifest unreachable)",
-                    );
-                    dirty = true;
-                    (None, None)
-                }
-                Outcome::Failed(line) => {
-                    app.record_failure("update-ringo", line.trim().to_string());
-                    dirty = true;
-                    (asked.then_some(line), None)
-                }
-                Outcome::Current => (asked.then(|| "  Ringo is up to date.".to_string()), None),
-            };
-            // the shell shows a line once, unless the owner asked again
-            if let Some(line) = line.filter(|l| asked || app.updated.as_ref() != Some(l)) {
-                app.say(&line);
-                if bin.is_some() || app.staged.is_none() {
-                    app.staged = bin;
-                }
-                app.updated = Some(line);
-                dirty = true;
-            }
+            updated_at = Instant::now();
+            app.report_update(news, asked || check_requested);
+            check_requested = false;
+            dirty = true;
         }
-        if !updating && updated_at.elapsed() >= Duration::from_secs(3600) {
+        if !updating && updated_at.elapsed() >= update_interval {
             (updating, updated_at) = (true, Instant::now());
             update_ringo(updated.clone(), exe.clone());
         }
@@ -9149,7 +9259,7 @@ pub fn run(start: Start) -> ExitCode {
     }
     if app.restart {
         let next = match (&installed, &app.staged) {
-            (Some(Err(_)), Some(bin)) => bin.clone(),
+            (Some(installed), Some(staged)) => staged.restart_target(&exe, installed),
             _ => exe.clone(),
         };
         return match kept {
@@ -11395,6 +11505,29 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
     }
 
     #[test]
+    fn update_check_messages_only_advertise_actionable_updates() {
+        use crate::updates::Outcome;
+        let mut a = app(&["claude"]);
+        a.report_update(Outcome::Current, true);
+        a.report_update(Outcome::Failed("offline".into()), true);
+        assert!(a.updated.is_none() && a.staged.is_none());
+        let binary = crate::updates::StagedUpdate::built(std::env::current_exe().unwrap()).unwrap();
+        a.report_update(Outcome::Staged("ready".into(), binary.clone()), false);
+        let shown = a.out.len();
+        for _ in 0..2 {
+            a.report_update(Outcome::Available("run /update".into()), false);
+        }
+        assert_eq!(a.out.len(), shown);
+        a.report_update(Outcome::Available("run /update".into()), true);
+        assert_eq!(a.out.len(), shown + 1);
+        a.report_update(Outcome::Failed("offline".into()), true);
+        assert_eq!(a.staged, Some(binary));
+        assert_eq!(a.updated.as_deref(), Some("ready"));
+        a.report_update(Outcome::Current, false);
+        assert!(a.updated.is_none() && a.staged.is_none());
+    }
+
+    #[test]
     fn the_head_says_a_newer_ringo_is_there_until_it_is_applied() {
         let mut a = app(&["claude"]);
         a.pending = Some(Vec::new()); // the agents' own check has answered: none to update
@@ -11409,7 +11542,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
                 .starts_with("  Ringo 1a2b3c4 is out (2 new changes)")
         );
         // built and waiting: /restart applies it, and the head says so while a turn's hint has the input's corner
-        a.staged = Some(PathBuf::from("ringo"));
+        a.staged = Some(crate::updates::StagedUpdate::built(std::env::current_exe().unwrap()).unwrap());
         let rows = screen(&mut a, 100, 10);
         assert!(
             rows[0].contains("folder  ↑ update ready · /restart") && rows[0].ends_with("ask mode · 0 tokens"),

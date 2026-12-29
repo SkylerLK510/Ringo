@@ -59,7 +59,32 @@ DATASETS = {
              'file': 'MbppPlus-v0.2.0.jsonl.gz', 'excluded': set()},
 }
 # Sol credit rates per million tokens: uncached input, cached input, output.
-RATES = {'input': 50, 'cache_read': 2.5, 'output': 250}
+DEFAULT_RATES = {'input': 50, 'cache_read': 2.5, 'output': 250}
+
+
+def load_rates(rates_file=None):
+    """Load credit rates from --rates-file, bundled catalog/models.json, or DEFAULT_RATES."""
+    source = None
+    if rates_file is not None:
+        raw = json.loads(Path(rates_file).read_text(encoding='utf-8'))
+        source = raw.get('evalplus_rates', raw)
+    else:
+        catalog = HERE / 'catalog' / 'models.json'
+        if catalog.is_file():
+            raw = json.loads(catalog.read_text(encoding='utf-8'))
+            source = raw.get('evalplus_rates')
+    if source is None:
+        return dict(DEFAULT_RATES)
+    rates = {}
+    for key in ('input', 'cache_read', 'output'):
+        val = source.get(key)
+        if not isinstance(val, (int, float)) or isinstance(val, bool) or val < 0:
+            raise ValueError(f'invalid rate for {key!r}: {val!r}')
+        rates[key] = float(val) if isinstance(val, float) else val
+    return rates
+
+
+RATES = load_rates()
 GRADE_TIMEOUT_S = 120
 # Hidden tests sit on disk beside the specs, so the writer and reviewer must be tool-free: they cannot read files.
 TOOL_FREE = ('codex-chatgpt', 'claude')
@@ -1072,7 +1097,11 @@ def main(argv=None):
                         help='run: an arm, the implementation checkout whose workflow.py runs into runs-NAME; '
                              'compare: two arm names')
     parser.add_argument('--max-credits', type=float, help='run: stop new launches before this spend (Sol rates)')
+    parser.add_argument('--rates-file', type=Path, help='JSON file with input/cache_read/output credit rates')
     args = parser.parse_args(argv)
+    if args.rates_file is not None:
+        global RATES
+        RATES = load_rates(args.rates_file)
     out = args.out.expanduser().resolve()
     if args.command == '_grade':
         task = json.loads(Path(args.task).read_text(encoding='utf-8'))

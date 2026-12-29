@@ -56,7 +56,20 @@ import context
 import pipelines
 
 TIMEOUT_S = 900
-HARD_FLOOR_S = 900  # the limiter never stops a call sooner than this, however short its soft limit
+def _env_nonneg_int(name, default):
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f'{name} must be an integer, got {raw!r}') from exc
+    if val < 0:
+        raise ValueError(f'{name} must be >= 0, got {val}')
+    return val
+
+
+HARD_FLOOR_S = _env_nonneg_int('RINGO_HARD_FLOOR_S', 900)  # the limiter never stops a call sooner than this, however short its soft limit
 PROBE_MESSAGE = 'Reply with the single word OK.'
 PROBE_TIMEOUT_S = 120
 STALL_FACTOR = 3  # past this multiple of the slowest finished comparable call, a running call looks stalled
@@ -269,18 +282,18 @@ PAID_STATUSES = ('ok', 'malformed', 'error')  # every attempt is paid for, a fai
 # Cost weights (W), integers over a per-unit divisor so Python and the Rust mirror agree exactly. See
 # docs/reference/TOKEN-USAGE.md "Cost-weighted usage (W) and the ledger".
 WEIGHT_KEYS = ('input', 'cache_read', 'cache_write', 'output')
-WEIGHT_UNITS = {'codex_credits': 4_000_000, 'claude_weighted_tokens': 40}   # divisor; dict order = report order
-CODEX_CREDITS = {   # quarter-credits per million tokens; docs/reference/TOKEN-USAGE.md names the source
-    'gpt-6.3-astra': {'input': 800, 'cache_read': 40, 'cache_write': 800, 'output': 4000},   # 200 / 10 / 200 / 1000
-    'gpt-6.2-astra': {'input': 800, 'cache_read': 40, 'cache_write': 800, 'output': 4000},   # 200 / 10 / 200 / 1000
-    'gpt-6-astra': {'input': 1000, 'cache_read': 100, 'cache_write': 1000, 'output': 5000},  # 250 / 25 / 250 / 1250
-    'gpt-6.2-sol': {'input': 200, 'cache_read': 10, 'cache_write': 200, 'output': 1000},  # 50 / 2.5 / 50 / 250
-    'gpt-6.1-sol': {'input': 200, 'cache_read': 10, 'cache_write': 200, 'output': 1000},  # 50 / 2.5 / 50 / 250
-    'gpt-6-sol': {'input': 200, 'cache_read': 20, 'cache_write': 200, 'output': 1000},    # 50 / 5 / 50 / 250
-    'gpt-6.1-terra': {'input': 100, 'cache_read': 5, 'cache_write': 100, 'output': 500},  # 25 / 1.25 / 25 / 125
-    'gpt-6-luna': {'input': 10, 'cache_read': 1, 'cache_write': 10, 'output': 50},        # 2.5 / 0.25 / 2.5 / 12.5
+_DEFAULT_WEIGHT_UNITS = {'codex_credits': 4_000_000, 'claude_weighted_tokens': 40}
+_DEFAULT_CODEX_CREDITS = {
+    'gpt-6.3-astra': {'input': 800, 'cache_read': 40, 'cache_write': 800, 'output': 4000},
+    'gpt-6.2-astra': {'input': 800, 'cache_read': 40, 'cache_write': 800, 'output': 4000},
+    'gpt-6-astra': {'input': 1000, 'cache_read': 100, 'cache_write': 1000, 'output': 5000},
+    'gpt-6.2-sol': {'input': 200, 'cache_read': 10, 'cache_write': 200, 'output': 1000},
+    'gpt-6.1-sol': {'input': 200, 'cache_read': 10, 'cache_write': 200, 'output': 1000},
+    'gpt-6-sol': {'input': 200, 'cache_read': 20, 'cache_write': 200, 'output': 1000},
+    'gpt-6.1-terra': {'input': 100, 'cache_read': 5, 'cache_write': 100, 'output': 500},
+    'gpt-6-luna': {'input': 10, 'cache_read': 1, 'cache_write': 10, 'output': 50},
 }
-CLAUDE_WEIGHTS = {  # fortieths of uncached input: 1 / (0.05|0.025|0.10) / 2.0 / 5
+_DEFAULT_CLAUDE_WEIGHTS = {
     'claude-opus-5-6': {'input': 40, 'cache_read': 2, 'cache_write': 80, 'output': 200},
     'claude-sonnet-5-6': {'input': 40, 'cache_read': 2, 'cache_write': 80, 'output': 200},
     'claude-opus-5-5': {'input': 40, 'cache_read': 2, 'cache_write': 80, 'output': 200},
@@ -302,6 +315,57 @@ CLAUDE_WEIGHTS = {  # fortieths of uncached input: 1 / (0.05|0.025|0.10) / 2.0 /
     'claude-sonnet-4-5': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
     'claude-haiku-4-5': {'input': 40, 'cache_read': 4, 'cache_write': 80, 'output': 200},
 }
+
+
+def load_model_catalog(path=None):
+    """Load model pricing weights from RINGO_MODEL_CATALOG, bundled catalog/models.json, or defaults."""
+    env_override = os.environ.get('RINGO_MODEL_CATALOG')
+    target = Path(path) if path is not None else (Path(env_override) if env_override else Path(__file__).resolve().parent.parent / 'catalog' / 'models.json')
+    explicit = path is not None or bool(env_override)
+    if not target.is_file():
+        if explicit:
+            raise ValueError(f'model catalog not found: {target}')
+        return {
+            'units': dict(_DEFAULT_WEIGHT_UNITS),
+            'codex_credits': {k: dict(v) for k, v in _DEFAULT_CODEX_CREDITS.items()},
+            'claude_weights': {k: dict(v) for k, v in _DEFAULT_CLAUDE_WEIGHTS.items()},
+        }
+    try:
+        raw = json.loads(target.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'invalid model catalog {target}: {exc}') from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f'invalid model catalog {target}: expected object')
+    units = raw.get('units')
+    if not isinstance(units, dict) or not units:
+        raise ValueError(f'invalid model catalog {target}: missing units')
+    for ukey, divisor in units.items():
+        if isinstance(divisor, bool) or not isinstance(divisor, int) or divisor <= 0:
+            raise ValueError(f'invalid unit divisor for {ukey!r}: {divisor!r}')
+    out = {'units': dict(units)}
+    for section in ('codex_credits', 'claude_weights'):
+        table = raw.get(section)
+        if not isinstance(table, dict):
+            raise ValueError(f'invalid model catalog {target}: missing {section}')
+        parsed = {}
+        for model_name, rates in table.items():
+            if not isinstance(rates, dict):
+                raise ValueError(f'invalid rates for {model_name!r}')
+            row = {}
+            for key in WEIGHT_KEYS:
+                val = rates.get(key)
+                if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                    raise ValueError(f'invalid {key!r} rate for {model_name!r}: {val!r}')
+                row[key] = val
+            parsed[model_name] = row
+        out[section] = parsed
+    return out
+
+
+_MODEL_CATALOG = load_model_catalog()
+WEIGHT_UNITS = _MODEL_CATALOG['units']
+CODEX_CREDITS = _MODEL_CATALOG['codex_credits']
+CLAUDE_WEIGHTS = _MODEL_CATALOG['claude_weights']
 WEIGHT_LIMIT = 1 << 127   # a sum at or past this is unknown (Rust's i128 bound), in both runtimes
 
 
@@ -333,12 +397,14 @@ def billing(backend):
     return 'unknown'  # the `codex` preset keeps API keys if set; claude:/codex:/plain commands are the person's own
 
 
+_CLAUDE_DATE_SUFFIX = re.compile(r'(?<=.)-[0-9]{8}$')
+
+
 def claude_id(name):
     """A Claude model id without a context suffix ('claude-opus-4-6[1m]') or snapshot date ('claude-opus-4-5-20251101')."""
     if name.endswith(']') and '[' in name:
         name = name[:name.rindex('[')]
-    if len(name) > 9 and name[-9] == '-' and all(c in '0123456789' for c in name[-8:]):
-        name = name[:-9]
+    name = _CLAUDE_DATE_SUFFIX.sub('', name)
     return name
 
 
@@ -636,9 +702,10 @@ def call(backend, system, message, timeout_s, model=None, watch=None):
     return reply['result'], claude_usage(reply)
 
 
-def limit_for(soft_s):
+def limit_for(soft_s, hard_floor_s=None):
     """The hard limit for a soft limit: twice it, never under HARD_FLOOR_S."""
-    return max(2 * soft_s, HARD_FLOOR_S)
+    floor = HARD_FLOOR_S if hard_floor_s is None else hard_floor_s
+    return max(2 * soft_s, floor)
 
 
 def accepts_watch(fn):

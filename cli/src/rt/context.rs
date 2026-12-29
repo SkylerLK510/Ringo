@@ -322,19 +322,54 @@ pub fn git_input_ok(repo: &Path, args: &[&str], ok: &[i32], input: Option<&[u8]>
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| Error::io(&e, Some("git")))?;
-        let writer = match (input, child.stdin.take()) {
-            (Some(data), Some(mut pipe)) => {
-                let data = data.to_vec();
-                Some(std::thread::spawn(move || {
-                    let _ = pipe.write_all(&data); // git stops reading at an error; its exit status says why
-                }))
+        let p = match input {
+            None => child.wait_with_output().map_err(|e| Error::io(&e, Some("git")))?,
+            Some(data) => {
+                let (status, stdout, stderr) = std::thread::scope(|s| -> Result<_> {
+                    use std::io::Read;
+                    let writer = child.stdin.take().map(|mut pipe| {
+                        s.spawn(move || {
+                            let _ = pipe.write_all(data); // git stops reading at an error; its exit status says why
+                        })
+                    });
+                    let out_pipe = child.stdout.take();
+                    let err_pipe = child.stderr.take();
+                    let out_handle = s.spawn(move || {
+                        let mut buf = Vec::new();
+                        if let Some(mut p) = out_pipe {
+                            p.read_to_end(&mut buf)?;
+                        }
+                        std::io::Result::Ok(buf)
+                    });
+                    let mut stderr = Vec::new();
+                    let err_res = match err_pipe {
+                        Some(mut p) => p.read_to_end(&mut stderr).map_err(|e| Error::io(&e, Some("git"))),
+                        None => Ok(0),
+                    };
+                    let out_res = out_handle
+                        .join()
+                        .unwrap_or_else(|_| Err(std::io::Error::other("stdout reader panicked")))
+                        .map_err(|e| Error::io(&e, Some("git")));
+                    let out_and_status = match (err_res, out_res) {
+                        (Ok(_), Ok(stdout)) => child
+                            .wait()
+                            .map(|status| (status, stdout))
+                            .map_err(|e| Error::io(&e, Some("git"))),
+                        (Err(e), _) | (_, Err(e)) => Err(e),
+                    };
+                    if out_and_status.is_err() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    if let Some(w) = writer {
+                        let _ = w.join();
+                    }
+                    let (status, stdout) = out_and_status?;
+                    Ok((status, stdout, stderr))
+                })?;
+                std::process::Output { status, stdout, stderr }
             }
-            _ => None,
         };
-        let p = child.wait_with_output().map_err(|e| Error::io(&e, Some("git")))?;
-        if let Some(w) = writer {
-            let _ = w.join();
-        }
         let code = p.status.code().unwrap_or_else(|| -p.status.signal().unwrap_or(0));
         // bytes.strip(): ASCII whitespace including \x0b, which trim_ascii keeps
         if !ok.contains(&code) || (code != 0 && p.stderr.iter().any(|c| !b" \t\n\r\x0b\x0c".contains(c))) {

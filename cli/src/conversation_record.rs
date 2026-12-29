@@ -509,7 +509,7 @@ impl Session {
                 .collect();
             let last = mine.last();
             let idle_s = self.idle_secs(agent, last.map(|j| **j));
-            let ttl_s = self.effective_cache_ttl_s(agent);
+            let ttl_s = self.effective_cache_ttl_s(agent).unwrap_or(u64::MAX);
             let open_edit_tx = self.edit_tx_guard && last.is_some_and(|j| !j.touched.is_empty() && !j.ran);
             let price = self.price_of(agent);
             let mut signals = context_policy::Signals {
@@ -642,9 +642,7 @@ impl Session {
             // On a fresh handoff, prepend the deterministic `<ringo_epoch_brief>` + ECC receipt whenever the session
             // has recorded constraints, refuted hypotheses, or folded evidence (see `epoch_brief_enabled`).
             if candidate.fresh && brief {
-                let ev_count = crate::session_evidence::SessionEvidenceStore::open(&self.dir)
-                    .list_entries()
-                    .len();
+                let ev_count = crate::session_evidence::SessionEvidenceStore::open(&self.dir).count_entries();
                 if !state_ledger.is_empty() || ev_count > 0 {
                     // The local worker has the lookup tools built in; Claude and Codex only when they are mounted.
                     let tools =
