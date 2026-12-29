@@ -182,17 +182,24 @@ fn claude(log: &str) -> Vec<Ran> {
         for block in blocks.into_iter().flatten() {
             match (kind, str_of(block, "type")) {
                 ("assistant", "tool_use") if matches!(str_of(block, "name"), "Bash" | "PowerShell") => {
-                    let command = block.pointer("/input/command").and_then(Value::as_str).unwrap_or("");
-                    calls.insert(str_of(block, "id").into(), command.into());
+                    let id = str_of(block, "id");
+                    if !id.is_empty() {
+                        let command = block.pointer("/input/command").and_then(Value::as_str).unwrap_or("");
+                        calls.insert(id.into(), command.into());
+                    }
                 }
                 ("user", "tool_result") => {
-                    let Some(command) = calls.remove(str_of(block, "tool_use_id")) else {
+                    let id = str_of(block, "tool_use_id");
+                    let Some(command) = (!id.is_empty()).then(|| calls.remove(id)).flatten() else {
                         continue;
                     };
                     let output = match block.get("content") {
                         Some(Value::String(text)) => text.clone(),
                         Some(Value::Array(parts)) => {
-                            let texts: Vec<&str> = parts.iter().map(|p| str_of(p, "text")).collect();
+                            let texts: Vec<&str> = parts
+                                .iter()
+                                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                .collect();
                             texts.join("\n")
                         }
                         _ => String::new(),
@@ -219,12 +226,18 @@ fn own_thread(log: &str) -> Option<String> {
         let Ok(event) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if let Some(id) = event.pointer("/result/thread/id").and_then(Value::as_str) {
+        if event.get("method").is_none()
+            && let Some(id) = event
+                .pointer("/result/thread/id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+        {
             thread = Some(id.to_string());
         } else if thread.is_none() && str_of(&event, "method") == "turn/started" {
             thread = event
                 .pointer("/params/threadId")
                 .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
                 .map(str::to_string);
         }
     }
@@ -233,6 +246,9 @@ fn own_thread(log: &str) -> Option<String> {
 
 /// The commands of a Codex turn in its `own` thread; those of another are a subagent's.
 fn codex(log: &str, own: &str) -> Vec<Ran> {
+    if own.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for line in log.lines().filter(|l| l.contains("commandExecution")) {
         let Ok(event) = serde_json::from_str::<Value>(line) else {
@@ -273,8 +289,11 @@ fn entry(id: usize, ran: &Ran) -> String {
 
 /// Commands that print a credential as such, whatever they print it as: parts of them, in small letters.
 const PRINTERS: &[&str] = &[
+    "aws configure export-credentials",
+    "aws configure get aws_secret",
     "assume-role",
     "auth token",
+    "az keyvault secret show",
     "config view --raw",
     "credential fill",
     "dump-keychain",
@@ -296,6 +315,7 @@ const PRINTERS: &[&str] = &[
     "print-access-token",
     "print-identity-token",
     "process.env))",
+    "secret-tool lookup",
     "show-token",
     "sops --decrypt",
     "sops -d",
@@ -309,10 +329,12 @@ const PRINTERS: &[&str] = &[
 /// Whether a command shows the environment or a variable that by its name is a secret, names a file that holds secrets,
 /// or is one of the `PRINTERS`: what those print need not look like it.
 fn may_print_secrets(command: &str) -> bool {
-    // `.env(` is a call in a program, and `\` at the end of a line goes on with the command
+    // `.env(` is a call in a program, and `\` (or PowerShell `` ` ``) at the end of a line goes on with the command
     let command = command
         .replace("\\\r\n", " ")
         .replace("\\\n", " ")
+        .replace("`\r\n", " ")
+        .replace("`\n", " ")
         .replace(".env(", ".call(");
     let small = command.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
     PRINTERS.iter().any(|p| small.contains(p))
@@ -320,7 +342,7 @@ fn may_print_secrets(command: &str) -> bool {
             .split([';', '|', '&', '\n'])
             .any(|part| shows_env(part) || shows_secret_variable(part))
         || command
-            .split(|c: char| c.is_whitespace() || "'\"`=;|&()<>{},@:".contains(c))
+            .split(|c: char| c.is_whitespace() || "'\"`=;|&()<>{}[],@:".contains(c))
             .any(names_secret_file)
 }
 
@@ -338,7 +360,7 @@ fn shows_env(part: &str) -> bool {
         .collect();
     let opens = |i: usize| {
         let leads = [
-            "!", "then", "do", "else", "if", "while", "command", "builtin", "-c", "-lc", "/c",
+            "!", "then", "do", "else", "if", "while", "command", "builtin", "-c", "-lc", "/c", "/k",
         ];
         i == 0 || leads.contains(&words[i - 1])
     };
@@ -346,7 +368,17 @@ fn shows_env(part: &str) -> bool {
         let rest = &words[i + 1..];
         match base(word).to_ascii_lowercase().as_str() {
             "env" | "env.exe" => runs_nothing(rest),
-            "set" => opens(i) && !rest.iter().any(|w| w.starts_with(['-', '+'])) && runs_nothing(rest),
+            "set" => {
+                // `cmd /c set PREFIX` dumps every variable starting with PREFIX on Windows
+                let cmd_prefix = i >= 2
+                    && matches!(base(words[i - 2]).to_ascii_lowercase().as_str(), "cmd" | "cmd.exe")
+                    && matches!(words[i - 1].to_ascii_lowercase().as_str(), "/c" | "/k")
+                    && rest.len() == 1
+                    && !rest[0].contains('=');
+                opens(i)
+                    && !rest.iter().any(|w| w.starts_with(['-', '+']) || w.contains('='))
+                    && (runs_nothing(rest) || cmd_prefix)
+            }
             "export" | "declare" | "typeset" | "readonly" => {
                 // `-p NAME` shows that one
                 let shows = rest.iter().any(|w| w.starts_with('-') && w.contains('p'));
@@ -379,21 +411,61 @@ fn runs_nothing(words: &[&str]) -> bool {
 /// whether it is set (`${DB_PASS:+yes}`) or how long it is.
 fn shows_secret_variable(part: &str) -> bool {
     static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i-u)(?:\$\{(?:env:)?|\$(?:env:)?|%)([a-z_][a-z0-9_]*)(:?\+)?").expect("a regex")
+        // Presence checks (`:+` / `+`) only suppress output inside braces (`${VAR:+yes}`), never `$VAR+suffix`.
+        Regex::new(
+            r"(?i-u)(?:\$\{!?(?:env:)?([a-z_][a-z0-9_]*)(:?\+)?|\$(?:env:)?([a-z_][a-z0-9_]*)|%([a-z_][a-z0-9_]*)[%:])",
+        )
+        .expect("a regex")
     });
-    let mut words = part.split(|c: char| c.is_whitespace() || "()`{}'\"".contains(c));
-    let prints = |w: &str| {
+    static ENV_ACCESS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i-u)(?:process\.env(?:\.([a-z_][a-z0-9_]*)|\[["']([a-z_][a-z0-9_]*)["']\])|os\.environ(?:\.get\(\s*|\[\s*)["']([a-z_][a-z0-9_]*)["']|os\.getenv\(\s*["']([a-z_][a-z0-9_]*)["']|env::var\(\s*["']([a-z_][a-z0-9_]*)["']|\benv\[\s*["']([a-z_][a-z0-9_]*)["']\s*\]|\benv\.([a-z_][a-z0-9_]*))"#,
+        )
+        .expect("a regex")
+    });
+    let words: Vec<&str> = part
+        .split(|c: char| c.is_whitespace() || "()`{}'\"".contains(c))
+        .collect();
+    let prints = |w: &&str| {
         let name = base(w).to_ascii_lowercase();
         matches!(
             name.as_str(),
-            "echo" | "printf" | "print" | "write-output" | "write-host"
+            "echo"
+                | "printf"
+                | "print"
+                | "puts"
+                | "write-output"
+                | "write-host"
+                | "console.log"
+                | "console.error"
+                | "console.warn"
+                | "process.stdout.write"
         )
     };
-    let bare = part.trim().to_ascii_lowercase().starts_with("$env:") && !part.contains('=');
-    (bare || words.any(prints))
-        && VARIABLE
-            .captures_iter(part)
-            .any(|c| c.get(2).is_none() && is_secret_name(&c[1]))
+    let trimmed = part.trim().trim_matches(['"', '\'']);
+    let bare = trimmed.to_ascii_lowercase().starts_with("$env:") && !part.contains('=');
+    let here_string = part.contains("<<<");
+    let prints_part = bare || here_string || words.iter().any(prints);
+    let has_jq = words.iter().any(|w| base(w).eq_ignore_ascii_case("jq"));
+    let prints_env_access = ENV_ACCESS.captures_iter(part).any(|c| {
+        (1..=7).any(|i| {
+            c.get(i).is_some_and(|m| {
+                let name = m.as_str();
+                (if i == 7 { has_jq } else { prints_part }) && is_secret_name(name)
+            })
+        })
+    });
+    prints_env_access
+        || prints_part
+            && VARIABLE.captures_iter(part).any(|c| {
+                let name = c
+                    .get(1)
+                    .or_else(|| c.get(3))
+                    .or_else(|| c.get(4))
+                    .map_or("", |m| m.as_str());
+                let presence = c.get(1).is_some() && c.get(2).is_some();
+                !presence && is_secret_name(name)
+            })
 }
 
 fn is_secret_name(name: &str) -> bool {
@@ -402,9 +474,24 @@ fn is_secret_name(name: &str) -> bool {
     if matches!(small.as_str(), "pass" | "pwd" | "oldpwd" | "pat") || matches!(name, "key" | "k") {
         return false;
     }
-    ["password", "passwd", "passphrase", "secret", "credential", "apikey"]
-        .iter()
-        .any(|s| small.contains(s))
+    [
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "credential",
+        "apikey",
+        "authtoken",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "csrftoken",
+        "bearer",
+        "authorization",
+        "privkey",
+    ]
+    .iter()
+    .any(|s| small.contains(s))
         || small.split('_').any(|s| {
             matches!(
                 s,
@@ -418,7 +505,10 @@ fn is_secret_name(name: &str) -> bool {
 fn names_secret_file(word: &str) -> bool {
     let word = word.replace('\\', "/");
     let name = base(&word).to_ascii_lowercase();
-    let (stem, kind) = name.split_once('.').unwrap_or((&name, ""));
+    let trimmed = [".bak", ".old", ".orig", ".backup"]
+        .iter()
+        .find_map(|s| name.strip_suffix(s))
+        .unwrap_or(&name);
     let settings = [
         "",
         "json",
@@ -432,28 +522,68 @@ fn names_secret_file(word: &str) -> bool {
         "properties",
         "tfvars",
     ];
+    let is_secret_settings = |candidate: &str| {
+        let parts: Vec<&str> = candidate.split('.').collect();
+        let named = matches!(
+            parts[0],
+            "secret" | "secrets" | "credential" | "credentials" | "passwords"
+        );
+        named
+            && match parts.as_slice() {
+                [_] => true,
+                [_, ext] => settings.contains(ext),
+                [_, env, ext] => {
+                    matches!(
+                        *env,
+                        "local" | "dev" | "prod" | "production" | "staging" | "stage" | "test"
+                    ) && settings.contains(ext)
+                }
+                _ => false,
+            }
+    };
     if matches!(
         name.as_str(),
         "printenv" | "printenv.exe" | "environ" | ".npmrc" | ".htpasswd"
     ) || name.starts_with(".env")
         || name.ends_with(".env") && !matches!(name.as_str(), "process.env" | "import.meta.env")
-        || matches!(stem, "secret" | "secrets" | "credential" | "credentials" | "passwords") && settings.contains(&kind)
-        || word.ends_with("/etc/shadow")
+        || is_secret_settings(trimmed)
+        || {
+            let lower = word.to_ascii_lowercase();
+            lower.ends_with("/etc/shadow") || lower.ends_with("/etc/gshadow")
+        }
     {
         return true;
     }
-    // every place the list has below a home starts with one of these
-    let starts = word
+    // every place the list has below a home starts with one of these (case-insensitively on macOS/Windows)
+    let mut starts = word
         .char_indices()
         .filter(|(i, _)| *i == 0 || word.as_bytes()[i - 1] == b'/')
         .map(|(i, _)| &word[i..])
-        .filter(|below| below.starts_with(['.', '_']) || below.starts_with("Library/"));
-    let mut starts = starts.peekable();
-    if starts.peek().is_none() {
-        return false;
+        .filter(|below| {
+            below.starts_with(['.', '_']) || below.len() >= 8 && below[..8].eq_ignore_ascii_case("library/")
+        });
+    starts.any(sight::is_secret_rel)
+}
+
+/// Whether `line` (already trimmed on the right) opens a value continued on following lines.
+fn opens_value(end: &str) -> bool {
+    if end.ends_with([':', '=']) {
+        return true;
     }
-    let home = sight::home().unwrap_or_default();
-    starts.any(|below| sight::is_secret(&home.join(below)))
+    // YAML block scalars: `: |`, `: |-`, `: |+`, `: |2-`, `: >`, `: >-`, `: >+`, etc.
+    end.rsplit_once(':').is_some_and(|(_, tail)| {
+        let tail = tail.trim();
+        let mut chars = tail.chars();
+        matches!(chars.next(), Some('|' | '>')) && chars.all(|c| matches!(c, '-' | '+' | '0'..='9'))
+    })
+}
+
+/// Leading whitespace width of a line (tabs count as 4 spaces for relative indentation).
+fn indent_of(line: &str) -> usize {
+    line.chars()
+        .take_while(|c| matches!(*c, ' ' | '\t'))
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum()
 }
 
 /// A text without the lines that may hold a credential, and without colours, which can split a name; empty when that
@@ -461,8 +591,11 @@ fn names_secret_file(word: &str) -> bool {
 fn filtered(text: &str) -> String {
     static KEY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r#"_KEY"|_(?:KEY|PASS|PWD|PAT|DSN)["']?\s*[:=]|(?i-u:;\s*pwd\s*=)"#,
-            r"|\bglpat-|\b[rs]k_(?:live|test)_|\bwhsec_|\bdop_v1_|\bshpat_"
+            r#"_KEY"|_(?:KEY|PASS|PWD|PW|PAT|DSN|CREDS|AUTH)["']?\s*[:=]"#,
+            r#"|_(?:pass|pwd|pw|pat|dsn)["']?\s*[:=]|(?i-u:;\s*pwd\s*=)"#,
+            r"|\bglpat-|\bgh[usr]_[A-Za-z0-9]+|\b[rs]k_(?:live|test)_|\bwhsec_|\bdop_v1_|\bshpat_",
+            r"|\bnpm_[A-Za-z0-9]{20,}|\bhf_[A-Za-z0-9]{20,}|\bAIza[0-9A-Za-z_-]{20,}|\bASIA[0-9A-Z]{16}\b",
+            r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
         ))
         .expect("a regex")
     });
@@ -472,16 +605,24 @@ fn filtered(text: &str) -> String {
         return String::new();
     }
     let mut continued = false;
+    let mut block_indent: Option<usize> = None;
     let lines: Vec<&str> = text
         .lines()
         .map(|line| {
             let named = may_hold_secret(line) || KEY.is_match(line);
-            let hide = continued || named;
-            // a value may be on the line after its name
+            let blank = line.trim().is_empty();
+            let indent = indent_of(line);
+            let in_block = block_indent.is_some_and(|base| blank || indent > base);
+            let hide = continued || in_block || named;
+            if !in_block {
+                block_indent = None;
+            }
+            // a value may be on the line(s) after its name
             let end = line.trim_end();
-            let opens = [":", "=", ": |", ": |-", ": >", ": >-"]
-                .iter()
-                .any(|e| end.ends_with(e));
+            let opens = opens_value(end);
+            if named && opens {
+                block_indent = Some(block_indent.map_or(indent, |b| b.min(indent)));
+            }
             continued = hide && end.ends_with('\\') || named && opens;
             if hide { HIDDEN } else { line }
         })
@@ -718,6 +859,8 @@ mod tests {
             "set",
             "set | grep DB",
             "cmd /c set",
+            "cmd /c set DB",
+            "cmd.exe /k set GH_",
             "export",
             "export -p",
             "declare -x",
@@ -725,8 +868,15 @@ mod tests {
             "Get-ChildItem Env:",
             "gci env:DB* | Format-List",
             "$env:DB_PASS",
+            "\"$env:DB_PASS\"",
             // a variable by its name
             "echo $DB_PASS",
+            "echo %DB_PASS%",
+            "echo %DB_PASS:~0,4%",
+            "echo \"$DB_PASS+suffix\"",
+            "Write-Output \"$env:DB_PASS+x\"",
+            "echo \"${!DB_PASS}\"",
+            "cat <<< \"$DB_PASS\"",
             "x=1; echo \"${STRIPE_KEY}\" | base64",
             "printf '%s' \"${GH_TOKEN:0:9}\"",
             "Write-Output $env:DB_PASSWORD",
@@ -734,14 +884,28 @@ mod tests {
             // known printers
             "gh auth token",
             "aws  secretsmanager get-secret-value --secret-id x",
+            "aws configure export-credentials",
+            "az keyvault secret show --vault-name v --name s",
+            "secret-tool lookup service app",
             "security find-generic-password -s x -w",
             "python3 -c 'import os; print(dict(os.environ))'",
+            "python3 -c 'import os; print(os.environ.get(\"DB_PASS\"))'",
             "node -e 'console.log(process.env)'",
+            "node -e 'console.log(process.env.GH_TOKEN)'",
+            "ruby -e 'puts ENV[\"API_KEY\"]'",
+            "jq -n 'env.GITHUB_TOKEN'",
             // a secrets file, however its folder is spelled
             "cat ~/.netrc",
+            "cat [~/.netrc]",
             "cat \"$HOME/.ssh/id_rsa\"",
             "cat ${HOME}/.aws/credentials",
             "cat ../../.aws/config",
+            "cat ~/.config/foo/../gh/hosts.yml",
+            "cat ~/.AWS/credentials",
+            "cat ~/library/Keychains/login.keychain-db",
+            "cat secrets.dev.yaml",
+            "cat credentials.prod.json.bak",
+            "cat /etc/gshadow",
             "cd ~/.aws && cat config",
             "cd ~ && cat .kube/config",
             "cat ~/{.netrc,x}",
@@ -750,6 +914,7 @@ mod tests {
             "scp host:.ssh/id_rsa .",
             "cat /c/Users/you/.aws/config",
             "type C:\\Users\\you\\.aws\\config",
+            "type C:\\Users\\you\\.AWS\\config",
             "type C:/Users/you\\.kube\\config",
             "cat $env:USERPROFILE\\.docker\\config.json",
             &absolute,
@@ -769,13 +934,17 @@ mod tests {
             "cat src/env.rs",
             "grep -rn process.env src",
             "python3 - <<'E'\nrun(x, env=dict(os.environ))\nE",
+            "python3 -c 'import os; print(os.environ.get(\"HOME\"))'",
             "sed -i 's/x/c.env(\"PATH\", p)/' a.rs",
             "grep -n 'env:' .github/workflows/ci.yml",
             "ls ~/work",
             "ls .github ../x ./y",
             "cat ~/.ssh/id_ed25519.pub",
+            "cat ~/.SSH/ID_ED25519.PUB",
             "set -e; make",
             "set -euo pipefail\nmake",
+            "set a b",
+            "cmd /c set FOO=bar",
             "export A=1; make",
             "git remote set",
             "echo \"PASS=$PASS FAIL=$FAIL\"",
@@ -785,6 +954,7 @@ mod tests {
             "curl -H \"X: $API\" http://x",
             "cargo test secrets_are_hidden",
             "cat src/secrets.rs",
+            "cat src/secrets.test.rs",
         ] {
             assert!(shown(command, "plain-looking").contains("plain-looking"), "{command}");
         }
@@ -793,20 +963,58 @@ mod tests {
     #[test]
     fn lines_that_name_a_secret_are_left_out_in_every_spelling() {
         let gitlab = format!("{}{}", "glpat", "-hunter2");
+        let gh_server = format!("{}{}", "ghs", "_hunter2value");
+        let gcp = format!("{}{}", "AIza", "SyFakeKeyValue1234567890");
+        let aws_tmp = format!("{}{}", "ASIA", "IOSFODNN7EXAMPLE");
+        let jwt = format!(
+            "{}.{}.{}",
+            "eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+        );
         for (output, left) in [
             ("a\nDB_PASS=hunter2\nb", format!("a\n{HIDDEN}\nb")),
+            ("a\ndb_pass=hunter2\nb", format!("a\n{HIDDEN}\nb")),
+            ("a\nDB_PW=hunter2\nb", format!("a\n{HIDDEN}\nb")),
             ("a\n  \"DB_PWD\" : \"hunter2\",\nb", format!("a\n{HIDDEN}\nb")),
             ("a\n\"X_KEY\": \"hunter2\"\nb", format!("a\n{HIDDEN}\nb")),
             ("a\nUid=me;Pwd=hunter2\nb", format!("a\n{HIDDEN}\nb")),
             (&format!("a\nusing {gitlab}\nb"), format!("a\n{HIDDEN}\nb")),
-            // colours inside a name, and a value on the next line
+            (&format!("a\nusing {gh_server}\nb"), format!("a\n{HIDDEN}\nb")),
+            (&format!("a\nusing {gcp}\nb"), format!("a\n{HIDDEN}\nb")),
+            (&format!("a\nusing {aws_tmp}\nb"), format!("a\n{HIDDEN}\nb")),
+            (&format!("a\nusing {jwt}\nb"), format!("a\n{HIDDEN}\nb")),
+            // colours, charset escapes, and OSC hyperlinks cannot split a name
             (
                 "a\npass\x1b[1mword\x1b[0m hunter2\n\x1b[32mb\x1b[0m",
                 format!("a\n{HIDDEN}\nb"),
             ),
+            ("a\npass\x1b(Bword: hunter2\nb", format!("a\n{HIDDEN}\nb")),
+            ("a\npass\x1b]0;title\x07word: hunter2\nb", format!("a\n{HIDDEN}\nb")),
+            (
+                "a\npass\x1b]8;;https://x\x1b\\word: hunter2\nb",
+                format!("a\n{HIDDEN}\nb"),
+            ),
+            // an unfinished sequence hides neither the name nor the lines after it
+            ("a\npass\x1b]word: hunter2\nb", format!("a\n{HIDDEN}\nb")),
+            ("a\x1b\nb\x1b[31\nc", "a\nb\nc".into()),
             ("a\npassword:\n  hunter2\nb", format!("a\n{HIDDEN}\n{HIDDEN}\nb")),
+            (
+                "a\npassword:\n\n  hunter2\nb",
+                format!("a\n{HIDDEN}\n{HIDDEN}\n{HIDDEN}\nb"),
+            ),
             ("a\n| password |\n| x |\n| y |", format!("a\n{HIDDEN}\n| x |\n| y |")),
             ("password: |\n  hunter2:\nb", format!("{HIDDEN}\n{HIDDEN}\nb")),
+            (
+                "a\npassword: |\n  line1\n  line2\nother: ok",
+                format!("a\n{HIDDEN}\n{HIDDEN}\n{HIDDEN}\nother: ok"),
+            ),
+            (
+                "a\npassword: |+\n  line1\n  line2\nother: ok",
+                format!("a\n{HIDDEN}\n{HIDDEN}\n{HIDDEN}\nother: ok"),
+            ),
+            (
+                "a\npassword: >2-\n  line1\nother: ok",
+                format!("a\n{HIDDEN}\n{HIDDEN}\nother: ok"),
+            ),
             ("a\r\nDB_PASS=hunter2\r\nb", format!("a\n{HIDDEN}\nb")),
             ("DB_PASS=hunter2", String::new()),
             ("x\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc", String::new()),
@@ -863,6 +1071,28 @@ mod tests {
         let own = shell("t", "make report", json!("42 rows late"), json!(0), "completed");
         let ran = codex(&lines(&[nobody, own]), "t");
         assert_eq!((ran.len(), ran[0].command.as_str()), (1, "make report"));
+        // empty thread id must never match commands with no threadId
+        let empty = json!({"id": 2, "result": {"thread": {"id": ""}}});
+        assert!(own_thread(&lines(&[empty])).is_none());
+        let mut nobody2 = shell("t", "make sub", json!("whose"), json!(0), "completed");
+        nobody2["params"].as_object_mut().unwrap().remove("threadId");
+        assert!(codex(&lines(&[nobody2]), "").is_empty());
+        // empty Claude tool_use id must never pair with a missing tool_use_id result, and non-text array items add no blank lines
+        let empty_claude = lines(&[
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "", "name": "Bash", "input": {"command": "id"}}]}}),
+            json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "content": "bogus"}]}}),
+        ]);
+        assert!(claude(&empty_claude).is_empty());
+        let mixed = lines(&bash(
+            "m",
+            "echo hi",
+            json!([{"type": "image", "source": {}}, {"type": "text", "text": "hi"}]),
+            false,
+            Value::Null,
+        ));
+        assert_eq!(claude(&mixed)[0].output, "hi");
     }
 
     #[test]

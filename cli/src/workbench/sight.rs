@@ -350,6 +350,35 @@ pub fn is_secret(path: &Path) -> bool {
     home().is_some_and(|home| secret_below(&home, path))
 }
 
+/// Whether a path written relative to a home folder (from a command line, where `HOME` may be unset and case may vary)
+/// names a secret location. Collapses `.` and `..` before matching so `a/../gh` still matches `.config/gh`.
+pub(crate) fn is_secret_rel(rel: &str) -> bool {
+    let mut parts: Vec<String> = Vec::new();
+    for seg in rel.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s.to_ascii_lowercase()),
+        }
+    }
+    if parts.is_empty() {
+        return false;
+    }
+    let normalized = parts.join("/");
+    let path = Path::new(&normalized);
+    if SECRETS.iter().any(|s| path.starts_with(s.to_ascii_lowercase())) && !is_public_key(path) {
+        return true;
+    }
+    home().is_some_and(|home| {
+        let joined = home.join(rel);
+        SETTINGS
+            .iter()
+            .any(|name| normalized.eq_ignore_ascii_case(name) && holds_a_secret(&joined))
+    })
+}
+
 fn secret_below(home: &Path, path: &Path) -> bool {
     path.strip_prefix(home).is_ok_and(|p| {
         is_listed(p, SECRETS) && !is_public_key(path)

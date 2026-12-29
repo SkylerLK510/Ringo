@@ -372,11 +372,14 @@ impl Session {
             .filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
             .map(|j| (j.id, j.dir.clone()))
             .collect();
-        // An agent on another machine or in a container cannot open a file here.
+        // An agent on another machine or in a container cannot open a file here, nor can Claude without a matching rule.
         let with_outputs = self.record_outputs
             && !self.is_remote()
             && !own.is_empty()
-            && command_outputs::is_covered(agent.spec().adapter);
+            && command_outputs::is_covered(agent.spec().adapter)
+            && (agent.spec().adapter != Adapter::Claude
+                || self.native_strict
+                || !command_outputs::read_rules(&outputs_file).is_empty());
         let brief = self.epoch_brief_enabled(agent.spec().adapter);
         let build = |fresh: bool, rich: usize, limit: usize| -> Option<Candidate> {
             let turns = if fresh { &lane[..] } else { &unheard[..] };
@@ -725,8 +728,11 @@ impl Session {
                 ));
                 self.jobs[id - 1].outputs = Some(outputs_file);
             } else {
-                // nothing to point to, so the text goes without the pointer
-                candidate.text = candidate.text.replacen(&candidate.outputs_at, "", 1);
+                // nothing to point to, so the text goes without the appended pointer
+                if let Some((before, after)) = candidate.text.rsplit_once(&candidate.outputs_at) {
+                    candidate.text = format!("{before}{after}");
+                    candidate.tokens = (candidate.text.len() as u64).div_ceil(4);
+                }
                 if let Some(Err(e)) = written {
                     notes.push(format!("what earlier commands printed could not be kept: {e}"));
                 }
@@ -932,13 +938,13 @@ impl Session {
                 self.reasoning_so_far.insert((agent, old.clone()), reasoning);
             }
             self.threads.insert(agent, old);
-            self.jobs[id - 1].outputs = self.outputs_told(agent, id); // what that conversation was told of
             if let Some(context) = context {
                 self.context.insert(agent, context);
             }
             self.compactions = self.compactions.saturating_sub(1);
             self.context_saved = self.context_saved.saturating_sub(saved);
         }
+        self.jobs[id - 1].outputs = self.outputs_told(agent, id); // what that conversation was told of
     }
 
     /// The median of the agent's last measured bases (what its first call of a new conversation read beyond the
