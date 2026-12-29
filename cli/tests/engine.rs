@@ -7162,4 +7162,48 @@ fn in_folder_and_copy_turns_keep_a_saved_patch_for_the_gui() {
     let dropped_record: serde_json::Value =
         serde_json::from_slice(&fs::read(copy_dir.join("turn.json")).unwrap()).unwrap();
     assert_eq!(dropped_record["dropped"], true);
+    let dropped_summary = s.diff_summary(copy).unwrap();
+    assert!(dropped_summary.contains("made.txt"), "{dropped_summary}");
+    assert!(
+        !dropped_summary.contains("not undoable"),
+        "copy summary must not claim copy files are not undoable: {dropped_summary}"
+    );
+    assert!(s.diff_file(copy, "made.txt").unwrap().contains("made.txt"));
+    assert!(
+        s.diff_file(copy, "made").is_err(),
+        "diff_file must not match a filename prefix"
+    );
+}
+
+#[test]
+fn unavailable_turn_patch_reports_error_instead_of_empty_diff() {
+    let r = repo("saved-patch-unavailable");
+    let codex = fake(&root(), "codex-saved-patch-unavailable", &codex_ok());
+    let mut s = session(&r, agent("codex"), &codex);
+    let folder = s.launch_agent(agent("codex"), false, "edit here").unwrap();
+    assert_eq!(wait(&mut s, folder), Status::Done);
+    let folder_dir = s.job(folder).unwrap().dir.clone();
+
+    // Simulate an unavailable capture record (as written when snapshot/diff fails).
+    let mut rec = ringo_cli::turn_patch::load_record(&folder_dir).unwrap();
+    rec.capture = "unavailable".into();
+    rec.reason = Some("snapshot store unavailable".into());
+    rec.observed.clear();
+    rec.undoable.clear();
+    ringo_cli::turn_patch::save_unavailable(&folder_dir, &rec).unwrap();
+
+    assert!(!folder_dir.join("change.patch").exists());
+    let loaded: serde_json::Value = serde_json::from_slice(&fs::read(folder_dir.join("turn.json")).unwrap()).unwrap();
+    assert!(loaded.get("patch_sha256").is_none());
+
+    let diff_err = s.diff(folder).unwrap_err();
+    assert!(diff_err.contains("snapshot store unavailable"), "{diff_err}");
+    let file_err = s.diff_file(folder, "made.txt").unwrap_err();
+    assert!(file_err.contains("snapshot store unavailable"), "{file_err}");
+    let summary = s.diff_summary(folder).unwrap();
+    assert!(
+        summary.contains("capture unavailable: snapshot store unavailable"),
+        "{summary}"
+    );
+    assert!(!summary.contains("changed nothing"), "{summary}");
 }

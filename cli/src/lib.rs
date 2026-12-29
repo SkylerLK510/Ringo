@@ -6236,69 +6236,85 @@ impl Session {
             }
         }
         // A turn in the owner's folder, stopped or not: what it changed there, for its last line and /undo.
-        if let Some(before) = self.jobs[id - 1].before.clone()
-            && let Ok(after) = self.snapshot_with_reuse(&self.jobs[id - 1].dir.join("index"), true)
-        {
-            let mut changed = outside::differing(self.snapshot_store.as_ref(), &before, &after);
-            let observed = changed.clone();
-            // Another agent's turn here at the same time (/separate) is in this diff too: the turn keeps only the
-            // files it said it edited and the other did not, so /undo never takes back the other's work. A command
-            // the other ran may have written any file without saying so: then the turn keeps none.
-            // ceiling: a file only a command wrote, or both edited, stays out of /undo; an edit the other turn made
-            // just before this one ended may not have been reported yet.
-            let job = &self.jobs[id - 1];
-            let others: Vec<&Job> = self
-                .jobs
-                .iter()
-                .filter(|o| o.id != id && o.before.is_some() && (o.running() || o.started + o.age() > job.started))
-                .collect();
-            if !others.is_empty() {
-                let theirs: BTreeSet<&String> = others.iter().flat_map(|o| &o.touched).collect();
-                let commands = others.iter().any(|o| o.ran);
-                let (mine, left): (Vec<String>, Vec<String>) = changed
-                    .into_iter()
-                    .partition(|f| !commands && job.touched.contains(f) && !theirs.contains(f));
-                if !left.is_empty() {
-                    let at = others
+        let mut snapshot_err = None;
+        if let Some(before) = self.jobs[id - 1].before.clone() {
+            match self.snapshot_with_reuse(&self.jobs[id - 1].dir.join("index"), true) {
+                Ok(after) => {
+                    let mut changed = outside::differing(self.snapshot_store.as_ref(), &before, &after);
+                    let observed = changed.clone();
+                    // Another agent's turn here at the same time (/separate) is in this diff too: the turn keeps only the
+                    // files it said it edited and the other did not, so /undo never takes back the other's work. A command
+                    // the other ran may have written any file without saying so: then the turn keeps none.
+                    // ceiling: a file only a command wrote, or both edited, stays out of /undo; an edit the other turn made
+                    // just before this one ended may not have been reported yet.
+                    let job = &self.jobs[id - 1];
+                    let others: Vec<&Job> = self
+                        .jobs
                         .iter()
-                        .map(|o| format!("#{}", o.id))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let how = if commands { "ran commands" } else { "worked" };
-                    self.jobs[id - 1].push_log(format!(
-                        "{} changed while {at} {how} here too, so /undo leaves {}",
-                        left.join(", "),
-                        if left.len() == 1 { "it" } else { "them" }
-                    ));
-                }
-                changed = mine;
-            }
-            let protected_note = if !changed.is_empty() {
-                match guardrails::Guardrails::load(&self.repo) {
-                    Ok(Some(g)) => {
-                        let hits = g.protected_hits(&changed);
-                        (!hits.is_empty()).then(|| format!(
-                            "⚠ guardrail: #{id} modified protected path(s): {} — inspect with /diff {id} or revert with /undo",
-                            hits.join(", ")
-                        ))
+                        .filter(|o| {
+                            o.id != id && o.before.is_some() && (o.running() || o.started + o.age() > job.started)
+                        })
+                        .collect();
+                    if !others.is_empty() {
+                        let theirs: BTreeSet<&String> = others.iter().flat_map(|o| &o.touched).collect();
+                        let commands = others.iter().any(|o| o.ran);
+                        let (mine, left): (Vec<String>, Vec<String>) = changed
+                            .into_iter()
+                            .partition(|f| !commands && job.touched.contains(f) && !theirs.contains(f));
+                        if !left.is_empty() {
+                            let at = others
+                                .iter()
+                                .map(|o| format!("#{}", o.id))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let how = if commands { "ran commands" } else { "worked" };
+                            self.jobs[id - 1].push_log(format!(
+                                "{} changed while {at} {how} here too, so /undo leaves {}",
+                                left.join(", "),
+                                if left.len() == 1 { "it" } else { "them" }
+                            ));
+                        }
+                        changed = mine;
                     }
-                    Err(why) => Some(format!("⚠ guardrail: {why}")),
-                    Ok(None) => None,
+                    let protected_note = if !changed.is_empty() {
+                        match guardrails::Guardrails::load(&self.repo) {
+                            Ok(Some(g)) => {
+                                let hits = g.protected_hits(&changed);
+                                (!hits.is_empty()).then(|| format!(
+                                    "⚠ guardrail: #{id} modified protected path(s): {} — inspect with /diff {id} or revert with /undo",
+                                    hits.join(", ")
+                                ))
+                            }
+                            Err(why) => Some(format!("⚠ guardrail: {why}")),
+                            Ok(None) => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let job = &mut self.jobs[id - 1];
+                    job.changed = changed;
+                    job.after = Some(after);
+                    if let Some(note) = protected_note {
+                        job.push_log(note);
+                    }
+                    self.persist_folder_patch(id, observed);
                 }
-            } else {
-                None
-            };
-            let job = &mut self.jobs[id - 1];
-            job.changed = changed;
-            job.after = Some(after);
-            if let Some(note) = protected_note {
-                job.push_log(note);
+                Err(e) => {
+                    snapshot_err = Some(e);
+                }
             }
-            self.persist_folder_patch(id, observed);
-        } else if matches!(self.jobs[id - 1].kind, Kind::Agent { write: false, .. })
-            && (self.jobs[id - 1].before.is_some() || !self.jobs[id - 1].touched.is_empty())
+        }
+        if self.jobs[id - 1].after.is_none()
+            && matches!(self.jobs[id - 1].kind, Kind::Agent { write: false, .. })
+            && (snapshot_err.is_some()
+                || self.jobs[id - 1].before.is_some()
+                || !self.jobs[id - 1].touched.is_empty()
+                || self.jobs[id - 1].ran)
         {
-            self.persist_unavailable_folder_patch(id);
+            match snapshot_err {
+                Some(reason) => self.persist_unavailable_folder_patch_reason(id, reason),
+                None => self.persist_unavailable_folder_patch(id),
+            }
         }
         if matches!(self.jobs[id - 1].kind, Kind::Agent { write: true, .. }) {
             self.persist_copy_patch(id);
@@ -8407,7 +8423,7 @@ impl Session {
                     base,
                 ],
             )?;
-            fs::write(job.dir.join("change.patch"), &patch).map_err(|e| e.to_string())?;
+            state_file::replace(&turn_patch::patch_path(&job.dir), &patch).map_err(|e| e.to_string())?;
             return Ok(String::from_utf8_lossy(&patch).into_owned());
         }
         self.saved_patch(id)
@@ -8429,6 +8445,11 @@ impl Session {
 
     fn saved_patch(&self, id: usize) -> Result<String, String> {
         let job = self.job(id)?;
+        if let Some(record) = turn_patch::load_record(&job.dir)
+            && record.capture != "git"
+        {
+            return Err(self.missing_patch(id));
+        }
         match turn_patch::load_patch(&job.dir) {
             Ok(patch) => Ok(String::from_utf8_lossy(&patch).into_owned()),
             Err(_) => {
@@ -8558,7 +8579,7 @@ impl Session {
             applied: false,
             dropped: false,
         };
-        if let Err(e) = turn_patch::save(&job.dir, &record, &[]) {
+        if let Err(e) = turn_patch::save_unavailable(&job.dir, &record) {
             self.record_diagnostic("turn-patch", format!("#{id}: {e}"));
         }
     }
@@ -8574,24 +8595,50 @@ impl Session {
         let (Some(wt), Some(base)) = (job.worktree.clone(), job.base.clone()) else {
             return;
         };
-        if git(&wt, &["add", "-A"]).is_err() {
-            return;
-        }
-        let patch = match copy_patch::git_literal_raw(
-            &wt,
-            &[
-                "diff",
-                "--cached",
-                "--no-renames",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--binary",
-                &base,
-            ],
-        ) {
+        let patch = git(&wt, &["add", "-A"]).and_then(|_| {
+            copy_patch::git_literal_raw(
+                &wt,
+                &[
+                    "diff",
+                    "--cached",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--binary",
+                    &base,
+                ],
+            )
+        });
+        let patch = match patch {
             Ok(patch) => patch,
             Err(e) => {
                 self.record_diagnostic("turn-patch", format!("#{target}: {e}"));
+                let job = &self.jobs[target - 1];
+                if turn_patch::load_record(&job.dir).is_none() {
+                    let agent = match job.kind {
+                        Kind::Agent { agent, .. } => agent.name().to_string(),
+                        _ => "unknown".into(),
+                    };
+                    let record = turn_patch::TurnRecord {
+                        job: target,
+                        kind: "copy".into(),
+                        status: Self::job_status_label(job),
+                        agent,
+                        before: Some(base),
+                        after: None,
+                        undoable: Vec::new(),
+                        observed: job.touched.iter().cloned().collect(),
+                        capture: "unavailable".into(),
+                        reason: Some(e),
+                        patch_sha256: None,
+                        undone: false,
+                        applied: job.is_fully_applied(),
+                        dropped: false,
+                    };
+                    if let Err(save_err) = turn_patch::save_unavailable(&job.dir, &record) {
+                        self.record_diagnostic("turn-patch", format!("#{target}: {save_err}"));
+                    }
+                }
                 return;
             }
         };
@@ -8631,23 +8678,8 @@ impl Session {
                 if patch.is_empty() {
                     return Ok(format!("  #{id} changed nothing"));
                 }
-                let wanted = format!(" b/{path}");
-                let mut keep = false;
-                let mut out = String::new();
-                for line in patch.lines() {
-                    if line.starts_with("diff --git ") {
-                        keep = line.ends_with(&wanted) || line.contains(&format!(" b/{path}"));
-                    }
-                    if keep {
-                        out.push_str(line);
-                        out.push('\n');
-                    }
-                }
-                return if out.is_empty() {
-                    Err(format!("#{id} did not change {path}"))
-                } else {
-                    Ok(out)
-                };
+                return turn_patch::extract_file_patch(&patch, path)
+                    .ok_or_else(|| format!("#{id} did not change {path}"));
             }
         };
         let (Some(wt), Some(base)) = (&job.worktree, &job.base) else {
