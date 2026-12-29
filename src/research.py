@@ -158,7 +158,7 @@ def _probe(argv, env, cwd):
     with tempfile.TemporaryFile() as out:
         proc = backends.spawn(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
         try:
-            proc.wait(timeout=PROBE_S)
+            backends.wait(proc, PROBE_S)
         finally:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 backends.kill_tree(proc)

@@ -1065,7 +1065,7 @@ impl Session {
                 } else {
                     Vec::new()
                 };
-                if let Some(file) = self.jobs[id - 1].outputs.as_ref().filter(|_| !strict) {
+                if let Some(file) = self.jobs[id - 1].outputs.as_ref().filter(|_| !strict && !is_remote) {
                     allowed.extend(command_outputs::read_rules(file));
                 }
                 let mut mcp_servers = mcp_list::claude_config(servers);
@@ -1652,7 +1652,7 @@ impl Session {
     /// working `bwrap`), Claude's wait for the owner and Codex's run in Codex's own (`--wrap`), as its shell would; on
     /// Windows they wait as well ([`waits`]). The turn is refused where the tool cannot be given, rather than run on
     /// other tools unnoticed.
-    fn native_tools_args(&mut self, request: &CommandRequest) -> Result<Option<Vec<String>>, String> {
+    pub(super) fn native_tools_args(&mut self, request: &CommandRequest) -> Result<Option<Vec<String>>, String> {
         if !self.may_have_tool(request) {
             return Ok(None);
         }
@@ -1760,13 +1760,12 @@ impl Session {
             ];
             args.extend(["--wrap".into(), serde_json::json!(wrap).to_string()]);
         }
-        if whole
-            && !judged
-            && !caged
-            && let Some(file) = &self.jobs[request.id - 1].archive
-        {
-            // No permission channel and no sandbox. Offer only the named archive.
-            args.extend(["--record".into(), text(file)]);
+        if whole && !judged && !caged {
+            // No permission channel and no sandbox. Offer only the named archive and output files.
+            let job = &self.jobs[request.id - 1];
+            for file in job.archive.iter().chain(&job.outputs) {
+                args.extend(["--record".into(), text(file)]);
+            }
         }
         if judged || caged {
             args.push("--outside".into());
