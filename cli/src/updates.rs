@@ -3521,6 +3521,8 @@ shift 5 && test "$*" = "--repo SkylerLK510/Ringo --signer-workflow SkylerLK510/R
                 stage_prebuilt(&manifest, asset, &base_url, &install, ""),
                 Outcome::Staged(_, path) if path == staged
             ));
+            // looked at under the lock, as `install` does: the other one may be writing `.used` in there
+            let _lock = ringo_cli::state_file::lock(&install.join(new_commit)).unwrap();
             assert!(cached_prebuilt(&install.join(new_commit), asset));
         };
         std::thread::scope(|scope| {
