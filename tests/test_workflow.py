@@ -2,9 +2,11 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -663,6 +665,48 @@ print(json.dumps(out))
         ticks = marker.stat().st_size
         time.sleep(0.5)
         self.assertEqual(marker.stat().st_size, ticks)
+
+    @unittest.skipUnless(os.name == 'posix', 'only the POSIX Popen.wait polls')
+    def test_ctrl_c_during_a_check_never_leaves_the_cleanup_waiting(self):
+        # Popen.wait(timeout) polls: an interrupt that lands just after it takes its lock leaves the lock held, and
+        # the cleanup's proc.wait() then never returned. This lock has every interrupt land there.
+        main, real_popen = threading.current_thread(), subprocess.Popen
+
+        class Lock:
+            def __init__(self):
+                self.lock = threading.Lock()
+
+            def acquire(self, blocking=True, timeout=-1):
+                taken = self.lock.acquire(blocking, timeout)
+                if taken and not blocking and threading.current_thread() is main:
+                    ctrl_c.cancel()  # one Ctrl-C: a second would free the cleanup
+                    raise KeyboardInterrupt
+                return taken
+
+            def release(self):
+                self.lock.release()
+
+            def __enter__(self):
+                if not self.lock.acquire(timeout=10):
+                    raise AssertionError('the cleanup would wait for ever')
+
+            def __exit__(self, *exc):
+                self.lock.release()
+
+        def popen(*args, **kw):
+            proc = real_popen(*args, **kw)
+            proc._waitpid_lock = Lock()
+            return proc
+
+        spec = {**self.spec, 'checks': [
+            {'name': 'check', 'argv': [sys.executable, '-c', 'import time; time.sleep(30)'], 'timeout_s': 30}]}
+        # a test run started in a script's background ignores SIGINT
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        ctrl_c = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT))
+        self.addCleanup(ctrl_c.cancel)
+        with mock.patch.object(workflow.subprocess, 'Popen', side_effect=popen), self.assertRaises(KeyboardInterrupt):
+            ctrl_c.start()
+            workflow.checks(spec, self.root, self.root, lambda: 60)
 
     @unittest.skipUnless(os.name == 'posix', 'os.killpg and its macOS EPERM case exist only on POSIX')
     def test_cleanup_of_a_group_that_holds_only_zombies_does_not_fail_the_check(self):
