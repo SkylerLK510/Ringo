@@ -36,9 +36,13 @@ fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a valid pattern")
 }
 
-/// `^#{2,4}[ \t]*\**[ \t]*[A-Za-z]{0,2}(\d+)[ \t]*[.):][ \t]*(.*)$` with re.M: a numbered finding heading.
-pub static HEAD: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?m)^#{2,4}[ \t]*\**[ \t]*[A-Za-z]{0,2}(\d+)[ \t]*[.):][ \t]*(.*)$"));
+/// `^#{2,4}[^\S\n]*\**[^\S\n]*[A-Za-z]{0,2}(\d+)[^\S\n]*[.):][^\S\n]*(.*)$` with re.M: a numbered finding heading.
+pub static HEAD: LazyLock<Regex> = LazyLock::new(|| {
+    let gap = r"[\s\x1C-\x1F&&[^\n]]*"; // Python's whitespace, on the same line
+    re(&format!(
+        r"(?m)^#{{2,4}}{gap}\**{gap}[A-Za-z]{{0,2}}(\d+){gap}[.):]{gap}(.*)$"
+    ))
+});
 /// The "Open questions" / "Not checked" section heading (re.M | re.I).
 pub static SECTION: LazyLock<Regex> = LazyLock::new(|| {
     re(concat!(

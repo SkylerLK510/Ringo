@@ -1,12 +1,15 @@
 """Regression tests pinning CI workflow safety, nextest settings, fuzz inventory, and parallel test discovery."""
 from __future__ import annotations
 
+import contextlib
+import io
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -70,7 +73,15 @@ class CiConfigRegressionTest(unittest.TestCase):
                 encoding='utf-8',
             )
             summary = Path(td) / 'summary.md'
-            # Invoke via importlib? Path discovery uses ROOT, so verify fail-loud on empty pattern directly.
+            err = io.StringIO()
+            with mock.patch.object(run_python_tests, 'ROOT', Path(td).resolve()), \
+                    contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(err):
+                code = run_python_tests.main(['--summary-file', str(summary)])
+            self.assertEqual(code, 1)
+            self.assertIn('sentinel-failure', err.getvalue())
+            self.assertRegex(out.getvalue(), r'\[PASS\].*tests\.test_ok')
+            self.assertIn('**Failed:** `tests.test_bad`', summary.read_text(encoding='utf-8'))
+
             proc = subprocess.run(
                 [
                     sys.executable,

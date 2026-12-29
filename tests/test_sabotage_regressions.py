@@ -318,6 +318,8 @@ class EvaluateAndTurnrunSabotageTest(unittest.TestCase):
             self.assertEqual(findings.parse(text), [])
             _, found, _ = pipelines.findings('f', text)
             self.assertEqual(found, {})
+        # but a no-break space, which models write, still makes a heading
+        self.assertEqual(len(findings.parse('##\u00a01\u202f. Title\nLocation: a.py:3\n')), 1)
 
 
 if __name__ == '__main__':

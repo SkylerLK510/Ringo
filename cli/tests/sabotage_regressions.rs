@@ -174,4 +174,7 @@ fn multiline_heading_regex_cannot_panic_findings_parse() {
         assert!(ringo_cli::rt::findings::parse(text).unwrap().is_empty(), "{text:?}");
         assert!(ringo_cli::rt::pipelines::findings("f", text).1.is_empty(), "{text:?}");
     }
+    // but a no-break space, which models write, still makes a heading
+    let spaced = "##\u{a0}1\u{202f}. Title\nLocation: a.py:3\n";
+    assert_eq!(ringo_cli::rt::findings::parse(spaced).unwrap().len(), 1);
 }

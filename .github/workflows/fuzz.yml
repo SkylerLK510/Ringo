@@ -69,8 +69,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Skip unselected target on manual dispatch
         id: run-check
+        env:
+          WANTED: ${{ inputs.target || 'all' }}
         run: |
-          if [ "${{ inputs.target || 'all' }}" = "all" ] || [ "${{ inputs.target }}" = "${{ matrix.target }}" ]; then
+          if [ "$WANTED" = "all" ] || [ "$WANTED" = "${{ matrix.target }}" ]; then
             echo "active=true" >> "$GITHUB_OUTPUT"
           else
             echo "active=false" >> "$GITHUB_OUTPUT"
@@ -90,9 +92,11 @@ jobs:
       - name: Run libFuzzer target
         if: steps.run-check.outputs.active == 'true'
         working-directory: cli
+        env:
+          DURATION: ${{ inputs.duration_seconds || '120' }}
         run: |
           cargo +nightly fuzz run "${{ matrix.target }}" "fuzz/corpus/${{ matrix.target }}" -- \
-            -max_total_time="${{ inputs.duration_seconds || '120' }}" \
+            -max_total_time="$DURATION" \
             -max_len=16384
       - name: Upload crash artifacts on failure
         if: failure() && steps.run-check.outputs.active == 'true'

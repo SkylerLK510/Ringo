@@ -86,10 +86,12 @@ def default_jobs() -> int:
 
 def run_module(mod: str, python_exe: str, verbose: bool) -> dict:
     args = [python_exe, '-m', 'unittest', mod, '-v' if verbose else '-q']
-    with tempfile.TemporaryDirectory(prefix='ringo-py-test-') as td:
+    # Windows may still hold a file open when the module ends; that is no reason to lose the whole run's report.
+    with tempfile.TemporaryDirectory(prefix='ringo-py-test-', ignore_cleanup_errors=True) as td:
         env = dict(os.environ, RINGO_RELEASE_HOME=td)
         start = time.monotonic()
-        proc = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True)
+        proc = subprocess.run(args, cwd=ROOT, env=env, capture_output=True,
+                              encoding='utf-8', errors='replace')
         elapsed = time.monotonic() - start
     combined = (proc.stdout or '') + (proc.stderr or '')
     last_line = ''
@@ -155,6 +157,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f'ERROR: no test modules matched {args.pattern!r} under {tests_dir}', file=sys.stderr)
         return 1
 
+    for stream in (sys.stdout, sys.stderr):  # a Windows console may not have every character a test prints
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(errors='replace')
     ordered = sorted(modules, key=priority_key)
     jobs = min(args.jobs, len(ordered))
     t0 = time.monotonic()

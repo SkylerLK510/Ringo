@@ -16,6 +16,9 @@ FIXES-PROGRESS.md
 
 # Rust build artifacts
 cli/target/
+cli/fuzz/target/
+cli/fuzz/artifacts/
+cli/fuzz/Cargo.lock
 
 # OS & editor junk
 .DS_Store

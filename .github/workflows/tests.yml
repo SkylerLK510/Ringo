@@ -203,7 +203,7 @@ jobs:
           status=0
           cargo nextest run --locked --profile ci --all-features --lib --bins $tests || status=1
           cargo build --locked --all-features --examples || status=1  # compiled, as plain `cargo test` does
-          if grep -rnq '/// ```' src/; then
+          if grep -rEq '//[/!] *```' src/; then
             cargo test --locked --no-fail-fast --all-features --doc || status=1
           fi
           exit $status
