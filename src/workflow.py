@@ -952,7 +952,7 @@ def checks(spec, root, logdir, remaining):
             proc = backends.spawn(check['argv'], cwd=root, stdout=out, stderr=err,
                                   env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'})
             try:
-                code = proc.wait(timeout=timeout)
+                code = backends.wait(proc, timeout)
                 status = 'pass' if code == 0 else 'fail'
             except BaseException as exc:
                 if not isinstance(exc, subprocess.TimeoutExpired):

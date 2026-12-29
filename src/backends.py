@@ -381,6 +381,27 @@ def spawn(argv, **kw):
     return proc
 
 
+def wait(proc, timeout_s):
+    """proc.wait(timeout=timeout_s) that a Ctrl-C cannot leave locked. On POSIX that call polls, taking Popen's
+    lock each time; an interrupt right after it takes the lock never releases it, and the next proc.wait() blocks
+    for good. Here a thread waits, and only it takes the lock."""
+    if os.name == 'nt':  # waits on the process handle: no lock, no polling
+        return proc.wait(timeout=timeout_s)
+    code, error, exited = [], [], threading.Event()
+    def reap():
+        try:
+            code.append(proc.wait())
+        except BaseException as exc:
+            error.append(exc)
+        exited.set()
+    threading.Thread(target=reap, daemon=True).start()
+    if not exited.wait(timeout_s):
+        raise subprocess.TimeoutExpired(proc.args, timeout_s)
+    if error:
+        raise error[0]
+    return code[0]
+
+
 def kill_tree(proc, settle_s=10):
     """Kill proc and everything it started (see spawn), without reaping proc. POSIX: SIGKILL to its process group,
     raising as os.killpg does. Windows: terminate its job and wait up to settle_s for the job to empty, so no
@@ -534,7 +555,7 @@ def _lean_codex(argv, private, env, timeout_s=15):
             proc = spawn([argv[0], 'debug', 'models'], env=env, cwd=private, stdin=subprocess.DEVNULL, stdout=out,
                          stderr=subprocess.DEVNULL)
             try:
-                proc.wait(timeout=timeout_s)
+                wait(proc, timeout_s)
             finally:
                 try:
                     kill_tree(proc)
