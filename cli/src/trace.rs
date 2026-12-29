@@ -79,6 +79,9 @@ pub struct TurnTrace {
     pub reasoning_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_source: Option<ReasoningSource>,
+    /// SHA-256 of the turn's saved `change.patch`, when capture wrote one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_sha256: Option<String>,
 }
 
 /// How many reasoning stretches one turn trace keeps. The rest are counted in `thoughts_omitted`.
@@ -1478,6 +1481,7 @@ mod tests {
             thoughts_omitted: 0,
             reasoning_tokens: None,
             reasoning_source: None,
+            patch_sha256: None,
         }
     }
 

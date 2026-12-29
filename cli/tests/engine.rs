@@ -7124,3 +7124,42 @@ fn peer_parallel_handoff_edits_an_isolated_copy_while_sender_continues() {
     assert!(!s.has_transfers());
     assert_eq!(s.jobs.len(), 4);
 }
+
+#[test]
+fn in_folder_and_copy_turns_keep_a_saved_patch_for_the_gui() {
+    let r = repo("saved-patch");
+    let codex = fake(&root(), "codex-saved-patch", &codex_ok());
+    let mut s = session(&r, agent("codex"), &codex);
+    let folder = s.launch_agent(agent("codex"), false, "edit here").unwrap();
+    assert_eq!(wait(&mut s, folder), Status::Done);
+    let folder_dir = s.job(folder).unwrap().dir.clone();
+    let folder_patch = fs::read_to_string(folder_dir.join("change.patch")).unwrap();
+    assert!(folder_patch.contains("made.txt"), "{folder_patch}");
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(folder_dir.join("turn.json")).unwrap()).unwrap();
+    assert_eq!(record["kind"], "folder");
+    assert_eq!(record["capture"], "git");
+    assert!(record["patch_sha256"].as_str().unwrap().len() == 64);
+    let shown = s.diff(folder).unwrap();
+    assert!(shown.contains("made.txt"), "{shown}");
+    assert!(s.diff_summary(folder).unwrap().contains("made.txt"));
+    s.undo().unwrap();
+    let after_undo: serde_json::Value =
+        serde_json::from_slice(&fs::read(folder_dir.join("turn.json")).unwrap()).unwrap();
+    assert_eq!(after_undo["undone"], true);
+    assert!(
+        s.diff(folder).unwrap().contains("made.txt"),
+        "undo keeps the saved patch visible"
+    );
+
+    let copy = s.launch_agent(agent("codex"), true, "edit a copy").unwrap();
+    assert_eq!(wait(&mut s, copy), Status::Done);
+    let copy_dir = s.job(copy).unwrap().dir.clone();
+    assert!(copy_dir.join("change.patch").is_file());
+    s.drop_worktree_with_force(copy, true).unwrap();
+    assert!(s.job(copy).unwrap().worktree.is_none());
+    let dropped = s.diff(copy).unwrap();
+    assert!(dropped.contains("made.txt"), "{dropped}");
+    let dropped_record: serde_json::Value =
+        serde_json::from_slice(&fs::read(copy_dir.join("turn.json")).unwrap()).unwrap();
+    assert_eq!(dropped_record["dropped"], true);
+}

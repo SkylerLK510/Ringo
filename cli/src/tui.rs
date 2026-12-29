@@ -14645,6 +14645,7 @@ echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
             thoughts_omitted: 0,
             reasoning_tokens: None,
             reasoning_source: None,
+            patch_sha256: None,
         };
         let sdir = s.dir.clone();
         s.trace.record_turn(trace_turn.clone(), &sdir).unwrap();
