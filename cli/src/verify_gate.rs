@@ -378,61 +378,45 @@ fn is_sensitive_env_key(key: &str) -> bool {
         || upper == "AWS_SECRET_ACCESS_KEY"
 }
 
+/// A text without terminal escape sequences and control characters other than newlines and tabs. A sequence never
+/// reaches past its line, and one left unfinished loses only its first characters: what a check printed after it is
+/// still there to be read.
 pub(crate) fn strip_ansi_and_controls(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
         if c == '\x1b' {
-            match chars.peek() {
-                Some('[') => {
-                    // CSI: terminated by a final byte in 0x40..=0x7E
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if ('@'..='~').contains(&next) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    // OSC: terminated by BEL (\x07) or ST (\x1b\\)
-                    chars.next();
-                    while let Some(next) = chars.next() {
-                        if next == '\x07' {
-                            break;
-                        }
-                        if next == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some('(' | ')' | '*' | '+' | '-' | '.' | '/') => {
-                    // Charset designation: ESC ( B, etc.
-                    chars.next();
-                    chars.next();
-                }
-                Some('P' | 'X' | '^' | '_') => {
-                    // DCS / SOS / PM / APC: terminated by ST (\x1b\\)
-                    chars.next();
-                    while let Some(next) = chars.next() {
-                        if next == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            }
-            continue;
-        }
-        if !c.is_control() || c == ' ' || c == '\n' || c == '\t' {
+            rest = &rest[escape_len(rest)..];
+        } else if !c.is_control() || matches!(c, '\n' | '\t') {
             out.push(c);
         }
     }
     out
+}
+
+/// How much of `rest`, which follows an ESC, belongs to its sequence.
+fn escape_len(rest: &str) -> usize {
+    let bytes = rest.as_bytes();
+    let run = |from: usize, of: std::ops::RangeInclusive<u8>| {
+        from + bytes[from..].iter().take_while(|b| of.contains(b)).count()
+    };
+    let last =
+        |at: usize, of: std::ops::RangeInclusive<u8>| at + usize::from(bytes.get(at).is_some_and(|b| of.contains(b)));
+    match bytes.first() {
+        // CSI: parameters, then a final byte
+        Some(b'[') => last(run(1, 0x20..=0x3f), 0x40..=0x7e),
+        // OSC, DCS, SOS, PM and APC: a string up to BEL or ST
+        Some(b']' | b'P' | b'X' | b'^' | b'_') => match rest.find(['\x07', '\u{9c}', '\x1b', '\n']) {
+            Some(end) if rest[end..].starts_with('\x07') => end + 1,
+            Some(end) if rest[end..].starts_with("\x1b\\") || rest[end..].starts_with('\u{9c}') => end + 2,
+            _ => 1,
+        },
+        // a charset (`ESC ( B`) and the like: intermediates, then a final byte
+        Some(0x20..=0x2f) => last(run(0, 0x20..=0x2f), 0x30..=0x7e),
+        Some(0x30..=0x7e) => 1,
+        _ => 0,
+    }
 }
 
 /// The last `max` characters of `text`, cut at a line start when one is near.
@@ -1427,6 +1411,26 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn stripping_escape_sequences_never_hides_what_was_printed_after_them() {
+        for (raw, left) in [
+            ("\x1b[1;31mred\x1b[0m\tx\r\ny", "red\tx\ny"),
+            ("\x1b(Ba\x1b7b\x1b=c\x1b#8d\x1b%Ge", "abcde"),
+            (
+                "\x1b]0;title\x07a\x1b]8;;https://x\x1b\\b\x1bPq\x1b\\c\x1b]0;t\u{9c}d",
+                "abcd",
+            ),
+            // unfinished: a check that ends one early must not take its failure with it
+            ("\x1b]0;ok\nFAILED one", "0;ok\nFAILED one"),
+            ("\x1bPq\x1b[31mFAILED\x1b[0m two", "qFAILED two"),
+            ("\x1b[31\nFAILED three", "\nFAILED three"),
+            ("\x1b\nFAILED four\x1b", "\nFAILED four"),
+            ("\x1b\u{e9}\x1b(\u{e9}\x1b\x1b[mz", "\u{e9}\u{e9}z"),
+        ] {
+            assert_eq!(strip_ansi_and_controls(raw), left, "{raw:?}");
+        }
+    }
+
     #[test]
     fn remote_checks_use_committed_run_commands_and_refuse_edits() {
         let repo = temp_dir("remote-checks");

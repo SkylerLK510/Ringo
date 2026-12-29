@@ -413,7 +413,7 @@ fn shows_secret_variable(part: &str) -> bool {
     static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
         // Presence checks (`:+` / `+`) only suppress output inside braces (`${VAR:+yes}`), never `$VAR+suffix`.
         Regex::new(
-            r"(?i-u)(?:\$\{!?(?:env:)?([a-z_][a-z0-9_]*)(:?\+)?|\$(?:env:)?([a-z_][a-z0-9_]*)|%([a-z_][a-z0-9_]*)%)",
+            r"(?i-u)(?:\$\{!?(?:env:)?([a-z_][a-z0-9_]*)(:?\+)?|\$(?:env:)?([a-z_][a-z0-9_]*)|%([a-z_][a-z0-9_]*)[%:])",
         )
         .expect("a regex")
     });
@@ -871,6 +871,8 @@ mod tests {
             "\"$env:DB_PASS\"",
             // a variable by its name
             "echo $DB_PASS",
+            "echo %DB_PASS%",
+            "echo %DB_PASS:~0,4%",
             "echo \"$DB_PASS+suffix\"",
             "Write-Output \"$env:DB_PASS+x\"",
             "echo \"${!DB_PASS}\"",
@@ -991,6 +993,9 @@ mod tests {
                 "a\npass\x1b]8;;https://x\x1b\\word: hunter2\nb",
                 format!("a\n{HIDDEN}\nb"),
             ),
+            // an unfinished sequence hides neither the name nor the lines after it
+            ("a\npass\x1b]word: hunter2\nb", format!("a\n{HIDDEN}\nb")),
+            ("a\x1b\nb\x1b[31\nc", "a\nb\nc".into()),
             ("a\npassword:\n  hunter2\nb", format!("a\n{HIDDEN}\n{HIDDEN}\nb")),
             (
                 "a\npassword:\n\n  hunter2\nb",
