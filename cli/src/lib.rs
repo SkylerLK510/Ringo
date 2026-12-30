@@ -4009,6 +4009,15 @@ impl Session {
         self.take_back(outside::Part::All)
     }
 
+    /// What the latest `/undo` left as it is, while `/undo all` still means the rest of that turn.
+    pub fn left_by_undo(&self) -> &[String] {
+        let since = |jobs: usize| self.jobs[jobs..].iter().any(|j| j.before.is_some());
+        match self.part_undone {
+            Some((id, jobs)) if !since(jobs) => &self.jobs[id - 1].left,
+            _ => &[],
+        }
+    }
+
     fn take_back(&mut self, mut part: outside::Part) -> Result<String, String> {
         use outside::Part;
         let target = self.is_remote().then(|| self.runner().target().clone());
