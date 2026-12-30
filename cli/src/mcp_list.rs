@@ -851,6 +851,224 @@ pub fn codex_args(servers: &[(String, Server)]) -> Vec<String> {
     args
 }
 
+/// Environment variable readiness for an MCP server (name + presence only, never values).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct McpEnvVarStatus {
+    pub name: String,
+    pub present: bool,
+}
+
+/// Structured status of one user or project-suggested MCP server for GUI/JSON consumers.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct McpServerStatus {
+    pub name: String,
+    /// `"user"` or `"project"`.
+    pub origin: String,
+    /// `"stdio"` or `"http"`.
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub display_command: String,
+    pub enabled: bool,
+    pub paused: bool,
+    /// One of `"on"`, `"off"`, `"paused"`, `"pending_approval"`, `"drifted"`, `"refused"`, `"shadowed_by_user"`.
+    pub status: String,
+    /// Empty means all agents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_vars: Vec<McpEnvVarStatus>,
+    /// Variable name -> password-manager reference (never resolved values).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_refs: BTreeMap<String, String>,
+    pub missing_env_count: usize,
+    /// 8-hex-char confirmation code when a project server awaits approval or drifted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Complete MCP server snapshot for a repository + user state root.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct McpSnapshot {
+    pub repo: String,
+    pub servers: Vec<McpServerStatus>,
+    /// External servers configured directly in Claude/Codex settings that Ringo leaves alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_servers: Vec<String>,
+    pub active_count: usize,
+    pub pending_approval_count: usize,
+    pub refused_count: usize,
+}
+
+/// Returns a structured snapshot of all user-owned and project-suggested MCP servers.
+pub fn snapshot(root: &Path, repo: &Path, paused: &[String], theirs: &[String]) -> Result<McpSnapshot, String> {
+    let store = load(root)?;
+    let repo_key = project(repo);
+    let approved = store.projects.get(&repo_key);
+    let mut servers = Vec::new();
+    let mut active_count = 0usize;
+    let mut pending_approval_count = 0usize;
+    let mut refused_count = 0usize;
+
+    let env_statuses = |env: &[String]| -> (Vec<McpEnvVarStatus>, usize) {
+        let mut out = Vec::with_capacity(env.len());
+        let mut missing = 0usize;
+        for name in env {
+            let present = std::env::var_os(name).is_some();
+            if !present {
+                missing += 1;
+            }
+            out.push(McpEnvVarStatus {
+                name: name.clone(),
+                present,
+            });
+        }
+        (out, missing)
+    };
+
+    for (name, entry) in &store.servers {
+        let server_paused = is_paused(paused, name);
+        let status = match (entry.on, server_paused) {
+            (false, _) => "off",
+            (true, true) => "paused",
+            (true, false) => {
+                active_count += 1;
+                "on"
+            }
+        };
+        let (env_vars, missing_env_count) = env_statuses(&entry.server.env);
+        let secret_refs = entry
+            .server
+            .secrets
+            .iter()
+            .map(|(k, v)| (k.clone(), plain(v)))
+            .collect();
+        servers.push(McpServerStatus {
+            name: name.clone(),
+            origin: "user".to_string(),
+            transport: if entry.server.url.is_some() { "http" } else { "stdio" }.to_string(),
+            command: entry.server.command.clone(),
+            args: entry.server.args.clone(),
+            url: entry.server.url.clone(),
+            display_command: entry.server.shown(),
+            enabled: entry.on,
+            paused: server_paused,
+            status: status.to_string(),
+            agents: entry.agents.clone(),
+            env_vars,
+            secret_refs,
+            missing_env_count,
+            approval_code: None,
+            error: None,
+        });
+    }
+
+    for (name, res) in suggested(repo) {
+        let safe_name = plain(&name);
+        if store.servers.contains_key(&name) {
+            servers.push(McpServerStatus {
+                name: safe_name,
+                origin: "project".to_string(),
+                transport: "stdio".to_string(),
+                command: None,
+                args: Vec::new(),
+                url: None,
+                display_command: String::new(),
+                enabled: false,
+                paused: false,
+                status: "shadowed_by_user".to_string(),
+                agents: Vec::new(),
+                env_vars: Vec::new(),
+                secret_refs: BTreeMap::new(),
+                missing_env_count: 0,
+                approval_code: None,
+                error: None,
+            });
+            continue;
+        }
+        match res {
+            Err(why) => {
+                refused_count += 1;
+                servers.push(McpServerStatus {
+                    name: safe_name,
+                    origin: "project".to_string(),
+                    transport: "stdio".to_string(),
+                    command: None,
+                    args: Vec::new(),
+                    url: None,
+                    display_command: String::new(),
+                    enabled: false,
+                    paused: false,
+                    status: "refused".to_string(),
+                    agents: Vec::new(),
+                    env_vars: Vec::new(),
+                    secret_refs: BTreeMap::new(),
+                    missing_env_count: 0,
+                    approval_code: None,
+                    error: Some(why),
+                });
+            }
+            Ok(server) => {
+                let digest = server.digest(repo);
+                let prev = approved.and_then(|m| m.get(&name));
+                let server_paused = is_paused(paused, &name);
+                let (enabled, status, approval_code) = match prev {
+                    Some(d) if d == &digest => {
+                        if server_paused {
+                            (true, "paused", None)
+                        } else {
+                            active_count += 1;
+                            (true, "on", None)
+                        }
+                    }
+                    Some(_) => {
+                        pending_approval_count += 1;
+                        (false, "drifted", Some(digest[..8.min(digest.len())].to_string()))
+                    }
+                    None => {
+                        pending_approval_count += 1;
+                        (false, "pending_approval", Some(digest[..8.min(digest.len())].to_string()))
+                    }
+                };
+                let (env_vars, missing_env_count) = env_statuses(&server.env);
+                servers.push(McpServerStatus {
+                    name: safe_name,
+                    origin: "project".to_string(),
+                    transport: if server.url.is_some() { "http" } else { "stdio" }.to_string(),
+                    command: server.command.clone(),
+                    args: server.args.clone(),
+                    url: server.url.clone(),
+                    display_command: server.shown(),
+                    enabled,
+                    paused: server_paused,
+                    status: status.to_string(),
+                    agents: Vec::new(),
+                    env_vars,
+                    secret_refs: BTreeMap::new(),
+                    missing_env_count,
+                    approval_code,
+                    error: None,
+                });
+            }
+        }
+    }
+
+    Ok(McpSnapshot {
+        repo: repo_key,
+        servers,
+        external_servers: theirs.iter().map(|t| plain(t)).collect(),
+        active_count,
+        pending_approval_count,
+        refused_count,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
