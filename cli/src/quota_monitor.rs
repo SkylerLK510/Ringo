@@ -204,10 +204,7 @@ pub fn build_snapshot_from_rows(
                 acc.limit_hits_24h += 1;
             }
             let resets_at = row["limit"]["resets_at"].as_u64();
-            let replace = acc
-                .latest_limit
-                .as_ref()
-                .is_none_or(|(prev_at, _, _)| at >= *prev_at);
+            let replace = acc.latest_limit.as_ref().is_none_or(|(prev_at, _, _)| at >= *prev_at);
             if replace {
                 acc.latest_limit = Some((at, kind.to_string(), resets_at));
             }
@@ -381,7 +378,7 @@ fn compute_p90_5h_ceiling(history: &mut [(u64, u64)]) -> Option<u64> {
         return None;
     }
     blocks.sort_unstable();
-    let idx = (((blocks.len() - 1) * 90) + 99) / 100;
+    let idx = ((blocks.len() - 1) * 90).div_ceil(100);
     Some(blocks[idx.min(blocks.len() - 1)])
 }
 
@@ -417,13 +414,7 @@ pub fn format_summary(snap: &QuotaSnapshot) -> String {
             .unwrap_or_default();
         lines.push(format!(
             "  {:<10} [{}] pace={:<9} 5h={} tok (util {}) · 1h={:.0} tok/m · headroom {:.0}%{eta}{limit_note}",
-            p.provider,
-            p.billing_mode,
-            pace,
-            p.tokens_5h,
-            util,
-            p.forecast.tokens_per_min_1h,
-            p.headroom_score
+            p.provider, p.billing_mode, pace, p.tokens_5h, util, p.forecast.tokens_per_min_1h, p.headroom_score
         ));
     }
     lines.join("\n")

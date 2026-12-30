@@ -188,8 +188,19 @@ pub fn snapshot(root: &Path, repo: &Path, paused_mcp: &[String], external_mcp: &
         workspaces,
     };
 
-    // Hash deterministic state (with generated_at = 0 and revision = "") for zero-poll diffing.
-    let canonical = serde_json::to_vec(&snap).unwrap_or_default();
+    // Hash deterministic state (excluding wall-clock timestamps and countdowns) for zero-poll diffing.
+    let mut hash_snap = snap.clone();
+    hash_snap.generated_at = 0;
+    hash_snap.quota.generated_at = 0;
+    hash_snap.sessions.generated_at = 0;
+    hash_snap.schedules.next_repo_due_in_secs = None;
+    for provider in &mut hash_snap.quota.providers {
+        if let Some(limit) = &mut provider.latest_limit {
+            limit.resets_in_secs = None;
+            limit.resets_display = None;
+        }
+    }
+    let canonical = serde_json::to_vec(&hash_snap).unwrap_or_default();
     snap.revision = trace::sha256_hex(&canonical);
     snap.generated_at = now;
     snap

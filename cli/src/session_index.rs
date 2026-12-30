@@ -285,12 +285,7 @@ impl SessionIndexCache {
                 continue;
             }
             if !search_terms.is_empty() {
-                let label_lc = rec
-                    .meta
-                    .custom_label
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
+                let label_lc = rec.meta.custom_label.as_deref().unwrap_or("").to_ascii_lowercase();
                 let tags_lc = rec.meta.tags.join(" ").to_ascii_lowercase();
                 let ok = search_terms.iter().all(|term| {
                     cached.searchable_text.contains(term) || label_lc.contains(term) || tags_lc.contains(term)
@@ -473,13 +468,7 @@ fn parse_copies(val: &Value) -> Vec<CopySummary> {
         .collect()
 }
 
-fn parse_session_record(
-    id: &str,
-    dir: &Path,
-    val: &Value,
-    mtime_secs: u64,
-    _now: u64,
-) -> (SessionRecord, String) {
+fn parse_session_record(id: &str, dir: &Path, val: &Value, mtime_secs: u64, _now: u64) -> (SessionRecord, String) {
     let folder = val["folder"].as_str().unwrap_or("").to_string();
     let name = val["name"].as_str().unwrap_or("").to_string();
     let about = val["about"].as_str().unwrap_or("").to_string();
@@ -518,9 +507,7 @@ fn parse_session_record(
             }
         }
     }
-    let has_unknown_usage = val["unknown_usage_fork"]
-        .as_array()
-        .is_some_and(|a| !a.is_empty());
+    let has_unknown_usage = val["unknown_usage_fork"].as_array().is_some_and(|a| !a.is_empty());
 
     // Classify attention bucket from copy statuses and conversation state
     let has_error = copies
