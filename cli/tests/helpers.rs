@@ -142,7 +142,7 @@ fn a_turn_has_helpers_of_its_own_and_goes_on_with_its_own_conversation() {
     assert!(s.jobs[0].log.iter().any(|l| l.contains("helper #2 is done")));
     // its edits are the turn's, for the last line and /undo
     assert_eq!(s.job(id).unwrap().changed, ["made.txt"]);
-    s.undo().unwrap();
+    s.undo_all().unwrap();
     assert!(!p.0.join("repo/made.txt").exists());
 
     let started = p.helpers();

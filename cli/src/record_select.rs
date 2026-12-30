@@ -56,8 +56,10 @@ pub struct Turn {
     /// The files it changed and read.
     pub changed: Vec<String>,
     pub read: Vec<String>,
-    /// Whether /undo took its changes back.
-    pub undone: bool,
+    /// That /undo took its changes back, and which of them it left. Empty when it took none.
+    pub undone: String,
+    /// The files it left.
+    pub left: Vec<String>,
     /// Its first and last line in the whole record, when the agent can open that.
     pub lines: Option<(usize, usize)>,
 }
@@ -722,8 +724,8 @@ impl<'a> Picker<'a> {
         let opened = &self.opened[u.turn];
         if !opened[PARTS] {
             cost += turn.head.len() + MARK + turn.lines.map_or(0, |(a, b)| lines_label(a, b).len());
-            if turn.undone {
-                cost += UNDONE.len();
+            if !turn.undone.is_empty() {
+                cost += UNDONE.len() + turn.undone.len();
             }
             if turn.ended_badly {
                 cost += turn.reply_head.len() + MARK;
@@ -852,7 +854,7 @@ impl<'a> Picker<'a> {
 
 /// A gap's mark with what divides it from the text on both sides.
 const MARK: usize = GAP.len() + 2;
-const UNDONE: &str = "(changes taken back with /undo)\n";
+const UNDONE: &str = "(changes )\n"; // with what the turn says of it
 const FAILED_HEAD: &str = "failed steps: ";
 const STEP_HEAD: &str = "steps: ";
 const COMMAND_HEAD: &str = "commands it ran:\n";
@@ -940,8 +942,8 @@ fn show(book: &Book, picked: &[bool]) -> String {
             out.push_str(if turn.reply.is_empty() { "" } else { GAP });
             out.push('\n');
         }
-        if turn.undone {
-            out.push_str(UNDONE);
+        if !turn.undone.is_empty() {
+            out.push_str(&format!("(changes {})\n", turn.undone));
         }
         for (part, head) in [(Part::Failed, FAILED_HEAD), (Part::Step, STEP_HEAD)] {
             let steps: Vec<String> = shown(part)
@@ -969,7 +971,8 @@ fn file_line(label: &str, files: &[(&str, usize)], turns: &[Turn], ids: &[usize]
     let mut line = String::new();
     let mut left = files.len();
     for (name, turn) in files {
-        let undone = if turns[*turn].undone {
+        let of = &turns[*turn];
+        let undone = if !of.undone.is_empty() && !of.left.iter().any(|left| left == name) {
             ", taken back with /undo"
         } else {
             ""
@@ -1366,7 +1369,7 @@ mod tests {
         let mut turns = vec![turn(1, "start", "done"), turn(2, "more", "done"), turn(3, "ok", "done")];
         turns[0].changed = vec!["src/a.rs".into(), "src/b.rs".into()];
         turns[1].changed = vec!["src/b.rs".into()];
-        turns[1].undone = true;
+        turns[1].undone = "taken back with /undo".into();
         turns[2].read = vec!["src/b.rs".into(), "README.md".into()];
         let record = pick(&turns, 3_000).unwrap();
         assert!(
@@ -1378,7 +1381,7 @@ mod tests {
         let record = pick(&turns, 3_000).unwrap();
         assert!(record.contains("src/b.rs (#3)"), "{record}");
         let second = record.split_once("#2 ·").unwrap().1.split_once("#3 ·").unwrap().0;
-        assert!(second.contains(UNDONE), "{record}");
+        assert!(second.contains("(changes taken back with /undo)\n"), "{record}");
     }
 
     #[test]

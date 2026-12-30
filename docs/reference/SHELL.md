@@ -486,7 +486,7 @@ another folder says which folder it belongs to and does not change folder. `resu
 | You type | What happens |
 |---|---|
 | `TEXT` (no `/` or `@`) | a turn of the agent you are talking to, in this folder, continuing its conversation: it reads, changes files there, and asks before anything else (in `ask` mode). Each agent takes one turn at a time in the folder, and the agents work side by side: a line for an agent whose turn runs goes into that turn (Claude, Codex) or waits under the input for it (Esc stops the latest turn and gives its agent's waiting lines back to the input) |
-| `/undo` | the files the latest turn here changed go back as they were before it; each `/undo` goes one turn further back. A file you edited since makes it refuse and touch nothing. It also covers [places outside the project](NATIVE-TOOLS.md#undo-outside-the-project) |
+| `/undo`, `/undo all` | the files the latest turn here said it edited go back as they were before it; each `/undo` goes one turn further back. Files that changed meanwhile without the agent saying so (a command it ran wrote them, or you did) stay and are named; `/undo all` takes back everything that changed during the turn, or, right after an `/undo` that left some, those. A file you edited since makes either refuse and touch nothing. It also covers [places outside the project](NATIVE-TOOLS.md#undo-outside-the-project) |
 | `/ask TEXT` | a quick answer: one tool-free call with your last few `/ask` questions and answers as context; it cannot see your files. Measured: about 1,300 tokens for a design question that cost about 19,700 as a Claude Code turn. When the call reads the line as a task (files to change, read or review, or live sources) it answers with one `ROUTE:` line instead, and the shell gives it to the agent you are talking to, or to `/research`; a review is put in the input line for you to say what to review |
 | `/clear` | a new conversation: each agent's next turn starts fresh, and a plain question carries no earlier answers |
 | `/separate`, `/together` | `/separate`: each agent keeps a conversation of its own, and nothing of one is told to another. `/together` (the default): one conversation again. Either way the agents work in the folder at the same time, one turn each. Text after either is sent as a line of its own once it has switched (`/separate @codex write the README`); any other command that takes nothing refuses text after it rather than drop it. The head says `separate` while it is on |
@@ -743,6 +743,10 @@ Codex cannot stop to ask here).
 `tools.update_plan.enabled=false` was measured too and changed nothing (13,793), so it is not set; plan updates stay
 (47 Codex shell jobs in the owner's logs had none) and so do subagents (4 of those 47 made a subagent call). Skills
 are kept for an agent whose file asks for them (`skills`), which only Claude's specialists can.
+
+**Trusting a project in Codex.** Codex loads a project's own `.codex` settings (its MCP servers, for one) only once you
+have trusted that project. Ringo never answers that for you: start `codex` in the folder once and say yes there, and
+Ringo's Codex turns have those settings too. `AGENTS.md` is read either way (codex-cli 0.180.0).
 
 **Your own Codex instructions.** Codex reads `~/.codex/AGENTS.md` (or `$CODEX_HOME`'s) into every turn, and Claude's
 safe mode has no counterpart for it. When that file sends Codex to Ringo, as a Ringo user's often does, a turn in the
@@ -1400,17 +1404,20 @@ before `turn/completed` is counted from its last `thread/tokenUsage/updated`, so
   has verified, so they only work in a copy, and a line for one goes there.
 - **Undo:** in a git project, Ringo takes the folder's files (every file git does not ignore, untracked ones too) as
   a git tree before a turn that may edit and again when it ends, with a private copy of the index: your index, stash
-  and HEAD are never touched. The files that differ are the turn's change. `/undo` first compares those files with
-  how the turn left them, and any difference (an edit of yours anywhere in one, even far from the turn's lines) makes
-  it refuse and change nothing; then it applies the reverse patch with `git apply`. Neither `/undo` nor `/apply` runs
-  while a turn works in the folder, whose own after would take them in. Outside a git project the same trees go
-  into a git store of Ringo's own, one per folder, under its state folder (`undo/`), run with `--git-dir` and
-  `--work-tree`: the folder gets no repository, and an enclosing dotfiles repository never sees the store. The store
-  keeps its own index, so only new or changed files are hashed. It ignores the folder's `.gitignore` entries and
-  `node_modules`, virtualenvs and caches. Left out: the home folder itself, a folder holding Ringo's state, a folder
-  with a git project inside it (git would keep a link to that project's commit, not the files a turn edits there),
-  and a folder with more than 5,000 files or 200 MB (`git init` there turns undo on); Ringo says which when it opens. A
-  folder moved or renamed starts a new store, and stores are never pruned; deleting `undo/` reclaims the space.
+  and HEAD are never touched. The files that differ are the turn's change, which reviews and handoffs show whole.
+  `/undo` takes those of them that the agent reported editing, `/undo all` every one, since a tree cannot say whether
+  a command or you wrote a file. An edit the agent reported and that then failed still counts as reported. Either
+  first compares the files with how the turn left them, and any difference (an edit of yours anywhere in one, even far
+  from the turn's lines) makes it refuse and change nothing; then it applies the reverse patch with `git apply`.
+  Neither `/undo` nor `/apply` runs while a turn works in the folder, whose own after would take them in. Outside a
+  git project the same trees go into a git store of Ringo's own, one per folder, under its state folder (`undo/`), run
+  with `--git-dir` and `--work-tree`: the folder gets no repository, and an enclosing dotfiles repository never sees
+  the store. The store keeps its own index, so only new or changed files are hashed. It ignores the folder's
+  `.gitignore` entries and `node_modules`, virtualenvs and caches. Left out: the home folder itself, a folder holding
+  Ringo's state, a folder with a git project inside it (git would keep a link to that project's commit, not the files
+  a turn edits there), and a folder with more than 5,000 files or 200 MB (`git init` there turns undo on); Ringo says
+  which when it opens. A folder moved or renamed starts a new store, and stores are never pruned; deleting `undo/`
+  reclaims the space.
 - **Commits and PRs** a turn makes are yours, as ones made by hand are: Claude turns pass `"attribution":
   {"commit": "", "pr": ""}`, so no co-author trailer and no "Generated with" line (Claude Code 2.1.316; it also drops
   the attribution reminder from every request, 626 bytes). Codex 0.165.0 adds none (`codex_git_commit` is removed),

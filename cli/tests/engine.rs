@@ -54,6 +54,13 @@ fn codex_ok() -> String {
     codex_script(CODEX_EDITS, &codex_done("all done", (10, 4, 2)))
 }
 
+/// Shell for a fake codex that edits `file` and says so.
+fn edits(file: &str, act: &str) -> String {
+    format!(
+        "{act}; echo \"{{\\\"method\\\":\\\"item/started\\\",\\\"params\\\":{{\\\"threadId\\\":\\\"t-1\\\",\\\"item\\\":{{\\\"type\\\":\\\"fileChange\\\",\\\"changes\\\":[{{\\\"path\\\":\\\"$PWD/{file}\\\"}}]}}}}}}\""
+    )
+}
+
 /// What the fake codex was last asked to do, in its turn request.
 fn turn_text(codex: &Path) -> String {
     let turn: serde_json::Value =
@@ -217,7 +224,7 @@ fn turns_in_the_folder_continue_one_conversation_one_at_a_time_and_undo() {
         "?? b.txt\n?? c.bin\n?? made.txt\n",
         "nothing staged, nothing stashed"
     );
-    assert!(s.undo().unwrap().contains("undid #1"));
+    assert!(s.undo_all().unwrap().contains("undid #1"));
     assert!(
         !r.join("made.txt").exists()
             && !r.join("c.bin").exists()
@@ -228,7 +235,7 @@ fn turns_in_the_folder_continue_one_conversation_one_at_a_time_and_undo() {
     let third = s.launch_agent(agent("codex"), false, "once more").unwrap();
     assert_eq!(wait(&mut s, third), Status::Done);
     fs::write(r.join("made.txt"), "mine\n").unwrap();
-    assert!(s.undo().unwrap_err().contains("made.txt changed after #3"));
+    assert!(s.undo_all().unwrap_err().contains("made.txt changed after #3"));
     assert_eq!(fs::read_to_string(r.join("made.txt")).unwrap(), "mine\n");
     assert!(r.join("c.bin").exists());
     // Read mode: the same agent only looks.
@@ -257,8 +264,13 @@ fn undo_refuses_after_any_later_edit_and_while_a_turn_runs() {
         &root(),
         "codex-undo",
         &codex_script(
-            "case \"$turn\" in *slow*) sleep 1 ;; esac
-{ echo changed; tail -n +2 long.txt; } > t && mv t long.txt",
+            &format!(
+                "case \"$turn\" in *slow*) sleep 1 ;; esac\n{}",
+                edits(
+                    "long.txt",
+                    "{ echo changed; tail -n +2 long.txt; } > t && mv t long.txt"
+                )
+            ),
             &codex_done("done", (1, 0, 1)),
         ),
     );
@@ -315,9 +327,183 @@ fn undo_puts_back_a_file_the_turn_renamed() {
     let mut changed = s.job(id).unwrap().changed.clone();
     changed.sort();
     assert_eq!(changed, ["moved.py", "score.py"]);
-    assert!(s.undo().unwrap().contains("undid #1"));
+    assert!(s.undo_all().unwrap().contains("undid #1"));
     assert_eq!(fs::read_to_string(r.join("score.py")).unwrap(), "keep me\n");
     assert!(!r.join("moved.py").exists());
+}
+
+/// Whether Codex trusts a project is the owner's to say, so no new thread names its folder, in any mode or copy; it is
+/// the one the process starts in.
+#[test]
+fn a_new_codex_thread_leaves_trusting_the_project_to_the_owner() {
+    let r = repo("codex-trust");
+    let codex = fake(
+        &root(),
+        "codex-trust",
+        &codex_script("pwd -P > \"$0.pwd\"", &codex_done("done", (1, 0, 1))),
+    );
+    for (mode, write, sandbox) in [
+        (Mode::Ask, false, "workspace-write"),
+        (Mode::Auto, false, "workspace-write"),
+        (Mode::Full, false, "workspace-write"),
+        (Mode::Read, false, "read-only"),
+        (Mode::Ask, true, "workspace-write"),
+    ] {
+        let mut s = session(&r, agent("codex"), &codex);
+        s.mode = mode;
+        s.native_choice = mode == Mode::Full;
+        let id = s.launch_agent(agent("codex"), write, "go").unwrap();
+        assert_eq!(wait(&mut s, id), Status::Done);
+        let sent = threads(&codex).pop().unwrap();
+        assert_eq!(sent["method"], "thread/start");
+        assert_eq!(sent["params"]["sandbox"], sandbox);
+        assert!(sent["params"].get("cwd").is_none(), "{mode:?}: {sent}");
+        let ran_in = fs::read_to_string(format!("{}.pwd", codex.display())).unwrap();
+        let folder = s.job(id).unwrap().worktree.clone().unwrap_or_else(|| r.clone());
+        assert_eq!(Path::new(ran_in.trim()), folder.canonicalize().unwrap(), "{mode:?}");
+    }
+}
+
+/// The owner works in the folder too while a turn runs. `/undo` takes back what the agent said it edited and leaves the
+/// rest, naming it; only `/undo all` takes that back as well.
+#[test]
+fn undo_leaves_what_the_owner_saved_during_the_turn() {
+    let r = repo("undo-owner");
+    fs::write(r.join("agent.txt"), "base\n").unwrap();
+    git(&r, &["add", "."]);
+    git(
+        &r,
+        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "two"],
+    );
+    let codex = fake(
+        &root(),
+        "codex-undo-owner",
+        &codex_script(
+            &format!("{}\nsleep 0.8", edits("agent.txt", "echo agent >> agent.txt")),
+            &codex_done("done", (1, 0, 1)),
+        ),
+    );
+    let mut s = session(&r, agent("codex"), &codex);
+    let id = s.launch_agent(agent("codex"), false, "edit it").unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    fs::write(r.join("a.txt"), "one\nMINE\n").unwrap();
+    fs::write(r.join("mine.txt"), "MINE\n").unwrap();
+    assert_eq!(wait(&mut s, id), Status::Done);
+    let job = s.job(id).unwrap();
+    assert_eq!(
+        job.changed,
+        ["a.txt", "agent.txt", "mine.txt"],
+        "a review still sees it all"
+    );
+    assert_eq!(job.unreported, ["a.txt", "mine.txt"]);
+
+    let said = s.undo().unwrap();
+    assert!(
+        said.contains(&format!("undid #{id}: agent.txt back as before")),
+        "{said}"
+    );
+    assert!(said.contains("a.txt, mine.txt") && said.contains("/undo all"), "{said}");
+    assert_eq!(fs::read_to_string(r.join("agent.txt")).unwrap(), "base\n");
+    assert_eq!(fs::read_to_string(r.join("a.txt")).unwrap(), "one\nMINE\n");
+    assert_eq!(fs::read_to_string(r.join("mine.txt")).unwrap(), "MINE\n");
+    assert!(s.undo().unwrap_err().contains("nothing to undo"));
+
+    // the rest goes only when it is asked for, and what it was stays on disk
+    let said = s.undo_all().unwrap();
+    assert_eq!(fs::read_to_string(r.join("a.txt")).unwrap(), "one\n");
+    assert!(!r.join("mine.txt").exists());
+    let kept = s.job(id).unwrap().dir.join("undo-rest.patch");
+    assert!(said.contains("undo-rest.patch"), "{said}");
+    assert!(fs::read_to_string(kept).unwrap().contains("MINE"));
+    assert!(s.undo_all().unwrap_err().contains("nothing to undo"));
+}
+
+/// Files that only a command wrote are not in the agent's own list, so `/undo` alone takes none of them back, says so,
+/// and the next one goes a turn further. `/undo all` takes a whole turn back at once.
+#[test]
+fn undo_all_takes_back_what_a_command_wrote() {
+    let r = repo("undo-command");
+    let codex = fake(
+        &root(),
+        "codex-undo-command",
+        &codex_script(
+            &format!(
+                "case \"$turn\" in *first*) {} ;; *) echo x > built.txt ;; esac",
+                edits("made.txt", "echo made > made.txt")
+            ),
+            &codex_done("done", (1, 0, 1)),
+        ),
+    );
+    let mut s = session(&r, agent("codex"), &codex);
+    let first = s.launch_agent(agent("codex"), false, "first").unwrap();
+    assert_eq!(wait(&mut s, first), Status::Done);
+    let second = s.launch_agent(agent("codex"), false, "build").unwrap();
+    assert_eq!(wait(&mut s, second), Status::Done);
+    let said = s.undo().unwrap();
+    assert!(
+        said.contains("built.txt") && said.contains("/undo all") && !said.contains("undid"),
+        "{said}"
+    );
+    assert!(r.join("built.txt").exists() && r.join("made.txt").exists());
+    // `all` right after it means that same turn
+    assert!(s.undo_all().unwrap().contains(&format!("undid #{second}: built.txt")));
+    assert!(!r.join("built.txt").exists() && r.join("made.txt").exists());
+    assert!(s.undo().unwrap().contains(&format!("undid #{first}: made.txt")));
+
+    // going back through turns, `all` still means the one just taken back in part, never the one before it
+    let made = s.launch_agent(agent("codex"), false, "first").unwrap();
+    assert_eq!(wait(&mut s, made), Status::Done);
+    let built = s.launch_agent(agent("codex"), false, "build").unwrap();
+    assert_eq!(wait(&mut s, built), Status::Done);
+    let idle = s.launch_agent(agent("codex"), false, "build").unwrap();
+    assert_eq!(wait(&mut s, idle), Status::Done);
+    assert!(s.job(idle).unwrap().changed.is_empty());
+    assert!(s.undo().unwrap().contains(&format!("nothing of #{built} went back")));
+    assert!(s.undo_all().unwrap().contains(&format!("undid #{built}: built.txt")));
+    assert!(r.join("made.txt").exists());
+    s.undo().unwrap();
+
+    // what an old /undo left is not taken back by an `all` that follows a newer turn
+    let third = s.launch_agent(agent("codex"), false, "build").unwrap();
+    assert_eq!(wait(&mut s, third), Status::Done);
+    s.undo().unwrap();
+    let fourth = s.launch_agent(agent("codex"), false, "first").unwrap();
+    assert_eq!(wait(&mut s, fourth), Status::Done);
+    assert!(s.undo_all().unwrap().contains(&format!("undid #{fourth}: made.txt")));
+    assert!(s.undo_all().unwrap_err().contains("nothing to undo"));
+    assert!(r.join("built.txt").exists());
+}
+
+/// The owner's link to a file the agent edits, and the folder they put where it had a file, are theirs.
+#[cfg(unix)]
+#[test]
+fn undo_leaves_the_owners_link_and_folder() {
+    let r = repo("undo-links");
+    let act = "echo agent >> a.txt; ln -s a.txt short; echo x > plan";
+    let codex = fake(
+        &root(),
+        "codex-undo-links",
+        &codex_script(
+            &format!(
+                "{}\n{}",
+                edits("a.txt", act),
+                edits("plan", "rm plan; mkdir plan; echo MINE > plan/mine")
+            ),
+            &codex_done("done", (1, 0, 1)),
+        ),
+    );
+    fs::write(r.join("plan"), "old\n").unwrap();
+    let mut s = session(&r, agent("codex"), &codex);
+    let id = s.launch_agent(agent("codex"), false, "edit it").unwrap();
+    assert_eq!(wait(&mut s, id), Status::Done);
+    assert_eq!(s.job(id).unwrap().changed, ["a.txt", "plan", "plan/mine", "short"]);
+    assert_eq!(s.job(id).unwrap().unreported, ["plan", "plan/mine", "short"]);
+    s.undo().unwrap();
+    assert_eq!(fs::read_to_string(r.join("a.txt")).unwrap(), "one\n");
+    assert!(r.join("short").symlink_metadata().is_ok() && r.join("plan/mine").exists());
+    s.undo_all().unwrap();
+    assert!(r.join("short").symlink_metadata().is_err());
+    assert_eq!(fs::read_to_string(r.join("plan")).unwrap(), "old\n");
 }
 
 #[test]
@@ -653,9 +839,9 @@ fn turns_outside_git_undo_from_ringos_own_store() {
     assert!(!in_home.success(), "the home repository gets no commit");
     // the owner edits a changed file: nothing is undone; put back, the turn is undone exactly
     fs::write(class.join("made.txt"), "mine\n").unwrap();
-    assert!(s.undo().unwrap_err().contains("made.txt changed after #1"));
+    assert!(s.undo_all().unwrap_err().contains("made.txt changed after #1"));
     fs::write(class.join("made.txt"), "made\n").unwrap();
-    assert!(s.undo().unwrap().contains("undid #1"));
+    assert!(s.undo_all().unwrap().contains("undid #1"));
     assert!(!class.join("made.txt").exists() && !class.join("c.bin").exists());
     assert_eq!(fs::read_to_string(class.join("b.txt")).unwrap(), "x\n\n");
     assert_eq!(
@@ -890,7 +1076,7 @@ fn agent_commands_are_pinned() {
     let ask =
         r#"{"id":3,"method":"turn/start","params":{"input":[{"type":"text","text":"the task"}],"threadId":"t-1"}}"#;
     assert_eq!(codex_turn(false), (argv.clone(),
-        r#"{"id":2,"method":"thread/start","params":{"cwd":"REPO","sandbox":"workspace-write","approvalPolicy":"on-request","approvalsReviewer":"user"}}"#.into(), ask.into()));
+        r#"{"id":2,"method":"thread/start","params":{"sandbox":"workspace-write","approvalPolicy":"on-request","approvalsReviewer":"user"}}"#.into(), ask.into()));
     assert_eq!(codex_turn(false), (argv.clone(),
         r#"{"id":2,"method":"thread/resume","params":{"cwd":"REPO","sandbox":"workspace-write","approvalPolicy":"on-request","approvalsReviewer":"user","threadId":"t-1","excludeTurns":true}}"#.into(),
         ask.into()), "a resumed turn in ask mode says the network is off, whatever an earlier turn had");

@@ -1248,7 +1248,8 @@ impl Session {
                         true => j.touched.iter().cloned().collect(),
                     },
                     read: j.read.clone(),
-                    undone: j.undone,
+                    undone: j.taken_back(20).unwrap_or_default(),
+                    left: j.left.clone(),
                     lines,
                 }
             })
@@ -1427,7 +1428,8 @@ impl Session {
                 };
                 part += &format!(
                     "changed: {names}{}\n",
-                    if j.undone { " (taken back with /undo)" } else { "" }
+                    j.taken_back(if full { usize::MAX } else { 20 })
+                        .map_or(String::new(), |back| format!(" ({back})"))
                 );
             } else if !j.touched.is_empty() {
                 // nothing git saw as its own: no snapshot of the folder (no /undo here: the home folder, a large one),
@@ -1439,7 +1441,8 @@ impl Session {
                 part += &format!(
                     "changed outside the project: {}{}\n",
                     outside.iter().take(20).cloned().collect::<Vec<_>>().join(", "),
-                    if j.undone { " (taken back with /undo)" } else { "" }
+                    j.taken_back(if full { usize::MAX } else { 20 })
+                        .map_or(String::new(), |back| format!(" ({back})"))
                 );
             }
             // the files it read: all of them, in the whole record only (the inline record has one line for all turns)
