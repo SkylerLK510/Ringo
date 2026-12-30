@@ -35,8 +35,8 @@ def _make_fake_cli(directory: Path, name: str, py_body: str) -> Path:
 class VendorCanaryTests(unittest.TestCase):
     def test_parse_tested_versions_includes_latest_entries(self) -> None:
         tested = vendor_canary.parse_tested_versions()
-        self.assertIn("2.1.353", tested["claude"])
-        self.assertIn("0.179.0", tested["codex"])
+        self.assertIn("2.1.358", tested["claude"])
+        self.assertIn("0.180.0", tested["codex"])
         self.assertIn("1.5.8", tested["agy"])
         self.assertNotIn("1.6.1", tested["agy"])
 
