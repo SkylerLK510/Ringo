@@ -58,6 +58,7 @@ pub mod mentions;
 pub mod snapshot;
 pub mod trace;
 mod trace_bridge;
+pub mod turn_patch;
 pub mod turn_policy;
 pub mod usage_ledger;
 pub mod verify_gate;
@@ -4033,6 +4034,7 @@ impl Session {
         }
         said.extend(retained.into_iter().map(|path| format!("kept nonempty folder {path}")));
         self.jobs[id - 1].undone = true;
+        turn_patch::update_flags(&self.jobs[id - 1].dir, Some(true), None, None);
         match failed.is_empty() {
             true => Ok(format!("undid #{id}: {}", said.join("; "))),
             // what was put back stays so: a second try would find it changed
@@ -6234,63 +6236,88 @@ impl Session {
             }
         }
         // A turn in the owner's folder, stopped or not: what it changed there, for its last line and /undo.
-        if let Some(before) = self.jobs[id - 1].before.clone()
-            && let Ok(after) = self.snapshot_with_reuse(&self.jobs[id - 1].dir.join("index"), true)
-        {
-            let mut changed = outside::differing(self.snapshot_store.as_ref(), &before, &after);
-            // Another agent's turn here at the same time (/separate) is in this diff too: the turn keeps only the
-            // files it said it edited and the other did not, so /undo never takes back the other's work. A command
-            // the other ran may have written any file without saying so: then the turn keeps none.
-            // ceiling: a file only a command wrote, or both edited, stays out of /undo; an edit the other turn made
-            // just before this one ended may not have been reported yet.
-            let job = &self.jobs[id - 1];
-            let others: Vec<&Job> = self
-                .jobs
-                .iter()
-                .filter(|o| o.id != id && o.before.is_some() && (o.running() || o.started + o.age() > job.started))
-                .collect();
-            if !others.is_empty() {
-                let theirs: BTreeSet<&String> = others.iter().flat_map(|o| &o.touched).collect();
-                let commands = others.iter().any(|o| o.ran);
-                let (mine, left): (Vec<String>, Vec<String>) = changed
-                    .into_iter()
-                    .partition(|f| !commands && job.touched.contains(f) && !theirs.contains(f));
-                if !left.is_empty() {
-                    let at = others
+        let mut snapshot_err = None;
+        if let Some(before) = self.jobs[id - 1].before.clone() {
+            match self.snapshot_with_reuse(&self.jobs[id - 1].dir.join("index"), true) {
+                Ok(after) => {
+                    let mut changed = outside::differing(self.snapshot_store.as_ref(), &before, &after);
+                    let observed = changed.clone();
+                    // Another agent's turn here at the same time (/separate) is in this diff too: the turn keeps only the
+                    // files it said it edited and the other did not, so /undo never takes back the other's work. A command
+                    // the other ran may have written any file without saying so: then the turn keeps none.
+                    // ceiling: a file only a command wrote, or both edited, stays out of /undo; an edit the other turn made
+                    // just before this one ended may not have been reported yet.
+                    let job = &self.jobs[id - 1];
+                    let others: Vec<&Job> = self
+                        .jobs
                         .iter()
-                        .map(|o| format!("#{}", o.id))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let how = if commands { "ran commands" } else { "worked" };
-                    self.jobs[id - 1].push_log(format!(
-                        "{} changed while {at} {how} here too, so /undo leaves {}",
-                        left.join(", "),
-                        if left.len() == 1 { "it" } else { "them" }
-                    ));
-                }
-                changed = mine;
-            }
-            let protected_note = if !changed.is_empty() {
-                match guardrails::Guardrails::load(&self.repo) {
-                    Ok(Some(g)) => {
-                        let hits = g.protected_hits(&changed);
-                        (!hits.is_empty()).then(|| format!(
-                            "⚠ guardrail: #{id} modified protected path(s): {} — inspect with /diff {id} or revert with /undo",
-                            hits.join(", ")
-                        ))
+                        .filter(|o| {
+                            o.id != id && o.before.is_some() && (o.running() || o.started + o.age() > job.started)
+                        })
+                        .collect();
+                    if !others.is_empty() {
+                        let theirs: BTreeSet<&String> = others.iter().flat_map(|o| &o.touched).collect();
+                        let commands = others.iter().any(|o| o.ran);
+                        let (mine, left): (Vec<String>, Vec<String>) = changed
+                            .into_iter()
+                            .partition(|f| !commands && job.touched.contains(f) && !theirs.contains(f));
+                        if !left.is_empty() {
+                            let at = others
+                                .iter()
+                                .map(|o| format!("#{}", o.id))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let how = if commands { "ran commands" } else { "worked" };
+                            self.jobs[id - 1].push_log(format!(
+                                "{} changed while {at} {how} here too, so /undo leaves {}",
+                                left.join(", "),
+                                if left.len() == 1 { "it" } else { "them" }
+                            ));
+                        }
+                        changed = mine;
                     }
-                    Err(why) => Some(format!("⚠ guardrail: {why}")),
-                    Ok(None) => None,
+                    let protected_note = if !changed.is_empty() {
+                        match guardrails::Guardrails::load(&self.repo) {
+                            Ok(Some(g)) => {
+                                let hits = g.protected_hits(&changed);
+                                (!hits.is_empty()).then(|| format!(
+                                    "⚠ guardrail: #{id} modified protected path(s): {} — inspect with /diff {id} or revert with /undo",
+                                    hits.join(", ")
+                                ))
+                            }
+                            Err(why) => Some(format!("⚠ guardrail: {why}")),
+                            Ok(None) => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let job = &mut self.jobs[id - 1];
+                    job.changed = changed;
+                    job.after = Some(after);
+                    if let Some(note) = protected_note {
+                        job.push_log(note);
+                    }
+                    self.persist_folder_patch(id, observed);
                 }
-            } else {
-                None
-            };
-            let job = &mut self.jobs[id - 1];
-            job.changed = changed;
-            job.after = Some(after);
-            if let Some(note) = protected_note {
-                job.push_log(note);
+                Err(e) => {
+                    snapshot_err = Some(e);
+                }
             }
+        }
+        if self.jobs[id - 1].after.is_none()
+            && matches!(self.jobs[id - 1].kind, Kind::Agent { write: false, .. })
+            && (snapshot_err.is_some()
+                || self.jobs[id - 1].before.is_some()
+                || !self.jobs[id - 1].touched.is_empty()
+                || self.jobs[id - 1].ran)
+        {
+            match snapshot_err {
+                Some(reason) => self.persist_unavailable_folder_patch_reason(id, reason),
+                None => self.persist_unavailable_folder_patch(id),
+            }
+        }
+        if matches!(self.jobs[id - 1].kind, Kind::Agent { write: true, .. }) {
+            self.persist_copy_patch(id);
         }
         self.close_outside(id);
         self.record_turn_trace(id);
@@ -6502,6 +6529,7 @@ impl Session {
             thoughts_omitted,
             reasoning_tokens,
             reasoning_source,
+            patch_sha256: turn_patch::load_record(&job.dir).and_then(|r| r.patch_sha256),
         };
         let turn_saved = self.trace.record_turn(trace_entry.clone(), &self.dir);
         trace_bridge::emit_subscription_turn_spans(&self.dir, agent, job, &trace_entry, compacted_by_provider);
@@ -8376,43 +8404,284 @@ impl Session {
         Ok(job)
     }
 
-    /// The job's change against its base, untracked files included, as a binary patch (also saved in the job
-    /// folder).
+    /// The job's change as a binary patch. A live copy diffs against its base; an in-folder turn, a dropped
+    /// copy, or a restored job reads the patch saved at turn end.
     pub fn diff(&self, id: usize) -> Result<String, String> {
-        let job = self.active_copy(id)?;
-        let (Some(wt), Some(base)) = (&job.worktree, &job.base) else {
-            return Err(format!("#{id} is not a write job with a worktree"));
-        };
-        git(wt, &["add", "-A"])?;
-        let patch = copy_patch::git_literal_raw(
-            wt,
-            &[
-                "diff",
-                "--cached",
-                "--no-renames",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--binary",
-                base,
-            ],
-        )?;
-        fs::write(job.dir.join("change.patch"), &patch).map_err(|e| e.to_string())?;
-        Ok(String::from_utf8_lossy(&patch).into_owned())
+        if let Ok(job) = self.active_copy(id)
+            && let (Some(wt), Some(base)) = (&job.worktree, &job.base)
+        {
+            git(wt, &["add", "-A"])?;
+            let patch = copy_patch::git_literal_raw(
+                wt,
+                &[
+                    "diff",
+                    "--cached",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--binary",
+                    base,
+                ],
+            )?;
+            state_file::replace(&turn_patch::patch_path(&job.dir), &patch).map_err(|e| e.to_string())?;
+            return Ok(String::from_utf8_lossy(&patch).into_owned());
+        }
+        self.saved_patch(id)
     }
 
     /// `/diff N`: list changed files with lines added/removed, rename cross-links, and applied markers.
     pub fn diff_summary(&self, id: usize) -> Result<String, String> {
-        let job = self.active_copy(id)?;
-        let (Some(wt), Some(base)) = (&job.worktree, &job.base) else {
-            return Err(format!("#{id} is not a write job with a worktree"));
+        if let Ok(job) = self.active_copy(id)
+            && let (Some(wt), Some(base)) = (&job.worktree, &job.base)
+        {
+            let entries = copy_patch::list_diff_files(wt, base)?;
+            return Ok(copy_patch::format_file_list(id, &entries, &job.applied));
+        }
+        let job = self.job(id)?;
+        let record = turn_patch::load_record(&job.dir).ok_or_else(|| self.missing_patch(id))?;
+        let patch = turn_patch::load_patch(&job.dir).unwrap_or_default();
+        Ok(turn_patch::format_summary(id, &record, &patch))
+    }
+
+    fn saved_patch(&self, id: usize) -> Result<String, String> {
+        let job = self.job(id)?;
+        if let Some(record) = turn_patch::load_record(&job.dir)
+            && record.capture != "git"
+        {
+            return Err(self.missing_patch(id));
+        }
+        match turn_patch::load_patch(&job.dir) {
+            Ok(patch) => Ok(String::from_utf8_lossy(&patch).into_owned()),
+            Err(_) => {
+                if let (Some(before), Some(after)) = (&job.before, &job.after) {
+                    let patch = self.folder_patch(before, after)?;
+                    return Ok(String::from_utf8_lossy(&patch).into_owned());
+                }
+                Err(self.missing_patch(id))
+            }
+        }
+    }
+
+    fn missing_patch(&self, id: usize) -> String {
+        if let Ok(job) = self.job(id)
+            && let Some(record) = turn_patch::load_record(&job.dir)
+            && let Some(reason) = record.reason
+        {
+            return format!("#{id} has no saved patch: {reason}");
+        }
+        format!("#{id} has no saved patch")
+    }
+
+    fn folder_patch(&self, before: &str, after: &str) -> Result<Vec<u8>, String> {
+        if before == after {
+            return Ok(Vec::new());
+        }
+        self.snapshot_store.run_git_raw(&[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--binary",
+            before,
+            after,
+        ])
+    }
+
+    fn job_status_label(job: &Job) -> String {
+        match &job.status {
+            Status::Done => "done".into(),
+            Status::Failed(_) => "failed".into(),
+            Status::Cancelled => "stopped".into(),
+            Status::Running => "running".into(),
+            Status::Lost(_) => "lost".into(),
+        }
+    }
+
+    fn persist_folder_patch(&mut self, id: usize, observed: Vec<String>) {
+        let Some(job) = self.jobs.get(id.saturating_sub(1)) else {
+            return;
         };
-        let entries = copy_patch::list_diff_files(wt, base)?;
-        Ok(copy_patch::format_file_list(id, &entries, &job.applied))
+        let (Some(before), Some(after)) = (job.before.clone(), job.after.clone()) else {
+            return;
+        };
+        let patch = match self.folder_patch(&before, &after) {
+            Ok(patch) => patch,
+            Err(e) => {
+                self.persist_unavailable_folder_patch_reason(id, e);
+                return;
+            }
+        };
+        let job = &self.jobs[id - 1];
+        let agent = match job.kind {
+            Kind::Agent { agent, .. } => agent.name().to_string(),
+            _ => "unknown".into(),
+        };
+        let record = turn_patch::TurnRecord {
+            job: id,
+            kind: "folder".into(),
+            status: Self::job_status_label(job),
+            agent,
+            before: Some(before),
+            after: Some(after),
+            observed,
+            undoable: job.changed.clone(),
+            capture: "git".into(),
+            reason: None,
+            patch_sha256: None,
+            undone: job.undone,
+            applied: false,
+            dropped: false,
+        };
+        if let Err(e) = turn_patch::save(&job.dir, &record, &patch) {
+            self.record_diagnostic("turn-patch", format!("#{id}: {e}"));
+        }
+    }
+
+    fn persist_unavailable_folder_patch(&mut self, id: usize) {
+        let reason = self
+            .no_undo
+            .clone()
+            .unwrap_or_else(|| "no before/after snapshot for this turn".into());
+        self.persist_unavailable_folder_patch_reason(id, reason);
+    }
+
+    fn persist_unavailable_folder_patch_reason(&mut self, id: usize, reason: String) {
+        let Some(job) = self.jobs.get(id.saturating_sub(1)) else {
+            return;
+        };
+        if !matches!(job.kind, Kind::Agent { write: false, .. }) {
+            return;
+        }
+        let agent = match job.kind {
+            Kind::Agent { agent, .. } => agent.name().to_string(),
+            _ => "unknown".into(),
+        };
+        let observed: Vec<String> = if !job.changed.is_empty() {
+            job.changed.clone()
+        } else {
+            job.touched.iter().cloned().collect()
+        };
+        let record = turn_patch::TurnRecord {
+            job: id,
+            kind: "folder".into(),
+            status: Self::job_status_label(job),
+            agent,
+            before: job.before.clone(),
+            after: job.after.clone(),
+            observed,
+            undoable: job.changed.clone(),
+            capture: "unavailable".into(),
+            reason: Some(reason),
+            patch_sha256: None,
+            undone: job.undone,
+            applied: false,
+            dropped: false,
+        };
+        if let Err(e) = turn_patch::save_unavailable(&job.dir, &record) {
+            self.record_diagnostic("turn-patch", format!("#{id}: {e}"));
+        }
+    }
+
+    fn persist_copy_patch(&mut self, id: usize) {
+        let holder = self.jobs[id - 1]
+            .continued_from
+            .filter(|_| self.jobs[id - 1].status != Status::Done && self.jobs[id - 1].worktree.is_none());
+        let target = holder.unwrap_or(id);
+        let Some(job) = self.jobs.get(target.saturating_sub(1)) else {
+            return;
+        };
+        let (Some(wt), Some(base)) = (job.worktree.clone(), job.base.clone()) else {
+            return;
+        };
+        let patch = git(&wt, &["add", "-A"]).and_then(|_| {
+            copy_patch::git_literal_raw(
+                &wt,
+                &[
+                    "diff",
+                    "--cached",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--binary",
+                    &base,
+                ],
+            )
+        });
+        let patch = match patch {
+            Ok(patch) => patch,
+            Err(e) => {
+                self.record_diagnostic("turn-patch", format!("#{target}: {e}"));
+                let job = &self.jobs[target - 1];
+                if turn_patch::load_record(&job.dir).is_none() {
+                    let agent = match job.kind {
+                        Kind::Agent { agent, .. } => agent.name().to_string(),
+                        _ => "unknown".into(),
+                    };
+                    let record = turn_patch::TurnRecord {
+                        job: target,
+                        kind: "copy".into(),
+                        status: Self::job_status_label(job),
+                        agent,
+                        before: Some(base),
+                        after: None,
+                        undoable: Vec::new(),
+                        observed: job.touched.iter().cloned().collect(),
+                        capture: "unavailable".into(),
+                        reason: Some(e),
+                        patch_sha256: None,
+                        undone: false,
+                        applied: job.is_fully_applied(),
+                        dropped: false,
+                    };
+                    if let Err(save_err) = turn_patch::save_unavailable(&job.dir, &record) {
+                        self.record_diagnostic("turn-patch", format!("#{target}: {save_err}"));
+                    }
+                }
+                return;
+            }
+        };
+        let job = &self.jobs[target - 1];
+        let agent = match job.kind {
+            Kind::Agent { agent, .. } => agent.name().to_string(),
+            _ => "unknown".into(),
+        };
+        let observed = turn_patch::patch_paths(&patch);
+        let record = turn_patch::TurnRecord {
+            job: target,
+            kind: "copy".into(),
+            status: Self::job_status_label(job),
+            agent,
+            before: Some(base),
+            after: None,
+            undoable: Vec::new(),
+            observed,
+            capture: "git".into(),
+            reason: None,
+            patch_sha256: None,
+            undone: false,
+            applied: job.is_fully_applied(),
+            dropped: false,
+        };
+        if let Err(e) = turn_patch::save(&job.dir, &record, &patch) {
+            self.record_diagnostic("turn-patch", format!("#{target}: {e}"));
+        }
     }
 
     /// `/diff N PATH`: show one file's change with numbered hunks and persist the snapshot for `/apply N PATH:1,3`.
     pub fn diff_file(&self, id: usize, path: &str) -> Result<String, String> {
-        let job = self.active_copy(id)?;
+        let job = match self.active_copy(id) {
+            Ok(job) if job.worktree.is_some() && job.base.is_some() => job,
+            _ => {
+                let patch = self.saved_patch(id)?;
+                if patch.is_empty() {
+                    return Ok(format!("  #{id} changed nothing"));
+                }
+                return turn_patch::extract_file_patch(&patch, path)
+                    .ok_or_else(|| format!("#{id} did not change {path}"));
+            }
+        };
         let (Some(wt), Some(base)) = (&job.worktree, &job.base) else {
             return Err(format!("#{id} is not a write job with a worktree"));
         };
@@ -8611,6 +8880,8 @@ impl Session {
                 applied.applied_all = true;
             }
         }
+        let fully = self.jobs[id - 1].is_fully_applied();
+        turn_patch::update_flags(&self.jobs[id - 1].dir, None, Some(fully), None);
         Ok(stat)
     }
 
@@ -8671,8 +8942,10 @@ impl Session {
                 ));
             }
         }
+        self.persist_copy_patch(id);
         git(&self.repo, &["worktree", "remove", "--force", &wt.to_string_lossy()])?;
         self.jobs[id - 1].worktree = None;
+        turn_patch::update_flags(&self.jobs[id - 1].dir, None, None, Some(true));
         Ok(())
     }
 
@@ -15080,6 +15353,7 @@ sleep 10 & wait $!"#;
                         thoughts_omitted: 0,
                         reasoning_tokens: None,
                         reasoning_source: None,
+                        patch_sha256: None,
                     },
                     &sdir,
                 )

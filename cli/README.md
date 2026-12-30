@@ -32,6 +32,7 @@ All paths below are relative to `cli/src/`.
 | `limits.rs` | Provider rate-limit and quota message parsing |
 | `session_evidence.rs` | Session-scoped evidence bookkeeping |
 | `snapshot.rs` | Git helpers, snapshots and undo storage |
+| `turn_patch.rs` | Durable per-turn `change.patch` and `turn.json` for the GUI Changes panel |
 | `turn_policy.rs` | Opt-in experimental turn-policy selection |
 | `warm.rs` | Warm persistent subprocess pool for `claude` and `codex` |
 | `workspace.rs` | Remote workspaces, containers, SSH hosts and inference endpoints (`ringo env`) |
