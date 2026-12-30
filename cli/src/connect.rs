@@ -12,99 +12,10 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
+use ringo_cli::connectors::{CONNECTORS, find_connector};
 use serde::Serialize;
 
 use crate::theme;
-
-/// Built-in catalog of services users commonly connect to coding agents.
-#[derive(Clone, Copy, Debug)]
-pub struct ConnectorSpec {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub keywords: &'static [&'static str],
-    pub summary: &'static str,
-    pub setup_hint: &'static str,
-}
-
-pub const CONNECTORS: &[ConnectorSpec] = &[
-    ConnectorSpec {
-        id: "github",
-        label: "GitHub",
-        keywords: &["github", "gh"],
-        summary: "PRs, issues, CI checks, and repo API via GitHub CLI / MCP",
-        setup_hint: "run `ringo connect github` (launches browser device login via `gh auth login`)",
-    },
-    ConnectorSpec {
-        id: "git",
-        label: "Git",
-        keywords: &["git"],
-        summary: "local commits, branches, diffs, and remote push/pull",
-        setup_hint: "install git (`brew install git`) and configure a remote in your repo",
-    },
-    ConnectorSpec {
-        id: "clickup",
-        label: "ClickUp",
-        keywords: &["clickup"],
-        summary: "tasks, lists, docs, and sprints via ClickUp MCP",
-        setup_hint: "add the ClickUp MCP server in Claude Code (`claude mcp add clickup ...`) or Codex Apps",
-    },
-    ConnectorSpec {
-        id: "linear",
-        label: "Linear",
-        keywords: &["linear"],
-        summary: "issues, cycles, and projects via Linear MCP",
-        setup_hint: "add the Linear MCP server in Claude Code (`claude mcp add linear ...`) or Codex Apps",
-    },
-    ConnectorSpec {
-        id: "jira",
-        label: "Jira / Confluence",
-        keywords: &["jira", "confluence", "atlassian"],
-        summary: "Atlassian issues and wiki pages via Atlassian MCP",
-        setup_hint: "add the Atlassian MCP server in Claude Code or Codex Apps",
-    },
-    ConnectorSpec {
-        id: "slack",
-        label: "Slack",
-        keywords: &["slack"],
-        summary: "channels, threads, and messages via Slack MCP",
-        setup_hint: "add the Slack MCP server in Claude Code or Codex Apps",
-    },
-    ConnectorSpec {
-        id: "notion",
-        label: "Notion",
-        keywords: &["notion"],
-        summary: "pages and databases via Notion MCP",
-        setup_hint: "add the Notion MCP server in Claude Code or Codex Apps",
-    },
-    ConnectorSpec {
-        id: "gdrive",
-        label: "Google Workspace",
-        keywords: &["gdrive", "gmail", "email", "emails", "inbox", "calendar", "google"],
-        summary: "Drive, Docs, Gmail, and Calendar via Google MCP",
-        setup_hint: "add a Google Workspace MCP server in Claude Code or Codex Apps",
-    },
-    ConnectorSpec {
-        id: "figma",
-        label: "Figma",
-        keywords: &["figma"],
-        summary: "design frames, tokens, and specs via Figma MCP",
-        setup_hint: "add the Figma MCP server in Claude Code or Codex Apps",
-    },
-    ConnectorSpec {
-        id: "datadog",
-        label: "Datadog",
-        keywords: &["datadog"],
-        summary: "logs, metrics, and monitors via Datadog MCP",
-        setup_hint: "add the Datadog MCP server in Claude Code or Codex Apps",
-    },
-];
-
-pub fn find_connector(name: &str) -> Option<&'static ConnectorSpec> {
-    let key = name.trim().to_ascii_lowercase();
-    CONNECTORS
-        .iter()
-        .find(|c| c.id == key || c.keywords.contains(&key.as_str()))
-}
 
 /// Parses a human yes/no answer for harness toggles like `/connect web yes|no`.
 pub fn parse_yes_no(input: &str) -> Option<bool> {
@@ -183,18 +94,7 @@ impl AccessConfig {
 
     /// Expands paused connector IDs to their matching `CONNECTOR_WORDS` keywords for `Session`.
     pub fn paused_keywords(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for id in &self.paused {
-            out.push(id.clone());
-            if let Some(spec) = find_connector(id) {
-                for kw in spec.keywords {
-                    if !out.iter().any(|x| x == kw) {
-                        out.push((*kw).to_string());
-                    }
-                }
-            }
-        }
-        out
+        ringo_cli::connectors::paused_words(self.paused.iter().map(String::as_str))
     }
 }
 

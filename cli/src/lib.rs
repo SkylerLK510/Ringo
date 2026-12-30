@@ -13,6 +13,7 @@ pub mod blackboard_lock;
 pub mod change_reader;
 mod command_outputs;
 pub mod compaction_hooks;
+pub mod connectors;
 pub mod context_policy;
 mod conversation_record;
 pub mod copy_git;
