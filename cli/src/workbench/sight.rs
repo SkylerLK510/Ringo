@@ -7,9 +7,9 @@
 
 use super::cage::Access;
 use super::tree::real;
-use regex::Regex;
+use ringo_safety::places::{SECRETS, SETTINGS, holds_a_secret, is_listed, is_public_key, is_secret_below};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 
 /// Other places that hold the owner's things: disks that are plugged in, and in WSL the whole of Windows.
 const DISKS: [&str; 4] = ["/Volumes", "/mnt", "/media", "/run/media"];
@@ -220,79 +220,6 @@ const TOOLS: &[&str] = &[
     "perl5",
 ];
 
-/// Keys, passwords, histories and conversations. Closed also inside a folder that is open, unless they are what was
-/// opened: a yes to a folder is not a yes to these.
-const SECRETS: &[&str] = &[
-    ".age",
-    ".android/adbkey",
-    ".authinfo",
-    ".authinfo.gpg",
-    ".aws",
-    ".azure",
-    ".bash_history",
-    ".boto",
-    ".cache/BraveSoftware",
-    ".cache/chromium",
-    ".cache/google-chrome",
-    ".cache/huggingface/stored_tokens",
-    ".cache/huggingface/token",
-    ".cache/mozilla",
-    ".cache/thunderbird",
-    ".cargo/credentials",
-    ".cargo/credentials.toml",
-    ".claude.json",
-    ".claude/.credentials.json",
-    ".claude/history.jsonl",
-    ".claude/projects",
-    ".codex/auth.json",
-    ".codex/history.jsonl",
-    ".codex/sessions",
-    ".composer/auth.json",
-    ".config/age",
-    ".config/gcloud",
-    ".config/gh",
-    ".config/git/credentials",
-    ".config/hub",
-    ".config/op",
-    ".config/rclone",
-    ".config/sops",
-    ".docker",
-    ".gem/credentials",
-    ".gemini/oauth_creds.json",
-    ".git-credentials",
-    ".gnupg",
-    ".kube",
-    ".local/share/gem/credentials",
-    ".local/share/keyrings",
-    ".mozilla",
-    ".my.cnf",
-    ".mysql_history",
-    ".netrc",
-    ".node_repl_history",
-    ".password-store",
-    ".pgpass",
-    ".psql_history",
-    ".pypirc",
-    ".python_history",
-    ".s3cfg",
-    ".ssh",
-    ".terraform.d/credentials.tfrc.json",
-    ".vault-token",
-    ".zsh_history",
-    ".zsh_sessions",
-    "Library/Caches/Arc",
-    "Library/Caches/BraveSoftware",
-    "Library/Caches/Firefox",
-    "Library/Caches/Google/Chrome",
-    "Library/Caches/Mozilla",
-    "Library/Caches/Vivaldi",
-    "Library/Caches/com.apple.Safari",
-    "Library/Caches/com.operasoftware.Opera",
-    "Library/Cookies",
-    "Library/Keychains",
-    "_netrc",
-];
-
 /// The owner's own papers. Opened file by file, or folder by folder below them, never as a whole.
 const PERSONAL: &[&str] = &[
     "Desktop",
@@ -306,38 +233,6 @@ const PERSONAL: &[&str] = &[
     "Videos",
 ];
 
-/// Settings of tools in which some people keep a password. Such a one is closed when it has one in it.
-const SETTINGS: &[&str] = &[
-    ".bundle/config",
-    ".cargo/config",
-    ".cargo/config.toml",
-    ".condarc",
-    ".config/npm/npmrc",
-    ".config/pip/pip.conf",
-    ".config/uv/uv.toml",
-    ".curlrc",
-    ".gemrc",
-    ".gradle/gradle.properties",
-    ".gradle/init.gradle",
-    ".gradle/init.gradle.kts",
-    ".m2/settings.xml",
-    ".npmrc",
-    ".nuget/NuGet/NuGet.Config",
-    ".pip/pip.conf",
-    ".wgetrc",
-    ".yarnrc",
-    ".yarnrc.yml",
-    "Library/Application Support/pip/pip.conf",
-];
-
-fn holds_a_secret(path: &Path) -> bool {
-    static SIGNS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"_auth|passw|token|secret|credential|api[_-]?key|://[^/\s:@]+:[^/\s@]+@").expect("a regex")
-    });
-    // what cannot be read here is no use to a tool either
-    std::fs::read(path).is_ok_and(|b| SIGNS.is_match(&String::from_utf8_lossy(&b).to_ascii_lowercase()))
-}
-
 /// The owner's home folder, by its real path; `None` where there is none to speak of.
 pub fn home() -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?);
@@ -347,51 +242,7 @@ pub fn home() -> Option<PathBuf> {
 
 /// Whether a path is a key, a password or a history, or lies among them.
 pub fn is_secret(path: &Path) -> bool {
-    home().is_some_and(|home| secret_below(&home, path))
-}
-
-/// Whether a path written relative to a home folder (from a command line, where `HOME` may be unset and case may vary)
-/// names a secret location. Collapses `.` and `..` before matching so `a/../gh` still matches `.config/gh`.
-pub(crate) fn is_secret_rel(rel: &str) -> bool {
-    let mut parts: Vec<String> = Vec::new();
-    for seg in rel.split(['/', '\\']) {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            s => parts.push(s.to_ascii_lowercase()),
-        }
-    }
-    if parts.is_empty() {
-        return false;
-    }
-    let normalized = parts.join("/");
-    let path = Path::new(&normalized);
-    if SECRETS.iter().any(|s| path.starts_with(s.to_ascii_lowercase())) && !is_public_key(path) {
-        return true;
-    }
-    home().is_some_and(|home| {
-        let joined = home.join(rel);
-        SETTINGS
-            .iter()
-            .any(|name| normalized.eq_ignore_ascii_case(name) && holds_a_secret(&joined))
-    })
-}
-
-fn secret_below(home: &Path, path: &Path) -> bool {
-    path.strip_prefix(home).is_ok_and(|p| {
-        is_listed(p, SECRETS) && !is_public_key(path)
-            || SETTINGS.iter().any(|name| p == Path::new(name)) && holds_a_secret(path)
-    })
-}
-
-fn is_listed(path: &Path, list: &[&str]) -> bool {
-    list.iter().any(|s| path.starts_with(s))
-}
-
-fn is_public_key(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == "pub") && path.parent().is_some_and(|d| d.ends_with(".ssh"))
+    home().is_some_and(|home| is_secret_below(&home, path))
 }
 
 /// Whether a yes to this folder would be a yes to more than anybody has in mind: the home folder, one that holds it,
@@ -581,7 +432,7 @@ impl Sight {
         // project: Linux mounts these in order, and a project in it must not turn writable for a turn that only looks.
         let mut open: Vec<PathBuf> = temps
             .iter()
-            .filter(|dir| dir.starts_with(home) && !is_too_wide_below(home, dir) && !secret_below(home, dir))
+            .filter(|dir| dir.starts_with(home) && !is_too_wide_below(home, dir) && !is_secret_below(home, dir))
             .cloned()
             .collect();
         open.push(root.into());
@@ -724,7 +575,7 @@ mod tests {
         assert!(open("Documents/specs/a.pdf") && open(".config/x") && !open("Documents/b.pdf"));
         assert!(!open(".config/gh/hosts.yml"));
         h.put(".cargo/config.toml", "token = 'private'");
-        assert!(secret_below(&h.0, &h.0.join(".cargo/config.toml")));
+        assert!(is_secret_below(&h.0, &h.0.join(".cargo/config.toml")));
         assert!(!h.sight("code/a", &access(&[".cargo"]))(".cargo/config.toml"));
         let open = h.sight("code/a", &access(&[".config", ".config/gh/one"]));
         assert!(open(".config/gh/one") && !open(".config/gh/hosts.yml"));

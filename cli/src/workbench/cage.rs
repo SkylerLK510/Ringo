@@ -233,7 +233,7 @@ fn writable(access: &Access) -> Vec<PathBuf> {
 pub fn secrets_in_env() -> Vec<String> {
     let all = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned())));
     let mut names: Vec<String> = all
-        .filter(|(name, value)| crate::looks_secret(name, value))
+        .filter(|(name, value)| ringo_safety::secrets::looks_secret(name, value))
         .map(|(name, _)| name)
         .collect();
     names.sort();

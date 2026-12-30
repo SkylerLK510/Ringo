@@ -1,0 +1,11 @@
+[package]
+name = "ringo-safety"
+version = "0.1.0"
+edition = "2024"
+description = "What may hold a credential, and terminal text without its escape codes: one set of rules for every part of Ringo"
+license = "Apache-2.0"
+repository = "https://github.com/SkylerLK510/Ringo"
+publish = false
+
+[dependencies]
+regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-gencat", "unicode-perl"] }
