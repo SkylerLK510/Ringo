@@ -1,0 +1,12 @@
+[package]
+name = "ringo-logs"
+version = "0.1.0"
+edition = "2024"
+description = "Reads the conversations Claude Code and Codex save on this machine, without what may hold a credential"
+license = "Apache-2.0"
+repository = "https://github.com/SkylerLK510/Ringo"
+publish = false
+
+[dependencies]
+ringo-safety = { path = "../ringo-safety" }
+serde_json = "1.0.157"

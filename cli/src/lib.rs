@@ -42,6 +42,7 @@ pub mod registry;
 pub mod routing;
 pub mod rt;
 pub mod runner;
+pub mod saved_logs;
 pub mod schedules;
 pub mod secrets;
 pub mod session_evidence;
@@ -738,7 +739,7 @@ pub fn attribute(contexts: &[u64], b: u64) -> Option<(u64, u64, u64)> {
 
 /// Bound command text before it enters a pending tool call or a job's history.
 fn command_for_record(command: &str) -> String {
-    let command = record_select::without_secrets(command.trim());
+    let command = ringo_safety::secrets::without_secrets(command.trim());
     match command.len() > COMMAND_BYTES {
         // the mark a picked record uses: what is left out here may be what made the command do what it did
         true => {
@@ -1960,25 +1961,13 @@ fn withheld(name: &str) -> bool {
 /// access, not those that look like secrets, by their name or because they hold an address with a password in it.
 fn command_env(vars: impl Iterator<Item = (String, String)>, full: bool) -> Vec<String> {
     let mut out: Vec<String> = vars
-        .filter(|(name, value)| !withheld(name) && (full || !looks_secret(name, value)))
+        .filter(|(name, value)| !withheld(name) && (full || !ringo_safety::secrets::looks_secret(name, value)))
         .map(|(name, _)| name)
         .collect();
     out.push("RINGO_CHILD".into());
     out.sort();
     out.dedup();
     out
-}
-
-/// Whether a variable looks like a secret, by its name or because it holds an address with a password in it.
-pub(crate) fn looks_secret(name: &str, value: &str) -> bool {
-    let name = name.to_ascii_uppercase();
-    ["KEY", "SECRET", "TOKEN", "PASS", "_PWD", "CREDENTIAL"]
-        .iter()
-        .any(|s| name.contains(s))
-        || value
-            .split_once("://")
-            .and_then(|(_, rest)| rest.split('/').next()?.rsplit_once('@'))
-            .is_some_and(|(user, _)| user.contains(':'))
 }
 
 /// Stops a job's whole process group: on Unix, TERM then KILL after a grace period. A Ringo pipeline gets INT first:

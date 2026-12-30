@@ -13,6 +13,7 @@
 //! - **It does not ask what the next message is about.** Weighing up what that names was tried and moved nothing
 //!   (docs/research/SELECTED-RECORD.md), so the record is a function of the conversation alone.
 
+use ringo_safety::secrets::{HIDDEN, may_hold_secret};
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -322,71 +323,6 @@ fn is_rule(line: &str) -> bool {
         ]
         .iter()
         .any(|w| lower.contains(w))
-}
-
-/// What stands for a line of a command that may hold a credential.
-pub(crate) const HIDDEN: &str = "[a line that may hold a credential was left out]";
-
-/// Whether a line of a command may hold a credential: it names one, or has a word that looks like a key.
-pub(crate) fn may_hold_secret(line: &str) -> bool {
-    let lower = line.to_lowercase();
-    let after = |name: &str, bad: fn(char) -> bool| {
-        let next = |(at, _): (usize, &str)| lower[at + name.len()..].chars().next();
-        lower.match_indices(name).any(|m| !next(m).is_some_and(bad))
-    };
-    let names = [
-        "secret",
-        "passw",
-        "api_key",
-        "apikey",
-        "api-key",
-        "authorization",
-        "bearer",
-        "private_key",
-        "private key",
-        "credential",
-        "ghp_",
-        "gho_",
-        "github_pat_",
-        "xox",
-        "akia",
-    ];
-    names.iter().any(|name| lower.contains(name))
-        || lower.split_whitespace().any(|w| matches!(w, "-u" | "--user" | "--proxy-user" | "--pass"))
-            && lower.contains("curl ")
-        || lower.contains("--user=")
-        || after("token", |c| c == 's') // "max_tokens" counts tokens
-        || lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').any(|word| word.starts_with("sk-"))
-        || lower.split("://").skip(1).any(|url| url.split(['/', ' ', '"', '\'']).next().is_some_and(|h| h.contains('@')))
-        || line.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '+' | '=')).any(|word| {
-            let has = |of: fn(&u8) -> bool| word.as_bytes().iter().any(of);
-            word.len() >= 32 && has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase) && has(u8::is_ascii_digit)
-        })
-}
-
-/// A command without the lines that may hold a credential; empty when that leaves nothing. A turn's steps already told
-/// the start of some commands; this is the whole of every one, so it does not start with those.
-pub(crate) fn without_secrets(command: &str) -> String {
-    // The body of a key or a continued assignment need not look sensitive on its own.
-    if command.contains("PRIVATE KEY-----") {
-        return String::new();
-    }
-    if !command.lines().any(may_hold_secret) {
-        return command.to_string();
-    }
-    let mut continued = false;
-    let lines: Vec<&str> = command
-        .lines()
-        .map(|l| {
-            let hide = continued || may_hold_secret(l);
-            continued = hide && l.ends_with('\\');
-            if hide { HIDDEN } else { l }
-        })
-        .collect();
-    match lines.iter().all(|l| *l == HIDDEN || l.trim().is_empty()) {
-        true => String::new(),
-        false => lines.join("\n"),
-    }
 }
 
 /// A step's line, without the command in it where that may hold a credential: how it ended is still told.
@@ -1136,6 +1072,7 @@ pub fn select(turns: &[Turn], ids: &[usize], budget: usize, weights: &Weights) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ringo_safety::secrets::without_secrets;
 
     fn turn(id: usize, said: &str, reply: &str) -> Turn {
         Turn {
