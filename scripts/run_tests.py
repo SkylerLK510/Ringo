@@ -135,6 +135,11 @@ def main(argv: list[str] | None = None) -> int:
                 cwd=cli_dir,
                 env=rust_env(fuzz_env, td, opt1=True),
             )
+            status |= run(
+                ['cargo', 'test', '--locked', '--all-features', '--test', 'fuzz_tui', '--', '--nocapture'],
+                cwd=cli_dir,
+                env=rust_env(fuzz_env, td, opt1=True),
+            )
 
         elif args.profile == 'ci':
             status |= run_ruff()
