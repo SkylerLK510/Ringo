@@ -8286,6 +8286,13 @@ impl Session {
         self.native_strict || self.native_choice
     }
 
+    /// Whether job `id` was started with full access. Not every turn in full mode is: an agent whose commands do not pass
+    /// through Ringo, or a Claude whose settings here hold rules of their own, runs as in auto mode.
+    pub fn got_full(&self, id: usize) -> bool {
+        self.job(id)
+            .is_ok_and(|job| job.judged && job.launch_mode == Mode::Full)
+    }
+
     /// Whether a turn's commands run in Ringo's own sandbox: with the whole tool, where there is one, unless the owner sees
     /// each command (Claude in ask mode) or gave full access.
     fn caged(&self, adapter: Adapter, edits: bool) -> bool {
