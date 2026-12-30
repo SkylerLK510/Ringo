@@ -381,7 +381,7 @@ fn is_sensitive_env_key(key: &str) -> bool {
 /// A text without terminal escape sequences and control characters other than newlines and tabs. A sequence never
 /// reaches past its line, and one left unfinished loses only its first characters: what a check printed after it is
 /// still there to be read.
-pub(crate) fn strip_ansi_and_controls(s: &str) -> String {
+pub fn strip_ansi_and_controls(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(c) = rest.chars().next() {

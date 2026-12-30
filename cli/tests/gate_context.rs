@@ -273,10 +273,42 @@ fn same_builds_mode(cases: &[(PathBuf, String, String, Option<String>, i64)], mo
             ("build", Value::Array(args))
         })
         .collect();
-    let want = oracle(&calls);
-    for ((r, b, h, p, n), want) in cases.iter().zip(&want) {
-        let got = rust_build(r, b, h, p.as_deref(), *n, mode);
-        if &got != want {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 8);
+    let (want, got): (Vec<Value>, Vec<Value>) = if calls.len() < 8 || workers == 1 {
+        let want = oracle(&calls);
+        let got = cases
+            .iter()
+            .map(|(r, b, h, p, n)| rust_build(r, b, h, p.as_deref(), *n, mode))
+            .collect();
+        (want, got)
+    } else {
+        let chunk_size = calls.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let py_handles: Vec<_> = calls
+                .chunks(chunk_size)
+                .map(|chunk| scope.spawn(move || oracle(chunk)))
+                .collect();
+            let rs_handles: Vec<_> = cases
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|(r, b, h, p, n)| rust_build(r, b, h, p.as_deref(), *n, mode))
+                            .collect::<Vec<Value>>()
+                    })
+                })
+                .collect();
+            let want = py_handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+            let got = rs_handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+            (want, got)
+        })
+    };
+    for (((r, b, h, p, n), want), got) in cases.iter().zip(&want).zip(&got) {
+        if got != want {
             let (g, w) = (got.to_string(), want.to_string());
             let at = g.bytes().zip(w.bytes()).take_while(|(a, b)| a == b).count();
             panic!(
