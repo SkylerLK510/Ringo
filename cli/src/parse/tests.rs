@@ -2548,11 +2548,13 @@ fn events_every_current_vendor_turn_sends_are_not_unknown() {
             "{line}"
         );
     }
-    // codex-cli 0.179.0 app-server notifications seen on a live turn
+    // codex-cli 0.179.0 and 0.180.0 app-server notifications seen on a live turn
     let mut codex = Parser::new(Style::Codex);
     for line in [
         r#"{"method":"thread/status/changed","params":{"threadId":"t1","status":{"type":"active"}}}"#,
         r#"{"method":"remoteControl/status/changed","params":{"status":"disabled"}}"#,
+        r#"{"method":"mcpServer/startupStatus/updated","params":{"name":"demo","status":"ready"}}"#,
+        r#"{"method":"skills/changed","params":{}}"#,
     ] {
         assert!(
             !codex.line(line).iter().any(|n| matches!(n, Note::UnknownEvent(_))),
