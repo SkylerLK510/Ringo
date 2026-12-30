@@ -44,6 +44,8 @@ enum Kept {
         before: String,
         after: String,
         changed: Vec<String>,
+        /// Those of them the turn did not say it edited, as `Job::unreported`.
+        unreported: Vec<String>,
     },
     File {
         before: Image,
@@ -191,6 +193,47 @@ fn put_back(path: &Path, was: &Image, copy: &Path, new: &[PathBuf]) -> std::io::
     Ok(())
 }
 
+/// Which of the files that changed while a turn ran are to go back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Part {
+    /// Those the turn said it edited, and the single files outside it was let at.
+    Reported,
+    /// The others.
+    Rest,
+    All,
+}
+
+impl Part {
+    pub fn of(self, changed: &[String], unreported: &[String]) -> Vec<String> {
+        let rest: HashSet<&String> = unreported.iter().collect();
+        let files = changed.iter().filter(|f| match self {
+            Self::Reported => !rest.contains(f),
+            Self::Rest => rest.contains(f),
+            Self::All => true,
+        });
+        files.cloned().collect()
+    }
+}
+
+/// Where a file is, with links in the way to it followed but not one it is itself: git keeps the link, so what it
+/// leads to is another file.
+pub(super) fn entry(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(folder), Some(name)) => resolved(folder).join(name),
+        _ => resolved(path),
+    }
+}
+
+/// Those of `changed`, files in `folder`, that are not among `reported`.
+pub(super) fn unreported(folder: &Path, changed: &[String], reported: &HashSet<PathBuf>) -> Vec<String> {
+    let theirs = |f: &&String| !reported.contains(&entry(&folder.join(f)));
+    let rest: Vec<&String> = changed.iter().filter(theirs).collect();
+    // A file now where a folder was, or the other way round: neither goes back without the other.
+    let within = |a: &str, b: &str| Path::new(a).starts_with(b) || Path::new(b).starts_with(a);
+    let theirs = |f: &&String| theirs(f) || rest.iter().any(|r| within(f, r));
+    changed.iter().filter(theirs).cloned().collect()
+}
+
 /// A turn's change in a folder that has a store.
 pub(super) struct Change<'a> {
     pub store: &'a dyn SnapshotStore,
@@ -198,7 +241,7 @@ pub(super) struct Change<'a> {
     pub patch: &'a Path,
     pub before: &'a str,
     pub after: &'a str,
-    pub changed: &'a [String],
+    pub changed: Vec<String>,
 }
 
 impl Change<'_> {
@@ -258,7 +301,31 @@ pub(super) fn differing(store: &dyn SnapshotStore, before: &str, after: &str) ->
 }
 
 impl Elsewhere {
-    fn change<'a>(&'a self, patch: &'a Path) -> Option<Change<'a>> {
+    /// Whether `part` holds anything here.
+    pub(super) fn has(&self, part: Part) -> bool {
+        match &self.kept {
+            Kept::Folder {
+                changed, unreported, ..
+            } => !part.of(changed, unreported).is_empty(),
+            Kept::File { .. } => part != Part::Rest,
+        }
+    }
+
+    /// The files of `part`, as the owner would write them.
+    pub(super) fn names(&self, part: Part) -> Vec<String> {
+        match &self.kept {
+            Kept::Folder {
+                changed, unreported, ..
+            } => {
+                let files = part.of(changed, unreported);
+                files.iter().map(|f| short(&self.path.join(f))).collect()
+            }
+            Kept::File { .. } if part == Part::Rest => Vec::new(),
+            Kept::File { .. } => vec![short(&self.path)],
+        }
+    }
+
+    fn change<'a>(&'a self, patch: &'a Path, part: Part) -> Option<Change<'a>> {
         match &self.kept {
             Kept::Folder {
                 store,
@@ -266,13 +333,14 @@ impl Elsewhere {
                 before,
                 after,
                 changed,
+                unreported,
             } => Some(Change {
                 store: store.as_ref(),
                 index,
                 patch,
                 before,
                 after,
-                changed,
+                changed: part.of(changed, unreported),
             }),
             Kept::File { .. } => None,
         }
@@ -280,7 +348,7 @@ impl Elsewhere {
 
     /// Looks at the place again, and says whether anything there is other than before. `alone`: the files kept by
     /// themselves, which a folder leaves to them.
-    fn close(&mut self, alone: &[PathBuf]) -> Result<bool, String> {
+    fn close(&mut self, alone: &[PathBuf], reported: &HashSet<PathBuf>) -> Result<bool, String> {
         match &mut self.kept {
             Kept::Folder {
                 store,
@@ -288,11 +356,13 @@ impl Elsewhere {
                 before,
                 after,
                 changed,
+                unreported,
             } => {
                 *after = store.snapshot(index, true)?;
                 *changed = differing(store.as_ref(), before, after);
                 let path = &self.path;
                 changed.retain(|f| !alone.iter().any(|a| path.join(f).starts_with(a)));
+                *unreported = self::unreported(path, changed, reported);
                 Ok(!changed.is_empty())
             }
             Kept::File { before, after, .. } => {
@@ -313,8 +383,8 @@ impl Elsewhere {
         }
     }
 
-    pub(super) fn check(&self, id: usize, patch: &Path) -> Result<(), String> {
-        if let Some(change) = self.change(patch) {
+    pub(super) fn check(&self, id: usize, patch: &Path, part: Part) -> Result<(), String> {
+        if let Some(change) = self.change(patch, part) {
             return change.check(id).map_err(|e| format!("{}: {e}", short(&self.path)));
         }
         if let Kept::File { before, after, .. } = &self.kept {
@@ -364,8 +434,8 @@ impl Elsewhere {
         (made && self.path.is_dir()).then(|| short(&self.path))
     }
 
-    pub(super) fn take_back(&self, patch: &Path) -> Result<(), String> {
-        if let Some(change) = self.change(patch) {
+    pub(super) fn take_back(&self, patch: &Path, part: Part) -> Result<(), String> {
+        if let Some(change) = self.change(patch, part) {
             return change.take_back();
         }
         let Kept::File { before, copy, new, .. } = &self.kept else {
@@ -557,6 +627,26 @@ impl Job {
             .collect()
     }
 
+    /// Those of them that only `/undo all` takes back.
+    pub fn outside_unreported(&self) -> Vec<String> {
+        self.elsewhere.kept.iter().flat_map(|p| p.names(Part::Rest)).collect()
+    }
+
+    /// What to say of its changed files once `/undo` was used on it: nothing when all of them are still there.
+    /// `most` names of those that are, no more.
+    pub fn taken_back(&self, most: usize) -> Option<String> {
+        let all = self.changed.len() + self.outside().len();
+        (self.undone && self.left.len() < all).then(|| match self.left.len() {
+            0 => "taken back with /undo".to_string(),
+            n if n <= most => format!("taken back with /undo, except {}", self.left.join(", ")),
+            n => format!(
+                "taken back with /undo, except {} and {} more",
+                self.left[..most].join(", "),
+                n - most
+            ),
+        })
+    }
+
     /// Whether there is anything for `/undo` to take back.
     pub fn can_be_undone(&self) -> bool {
         !self.running()
@@ -704,6 +794,7 @@ impl Session {
                 after: before.clone(),
                 before,
                 changed: Vec::new(),
+                unreported: Vec::new(),
             };
             return Ok(Elsewhere { path: folder, kept });
         }
@@ -731,7 +822,8 @@ impl Session {
         let alone = mine.iter().filter(|p| matches!(p.kept, Kept::File { .. }));
         let alone: Vec<PathBuf> = alone.map(|p| p.path.clone()).collect();
         let mut said = Vec::new();
-        mine.retain_mut(|place| match place.close(&alone) {
+        let reported = self.reported(id);
+        mine.retain_mut(|place| match place.close(&alone, &reported) {
             Ok(false) => false,
             Ok(true) => {
                 let other = theirs
@@ -968,7 +1060,7 @@ mod tests {
         assert!(p.1.undo().unwrap_err().contains("/made/a changed after #1"));
         assert_eq!((p.text("project/a"), p.text("made/a/f")), ("A".into(), "A".into()));
         fs::remove_file(p.0.join("made/a/mine")).unwrap();
-        let said = p.1.undo().unwrap();
+        let said = p.1.undo_all().unwrap();
         assert!(
             said.contains("undid #1: a back as before; outside the project, "),
             "{said}"
@@ -1015,6 +1107,9 @@ mod tests {
         p.put("other/b", "B");
         p.call(id, "run cd ../other && make");
         p.put("other/b", "B2");
+        let named = p.0.join("other/b").to_string_lossy().into_owned();
+        p.1.tx.send(Event::Note(id, Note::Touched(named))).unwrap();
+        p.1.pump();
         p.put("other/ours", "O2");
         if cfg!(unix) {
             p.put("other/*", "star");
@@ -1022,7 +1117,11 @@ mod tests {
         p.end(id);
         let outside = p.1.jobs[id - 1].outside();
         assert_eq!(outside.len(), if cfg!(unix) { 3 } else { 2 }, "{outside:?}");
-        p.1.undo().unwrap();
+        // what it said it edited goes back, and the rest there only when that is asked for
+        let said = p.1.undo().unwrap();
+        assert!(said.contains("other/ours") && said.contains("/undo all"), "{said}");
+        assert_eq!((p.text("other/b"), p.text("other/ours")), ("b".into(), "O2".into()));
+        p.1.undo_all().unwrap();
         assert_eq!((p.text("other/b"), p.text("other/ours")), ("b".into(), "O".into()));
         assert!(!p.0.join("other/*").exists());
     }
@@ -1074,7 +1173,7 @@ mod tests {
         assert_eq!(p.1.jobs[id - 1].changed, ["*"]);
         // the owner's change since is to another file, which `*` would fit
         p.put("project/b", "mine");
-        p.1.undo().unwrap();
+        p.1.undo_all().unwrap();
         assert_eq!((p.text("project/b"), p.text("project/*")), ("mine".into(), "".into()));
     }
 
@@ -1090,7 +1189,7 @@ mod tests {
         assert_eq!(p.1.jobs[id - 1].elsewhere.kept.len(), 1);
         p.put("plain/c", "changed");
         p.end(id);
-        assert!(p.1.undo().unwrap().starts_with("undid #1: outside the project, "));
+        assert!(p.1.undo_all().unwrap().starts_with("undid #1: outside the project, "));
         assert_eq!(p.text("plain/c"), "c");
 
         // the next turn has it from the start; a helper's changes are those of the turn it helps
@@ -1100,6 +1199,9 @@ mod tests {
         p.1.jobs[helper - 1].asked_by = Some((id, p.0.join("answer")));
         p.1.jobs[helper - 1].elsewhere = Places::default();
         p.put("plain/c", "by the helper");
+        let named = p.0.join("plain/c").to_string_lossy().into_owned();
+        p.1.tx.send(Event::Note(helper, Note::Touched(named))).unwrap();
+        p.1.pump();
         p.end(helper);
         assert!(!p.1.jobs[helper - 1].can_be_undone());
         p.end(id);

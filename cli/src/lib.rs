@@ -552,7 +552,12 @@ pub struct Job {
     pub before: Option<String>,
     pub after: Option<String>,
     pub changed: Vec<String>,
+    /// Those of `changed` that the turn did not say it edited: a command it ran wrote them, or the owner did while it
+    /// worked. Only `/undo all` takes them back.
+    pub unreported: Vec<String>,
     pub undone: bool,
+    /// What `/undo` left as it was, when it took back only what the turn said it edited.
+    pub left: Vec<String>,
     /// The places outside the project that the turn was let into; at its end, those it changed (`outside`).
     elsewhere: outside::Places,
     /// The servers of `/mcp` this turn was given, by name.
@@ -1030,6 +1035,8 @@ pub struct Session {
     snapshot_store: Box<dyn snapshot::SnapshotStore>,
     /// Why /undo is off here, when it is.
     pub no_undo: Option<String>,
+    /// The turn that the last `/undo` took back in part, and how many jobs there were then.
+    part_undone: Option<(usize, usize)>,
     /// Whether the session opened in the owner's home folder (or above it), where no one project is meant.
     pub at_home: bool,
     /// Codex's own folder ($CODEX_HOME, else ~/.codex), whose AGENTS.md Codex reads into every turn.
@@ -2131,6 +2138,7 @@ impl Session {
             branch,
             snapshot_store,
             no_undo,
+            part_undone: None,
             at_home,
             codex_home,
             home: home.clone(),
@@ -3977,77 +3985,148 @@ impl Session {
         }
     }
 
-    /// `/undo`: the files the latest agent turn in this folder changed go back to how they were before it (each
+    /// The files a turn said it edited, by full path: as it named them, and what that is where it named a link.
+    fn reported(&self, id: usize) -> HashSet<PathBuf> {
+        let remote = self.is_remote().then(|| self.runner().target().root_str());
+        let touched = self.jobs[id - 1].touched.iter().flat_map(|file| {
+            // an agent elsewhere names the project's folder there
+            let here = remote.as_ref().and_then(|root| Path::new(file).strip_prefix(root).ok());
+            let path = self.repo.join(here.unwrap_or(Path::new(file)));
+            [outside::entry(&path), resolved(&path)]
+        });
+        touched.collect()
+    }
+
+    /// `/undo`: the files the latest agent turn in this folder said it edited go back to how they were before it (each
     /// /undo goes one turn further back). Any of them edited since that turn, anywhere in it, makes it refuse,
-    /// leaving everything as is.
+    /// leaving everything as is. Other files that changed meanwhile stay and are named: what a command wrote and what
+    /// the owner saved while the turn ran look the same from here, and the owner's work is never taken back unasked.
+    /// ceiling: a file that the turn and the owner both edited while it ran goes back whole.
     pub fn undo(&mut self) -> Result<String, String> {
+        self.take_back(outside::Part::Reported)
+    }
+
+    /// `/undo all`: every file that changed while the turn ran. Right after an `/undo` that left some, those.
+    pub fn undo_all(&mut self) -> Result<String, String> {
+        self.take_back(outside::Part::All)
+    }
+
+    fn take_back(&mut self, mut part: outside::Part) -> Result<String, String> {
+        use outside::Part;
         let target = self.is_remote().then(|| self.runner().target().clone());
-        let job = self
+        let mut job = self
             .jobs
             .iter()
             .rev()
             .find(|j| j.execution_target == target && j.can_be_undone());
+        // Right after an `/undo` that left some, with no turn at work here since, `all` means the rest of that turn.
+        if part == Part::All
+            && let Some((id, jobs)) = self.part_undone
+            && self.jobs[id - 1].execution_target == target
+            && !self.jobs[jobs..]
+                .iter()
+                .any(|j| j.execution_target == target && j.before.is_some())
+        {
+            (job, part) = (Some(&self.jobs[id - 1]), Part::Rest);
+        }
         if let (None, Some(why)) = (job, &self.no_undo) {
             return Err(format!("/undo is off here: {why}"));
         }
         self.idle("/undo")?;
         let job = job.ok_or("nothing to undo: no agent turn has changed files here yet")?;
         let id = job.id;
-        let (patch, index) = (job.dir.join("undo.patch"), job.dir.join("index"));
+        // the rest has patches of its own: they are how what is taken back can be had again
+        let name = if part == Part::Rest { "undo-rest" } else { "undo" };
+        let (patch, index) = (job.dir.join(format!("{name}.patch")), job.dir.join("index"));
+        let files = part.of(&job.changed, &job.unreported);
         let here = match (&job.before, &job.after) {
-            (Some(before), Some(after)) if !job.changed.is_empty() => Some(outside::Change {
+            (Some(before), Some(after)) if !files.is_empty() => Some(outside::Change {
                 store: self.snapshot_store.as_ref(),
                 index: &index,
                 patch: &patch,
                 before,
                 after,
-                changed: &job.changed,
+                changed: files.clone(),
             }),
             _ => None,
         };
+        let places: Vec<(&outside::Elsewhere, PathBuf)> = job
+            .elsewhere
+            .kept()
+            .iter()
+            .enumerate()
+            .filter(|(_, place)| place.has(part))
+            .map(|(n, place)| (place, job.dir.join(format!("{name}-{n}.patch"))))
+            .collect();
         // everything is looked at before anything is put back: all of it goes, or none
         here.as_ref().map_or(Ok(()), |c| c.check(id))?;
-        let patches: Vec<PathBuf> = (0..job.elsewhere.kept().len())
-            .map(|n| job.dir.join(format!("undo-{n}.patch")))
-            .collect();
-        for (place, patch) in job.elsewhere.kept().iter().zip(&patches) {
-            place.check(id, patch)?;
+        for (place, patch) in &places {
+            place.check(id, patch, part)?;
         }
         here.as_ref().map_or(Ok(()), |c| c.take_back())?;
-        let failed: Vec<String> = job
-            .elsewhere
-            .kept()
-            .iter()
-            .zip(&patches)
-            .filter_map(|(p, f)| p.take_back(f).err())
-            .collect();
-        let retained: Vec<_> = job
-            .elsewhere
-            .kept()
-            .iter()
-            .filter_map(|p| p.retained_folder())
-            .collect();
-        let mut away = job.outside();
+        let (mut failed, mut stayed) = (Vec::new(), Vec::new());
+        for (place, patch) in &places {
+            if let Err(why) = place.take_back(patch, part) {
+                failed.push(why);
+                stayed.extend(place.names(part));
+            }
+        }
+        let retained: Vec<_> = places.iter().filter_map(|(p, _)| p.retained_folder()).collect();
+        let mut away: Vec<String> = places.iter().flat_map(|(p, _)| p.names(part)).collect();
         away.retain(|path| !retained.contains(path));
         let mut said = Vec::new();
         if here.is_some() {
-            said.push(format!("{} back as before", job.changed.join(", ")));
+            said.push(format!("{} back as before", files.join(", ")));
         }
         if !away.is_empty() && failed.is_empty() {
             said.push(format!("outside the project, {} back as before", away.join(", ")));
         }
         said.extend(retained.into_iter().map(|path| format!("kept nonempty folder {path}")));
-        self.jobs[id - 1].undone = true;
-        turn_patch::update_flags(&self.jobs[id - 1].dir, Some(true), None, None);
-        match failed.is_empty() {
-            true => Ok(format!("undid #{id}: {}", said.join("; "))),
+        let nothing = here.is_none() && places.is_empty();
+        let rest: Vec<String> = job.unreported.iter().cloned().chain(job.outside_unreported()).collect();
+        if part == Part::Rest {
+            // what the `/undo` before this one could not put back is still there
+            stayed.extend(job.left.iter().filter(|f| !rest.contains(f)).cloned());
+        }
+        let left = if part == Part::Reported { rest } else { Vec::new() };
+        // `/undo all` may take back the owner's own work with the rest, so it says where that is kept
+        if part != Part::Reported {
+            let inside = (here.is_some() && !job.unreported.is_empty()).then_some(&patch);
+            let outside = places.iter().filter(|(p, _)| p.has(Part::Rest)).map(|(_, f)| f);
+            let kept: Vec<String> = inside
+                .into_iter()
+                .chain(outside)
+                .map(|f| f.display().to_string())
+                .collect();
+            if !kept.is_empty() {
+                said.push(format!("what they held is kept in {}", kept.join(", ")));
+            }
+        }
+        let job = &mut self.jobs[id - 1];
+        job.undone = true;
+        turn_patch::update_flags(&job.dir, Some(true), None, None);
+        job.left = left.iter().cloned().chain(stayed).collect();
+        self.part_undone = (!left.is_empty()).then_some((id, self.jobs.len()));
+        if !failed.is_empty() {
             // what was put back stays so: a second try would find it changed
-            false => Err(format!(
+            return Err(format!(
                 "undid #{id} only in part: {}not put back: {}",
                 said.iter().map(|s| format!("{s}; ")).collect::<String>(),
                 failed.join("; ")
-            )),
+            ));
         }
+        let kept = (!left.is_empty()).then(|| {
+            format!(
+                "left as they are, because #{id} did not say it edited them (a command it ran did, or you did \
+                 meanwhile): {}. /undo all takes those back too",
+                left.join(", ")
+            )
+        });
+        Ok(match (nothing, kept) {
+            (true, Some(kept)) => format!("nothing of #{id} went back; {kept}, and /undo goes one turn further back"),
+            (_, Some(kept)) => format!("undid #{id}: {}; {kept}", said.join("; ")),
+            (_, None) => format!("undid #{id}: {}", said.join("; ")),
+        })
     }
 
     fn new_job(&mut self, kind: Kind, title: &str) -> Result<usize, String> {
@@ -4117,7 +4196,9 @@ impl Session {
             before: None,
             after: None,
             changed: Vec::new(),
+            unreported: Vec::new(),
             undone: false,
+            left: Vec::new(),
             elsewhere: Default::default(),
             servers: Vec::new(),
             billed: None,
@@ -6295,7 +6376,9 @@ impl Session {
                     } else {
                         None
                     };
+                    let reported = self.reported(id);
                     let job = &mut self.jobs[id - 1];
+                    job.unreported = outside::unreported(&self.repo, &changed, &reported);
                     job.changed = changed;
                     job.after = Some(after);
                     if let Some(note) = protected_note {

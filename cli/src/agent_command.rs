@@ -753,8 +753,12 @@ impl Session {
                 let ask_codex = edits && !strict && self.mode == Mode::Ask && !self.jobs[id - 1].planning;
                 self.jobs[id - 1].codex_asks = ask_codex && !judged;
                 let sandbox = if strict { "read-only" } else { sandbox };
-                let mut thread = serde_json::json!({"cwd": cwd, "sandbox": sandbox,
-                                                    "approvalPolicy": if auto || ask_codex { "on-request" } else { "never" }});
+                let mut thread = serde_json::json!({});
+                if resume.is_some() {
+                    thread["cwd"] = cwd.to_string_lossy().into();
+                }
+                thread["sandbox"] = sandbox.into();
+                thread["approvalPolicy"] = if auto || ask_codex { "on-request" } else { "never" }.into();
                 if auto {
                     thread["approvalsReviewer"] = "auto_review".into();
                 } else if ask_codex || judged {
@@ -820,6 +824,9 @@ impl Session {
                         thread["excludeTurns"] = true.into(); // the answer leaves out the conversation so far
                         "thread/resume"
                     }
+                    // No `cwd`: whether Codex trusts a project is the owner's to say, in Codex. The thread works in the
+                    // folder its process was started in (`current_dir` below), and a warm process is only used again
+                    // for the folder it has.
                     None => "thread/start",
                 };
                 let thread_req = serde_json::json!({"id": 2, "method": method, "params": thread});

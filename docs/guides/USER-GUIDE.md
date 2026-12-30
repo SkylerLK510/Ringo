@@ -90,6 +90,12 @@ When a turn changes files, its last line says which ones, for example `changed a
 Type `/undo` to put those files back as they were before that turn. Each `/undo` goes one turn further back. If you
 edited any of those files yourself since then, Ringo leaves everything as it is and says so.
 
+`/undo` takes back the files the agent said it edited. Other files may change while a turn runs: a command the agent
+ran wrote them, or you saved them yourself. Ringo cannot tell those two apart, so `/undo` leaves them, names them, and
+the turn's last line lists them with `/undo all`. Type `/undo all` to take back everything that changed during the turn,
+your own saves included; Ringo then says where it kept what those files held. If you and the agent both changed the
+same file during a turn, `/undo` puts the whole file back.
+
 `/undo` works in any folder. In a git project Ringo keeps each turn's before and after with git; anywhere else,
 such as a class folder, it keeps them in a store of its own, and your folder is left as it is. A few places are left
 out: your whole home folder; a folder with a git project inside it (start Ringo in that project instead, where
@@ -313,10 +319,10 @@ conversation, and neither is told what the other does, so their turns read less.
 time, and your next message to a busy agent goes into its turn. The top line says `separate` while it is on.
 `/together` puts them back in one conversation. Esc stops the latest turn; `/kill N` stops a given one.
 
-`/undo` still takes back one turn at a time. When two agents worked here at once, a turn's undo leaves out any file
-the other agent also changed, and every file when the other ran a command (Ringo cannot tell what a command
-changed); the turn's log says which. So one agent's work is never taken back with the other's.
-Using two agents at once also uses both plans at once: `/usage` shows how much each has left.
+`/undo` (or `/undo all`) still takes back one turn at a time. When two agents worked here at once, a turn's undo
+leaves out any file the other agent also changed, and every file when the other ran a command (Ringo cannot tell what
+a command changed); the turn's log says which. So one agent's work is never taken back with the other's. Using two
+agents at once also uses both plans at once: `/usage` shows how much each has left.
 
 ## Compare agents
 
