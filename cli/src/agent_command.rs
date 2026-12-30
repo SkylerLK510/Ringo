@@ -733,7 +733,7 @@ impl Session {
                         "tools.experimental_request_user_input.enabled=false"
                     },
                 ]);
-                if let Some(effort) = self.tier.effort() {
+                if let Some(effort) = self.effort_for(agent.spec().adapter) {
                     cmd.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
                 }
                 // Ringo manages compaction via its own ground-truth handoff + adaptive/idle policy: raise Codex's
@@ -742,7 +742,8 @@ impl Session {
                 // Codex clamps 1_000_000 to 90% of the model window (e.g. 450k on 500k), keeping a mid-turn safety backstop.
                 // A window the owner chose with /compaction is Codex's limit instead, at nine tenths of it: past Ringo's
                 // between-turn start at four fifths, so Codex compacts only a turn that outgrows the window mid-way.
-                if self.context_mode != context_policy::Mode::Off && !self.codex_sets("model_auto_compact_token_limit")
+                if self.context_mode != context_policy::Mode::Off
+                    && !self.codex_sets(agent, "model_auto_compact_token_limit")
                 {
                     let limit = self.compaction_window.map_or(1_000_000, |w| w - w.div_ceil(10));
                     cmd.args(["-c", &format!("model_auto_compact_token_limit={limit}")]);
@@ -780,7 +781,7 @@ impl Session {
                 // Kept by the thread once it is given; given on resuming too, for a thread started without it.
                 // Parity with Claude: Ringo's `rules.md` and active `/env use` workspace context go into Codex's
                 // cached `developerInstructions` unless the user set custom `developer_instructions` in config.toml.
-                let codex_can_set_dev = own.is_some() || !self.codex_sets("developer_instructions");
+                let codex_can_set_dev = own.is_some() || !self.codex_sets(agent, "developer_instructions");
                 let rules_for_codex = if codex_can_set_dev {
                     match fs::read(self.rules_path()) {
                         Ok(bytes) => Some(bytes).filter(|b| !b.trim_ascii().is_empty()),
@@ -794,7 +795,7 @@ impl Session {
                     None
                 };
                 let ws_for_codex = ws_in_prefix.then_some(ws_ctx).flatten();
-                let told = self.codex_told_to_use_ringo().then_some(CODEX_IN_RINGO);
+                let told = self.codex_told_to_use_ringo(agent).then_some(CODEX_IN_RINGO);
                 let dev_hint = match (told, cli_hint) {
                     (Some(t), Some(h)) => Some(format!("{t}\n\n{h}")),
                     (Some(t), None) => Some(t.to_string()),
@@ -851,7 +852,7 @@ impl Session {
                 // tier sends the owner's own (config.toml), else the model's default (models_cache.json), once the
                 // thread's model is known (`Parser::with_effort_default`), else none, and says so in the job's log.
                 let mut params = serde_json::json!({"input": content});
-                if let Some(effort) = self.tier.effort() {
+                if let Some(effort) = self.effort_for(agent.spec().adapter) {
                     params["effort"] = effort.into();
                 }
                 turn = Some(serde_json::json!({"id": 3, "method": "turn/start", "params": params}));
@@ -888,7 +889,7 @@ impl Session {
                 // limit and choose instead. Where that cannot be done faithfully, the turn goes without the hooks.
                 let mut owner_settings = None;
                 if wants_hooks && !full_env_turn {
-                    match compaction_hooks::owner_claude_settings(&self.claude_settings(cwd)) {
+                    match compaction_hooks::owner_claude_settings(&self.claude_settings(agent, cwd)) {
                         Ok(kept) => owner_settings = Some(kept),
                         Err(why) => {
                             self.jobs[id - 1].push_log(format!("Ringo's hooks are left out of this turn: {why}"));
@@ -1018,7 +1019,7 @@ impl Session {
                                                           "attribution": {"commit": "", "pr": ""}});
                     if let Some(kept) = owner_settings {
                         compaction_hooks::merge_settings(&mut settings, kept);
-                        settings["enabledPlugins"] = self.no_plugins(cwd);
+                        settings["enabledPlugins"] = self.no_plugins(agent, cwd);
                     }
                     if !is_remote
                         && (full_env_turn || lean_hooked)
@@ -1037,7 +1038,7 @@ impl Session {
                     }
                     if lean_asks {
                         settings["disableAllHooks"] = true.into();
-                        settings["enabledPlugins"] = self.no_plugins(cwd);
+                        settings["enabledPlugins"] = self.no_plugins(agent, cwd);
                     } else if full_env_turn {
                         // Without a terminal Claude Code starts the servers of a project's .mcp.json and asks nobody. Those
                         // start only with the owner's yes (`/mcp on`), and Ringo gives them to the turn itself.
@@ -1054,7 +1055,8 @@ impl Session {
                     }
                     cmd.arg("--settings").arg(settings.to_string());
                 } else if lean_asks {
-                    let settings = serde_json::json!({"disableAllHooks": true, "enabledPlugins": self.no_plugins(cwd)});
+                    let settings =
+                        serde_json::json!({"disableAllHooks": true, "enabledPlugins": self.no_plugins(agent, cwd)});
                     cmd.arg("--settings").arg(settings.to_string());
                 }
                 // The means to ask another agent here in the middle of the turn (`serve_asks`): tools served by
@@ -1188,7 +1190,7 @@ impl Session {
                 if let Some(tools) = &own_tools {
                     cmd.arg("--tools").arg(tools.join(",")); // an empty list is Claude Code's "" for no tools
                 }
-                if let Some(effort) = self.tier.effort() {
+                if let Some(effort) = self.effort_for(agent.spec().adapter) {
                     cmd.args(["--effort", effort]);
                 }
                 // Ringo manages compaction via its own ground-truth handoff + adaptive/idle policy rather than
@@ -1443,7 +1445,11 @@ impl Session {
                 }
                 // agy's default model has low, medium and high only: given xhigh, every turn failed at once (agy
                 // 1.4.12, gemini-3.8-flash; still true on 1.5.8). ceiling: a model of agy's that has xhigh still gets high.
-                if let Some(effort) = self.tier.effort_for(Adapter::Agy) {
+                // A model of the owner's choosing has its effort in its name (gemini-helium-high), and agy refuses another
+                // beside it (agy 1.5.27: "conflicts with --effort").
+                if let Some(model) = chosen_model {
+                    cmd.args(["--model", model]);
+                } else if let Some(effort) = self.effort_for(Adapter::Agy) {
                     cmd.args(["--effort", effort]);
                 }
                 if let Some(conversation) = resume {
@@ -1537,6 +1543,7 @@ impl Session {
             }
         }
         agent_env(&mut cmd);
+        spec.use_account(&mut cmd);
         // for the servers alone, and named in their entries: but the agent's own commands can read them too. An ACP agent
         // is sent them in the protocol, so it needs none of them itself.
         if spec.adapter != Adapter::Acp {
@@ -1579,9 +1586,9 @@ impl Session {
 
     /// The owner's plugins, each turned off for one turn. A turn with an MCP server cannot have `--safe-mode`, and
     /// without it every plugin's agents are described in each request: 1.8 KB for one plugin with three of them.
-    fn no_plugins(&self, cwd: &Path) -> serde_json::Value {
+    fn no_plugins(&self, agent: Agent, cwd: &Path) -> serde_json::Value {
         let mut off = serde_json::Map::new();
-        for path in self.claude_settings(cwd) {
+        for path in self.claude_settings(agent, cwd) {
             let config = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
             let config: serde_json::Value = config.unwrap_or_default();
             let names = config.get("enabledPlugins").and_then(|p| p.as_object());
@@ -1596,9 +1603,12 @@ impl Session {
     }
 
     /// The settings files Claude Code reads for a turn in this folder, the owner's first.
-    fn claude_settings(&self, cwd: &Path) -> [PathBuf; 3] {
-        let user = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
+    fn claude_settings(&self, agent: Agent, cwd: &Path) -> [PathBuf; 3] {
+        let user = agent
+            .spec()
+            .account
+            .clone()
+            .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
             .unwrap_or_else(|| self.home.join(".claude"));
         [
             user.join("settings.json"),
@@ -1624,31 +1634,33 @@ impl Session {
         let filled = |v: Option<&serde_json::Value>| {
             v.is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
         };
-        self.claude_settings(request.cwd).iter().find_map(|path| {
-            let why = match std::fs::read(path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-                Err(_) => "cannot be read and may hold rules",
-                Ok(bytes) => {
-                    let config = serde_json::from_slice::<serde_json::Value>(&bytes);
-                    match config.ok().filter(|c| c.is_object()) {
-                        None => "is not valid JSON and may hold rules",
-                        Some(config) => {
-                            let rules = config.get("permissions");
-                            let rule = |kind: &str| filled(rules.and_then(|r| r.get(kind)));
-                            let odd = rules.is_some_and(|r| !r.is_object() && !r.is_null());
-                            if odd || rule("ask") || rule("deny") {
-                                "has permission rules"
-                            } else if hooked && filled(config.get("hooks")) {
-                                "has hooks"
-                            } else {
-                                return None;
+        self.claude_settings(request.agent, request.cwd)
+            .iter()
+            .find_map(|path| {
+                let why = match std::fs::read(path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                    Err(_) => "cannot be read and may hold rules",
+                    Ok(bytes) => {
+                        let config = serde_json::from_slice::<serde_json::Value>(&bytes);
+                        match config.ok().filter(|c| c.is_object()) {
+                            None => "is not valid JSON and may hold rules",
+                            Some(config) => {
+                                let rules = config.get("permissions");
+                                let rule = |kind: &str| filled(rules.and_then(|r| r.get(kind)));
+                                let odd = rules.is_some_and(|r| !r.is_object() && !r.is_null());
+                                if odd || rule("ask") || rule("deny") {
+                                    "has permission rules"
+                                } else if hooked && filled(config.get("hooks")) {
+                                    "has hooks"
+                                } else {
+                                    return None;
+                                }
                             }
                         }
                     }
-                }
-            };
-            Some(format!("{} {why}, which it would not follow", path.display()))
-        })
+                };
+                Some(format!("{} {why}, which it would not follow", path.display()))
+            })
     }
 
     /// What starts Ringo's own file tool for one turn (`ringo do --mcp`), or nothing when it is off. It may do what the

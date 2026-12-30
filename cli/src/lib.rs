@@ -1155,6 +1155,9 @@ pub struct Session {
     pub mode: Mode,
     /// How hard they think (see `Tier`).
     pub tier: Tier,
+    /// The effort the owner picked by the provider's own name (`low` to `max`, and Codex's `ultra` and `persistent`), in place of the
+    /// tier's.
+    pub effort: Option<&'static str>,
     /// Harness-level web/internet access toggle (`/connect web yes|no`), overriding underlying model configs.
     pub web_access: bool,
     /// Connector keywords paused by `/connect pause NAME` so Ringo withholds them from agent turns.
@@ -2195,6 +2198,7 @@ impl Session {
             usage_synced: HashSet::new(),
             mode: Mode::Ask,
             tier: Tier::Standard,
+            effort: None,
             web_access: true,
             paused_connectors: Vec::new(),
             workspace: None,
@@ -3761,13 +3765,24 @@ impl Session {
         lines.join("\n")
     }
 
+    /// The effort a turn of an agent of `adapter` is asked for, in a word that adapter knows.
+    fn effort_for(&self, adapter: Adapter) -> Option<&'static str> {
+        adapter.protocol().map_effort(self.effort.or(self.tier.effort()))
+    }
+
     /// The agents `agent`'s turn may ask (`peers`): the others set up that work in this folder and are installed. Not one
     /// that bills a key: only the owner starts a turn that costs money.
     fn askable(&self, agent: Agent) -> Vec<Agent> {
         self.peers
             .iter()
             .copied()
-            .filter(|a| *a != agent && a.spec().read && self.installed(*a) && !billing::bills_key(&self.root, *a))
+            .filter(|a| {
+                *a != agent
+                    && !agent.apart_from(*a)
+                    && a.spec().read
+                    && self.installed(*a)
+                    && !billing::bills_key(&self.root, *a)
+            })
             .collect()
     }
 
@@ -3919,8 +3934,8 @@ impl Session {
     /// ceiling: the settings are scanned for the key, not parsed; such an owner's turns still follow the file.
     /// Whether the owner's own Codex config.toml sets `key` (theirs wins over a setting of Ringo's).
     /// ceiling: a key under a profile counts as set too.
-    fn codex_sets(&self, key: &str) -> bool {
-        fs::read(self.codex_home.join("config.toml")).is_ok_and(|b| {
+    fn codex_sets(&self, agent: Agent, key: &str) -> bool {
+        fs::read(self.codex_home_of(agent).join("config.toml")).is_ok_and(|b| {
             String::from_utf8_lossy(&b).lines().any(|l| {
                 l.trim_start()
                     .strip_prefix(key)
@@ -3945,9 +3960,14 @@ impl Session {
         }
     }
 
-    fn codex_told_to_use_ringo(&self) -> bool {
-        let read =
-            |name: &str| fs::read(self.codex_home.join(name)).map(|b| String::from_utf8_lossy(&b).to_lowercase());
+    /// Codex's folder for the account `agent` is on.
+    fn codex_home_of(&self, agent: Agent) -> &Path {
+        agent.spec().account.as_deref().unwrap_or(&self.codex_home)
+    }
+
+    fn codex_told_to_use_ringo(&self, agent: Agent) -> bool {
+        let home = self.codex_home_of(agent);
+        let read = |name: &str| fs::read(home.join(name)).map(|b| String::from_utf8_lossy(&b).to_lowercase());
         let own =
             read("config.toml").is_ok_and(|t| t.lines().any(|l| l.trim_start().starts_with("developer_instructions")));
         !own && ["AGENTS.override.md", "AGENTS.md"]
@@ -4896,7 +4916,8 @@ impl Session {
         // (falling back to the user message only if Codex has user-defined `developer_instructions` and no specialist).
         let ws_in_prefix = ws_ctx.is_some()
             && (spec.adapter == Adapter::Claude
-                || (spec.adapter == Adapter::Codex && (own.is_some() || !self.codex_sets("developer_instructions"))));
+                || (spec.adapter == Adapter::Codex
+                    && (own.is_some() || !self.codex_sets(agent, "developer_instructions"))));
         if !ws_in_prefix && let Some(ctx) = &ws_ctx {
             sent.push_str(ctx);
         }
@@ -5019,7 +5040,7 @@ impl Session {
             .as_ref()
             .is_some_and(|t| t["params"].get("effort").is_none())
             .then(|| {
-                let (home, chosen) = (self.codex_home.clone(), chosen_model.clone());
+                let (home, chosen) = (self.codex_home_of(agent).to_path_buf(), chosen_model.clone());
                 move |model: Option<&str>| limits::codex_default_effort(&home, model.or(chosen.as_deref()))
             });
         let mut parser = Parser::new(style).billing_key(key.as_ref().map(billing::Key::claude_source));
@@ -9432,6 +9453,13 @@ fn register_custom(file: &serde_json::Value) -> Vec<String> {
 /// `CLAUDE_CONFIG_DIR=` in its command when the owner set one, else the vendor CLI's usual folder. None for agents
 /// whose credentials Ringo cannot see (agy, local models, other programs).
 pub fn credential_home(spec: &Spec) -> Option<(&'static str, String)> {
+    if let Some(folder) = &spec.account {
+        let vendor = match spec.adapter {
+            Adapter::Codex => "OpenAI",
+            _ => "Anthropic",
+        };
+        return Some((vendor, folder.display().to_string()));
+    }
     let words = std::iter::once(spec.program.as_str()).chain(spec.args.iter().map(String::as_str));
     for word in words.clone() {
         if let Some(dir) = word.strip_prefix("CODEX_HOME=") {
@@ -9462,18 +9490,19 @@ pub fn credential_home(spec: &Spec) -> Option<(&'static str, String)> {
 }
 
 /// Why `candidate` would pool vendor accounts with one of `others`: two agents of one vendor signing in from
-/// different account folders. Ringo runs each vendor on one account of the owner's, so such an agent is refused.
+/// different account folders. Ringo never spreads work over accounts, so such an agent is refused, unless it says it is
+/// an account of its own (`Spec::account`), which the owner alone chooses and which Ringo gives no work by itself.
 pub fn pooling_conflict<'a>(candidate: &Spec, others: impl IntoIterator<Item = &'a Spec>) -> Option<String> {
-    let (vendor, home) = credential_home(candidate)?;
+    let (vendor, home) = credential_home(candidate).filter(|_| candidate.account.is_none())?;
     others
         .into_iter()
-        .filter(|o| o.name != candidate.name)
+        .filter(|o| o.name != candidate.name && o.account.is_none())
         .find_map(|other| {
             let (other_vendor, other_home) = credential_home(other)?;
             (other_vendor == vendor && other_home != home).then(|| {
                 format!(
-                    "{} signs in to {vendor} from {home}, but {} uses {other_home}: Ringo runs each vendor on one \
-                 account of yours and does not pool accounts",
+                    "{} signs in to {vendor} from {home}, but {} uses {other_home}: Ringo does not pool accounts. An \
+                 account you choose yourself is added in Ringo's window",
                     candidate.name, other.name
                 )
             })
@@ -9499,6 +9528,38 @@ pub fn add_custom_agent(root: &Path, entry: serde_json::Value) -> Result<Agent, 
         write_agents_file(root, &file)
     })?;
     Agent::register(spec)
+}
+
+/// Adds another account of the owner's for `of` (Claude or Codex), called `name`: an agent on the same program with a
+/// folder of its own to sign in from. It is not signed in yet, and only the owner chooses it (`Spec::account`).
+pub fn add_account(root: &Path, of: Agent, name: &str) -> Result<Agent, String> {
+    let base = of.spec();
+    if base.custom || base.adapter.account_variable().is_none() {
+        return Err(format!("{} takes no other account", base.name));
+    }
+    if !registry::valid_name(name) {
+        return Err(format!("`{name}` cannot be a name: use letters, digits, - _ or ."));
+    }
+    if Agent::from_name(name).is_some() {
+        return Err(format!("Ringo already has an agent called {name}"));
+    }
+    let folder = std::path::absolute(root.join("accounts").join(name)).map_err(|e| e.to_string())?;
+    let mut make = fs::DirBuilder::new();
+    make.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+    make.create(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let entry = serde_json::json!({
+        "name": name,
+        "company": format!("{} (another account of yours)", base.company),
+        "adapter": base.adapter.protocol().id(),
+        "program": base.program,
+        "install": base.install,
+        "login": base.login,
+        "read": true,
+        "account": folder,
+    });
+    add_custom_agent(root, entry)
 }
 
 /// Takes the owner's entry `name` out of `root`/agents.json, out of the agents set up there, and out of this
@@ -9596,7 +9657,7 @@ pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
     let Some(args) = adapter.protocol().sign_in_status_args() else {
         return SignIn::Unknown;
     };
-    let (ok, text) = match sign_in_status(program, args) {
+    let (ok, text) = match sign_in_status(agent, program, args) {
         Ok(said) => said,
         Err(why) => return SignIn::No(why),
     };
@@ -9641,15 +9702,23 @@ pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
 /// What `claude auth status` says, without the API keys of Ringo's own environment.
 pub(crate) fn claude_status(program: &Path) -> Result<serde_json::Value, String> {
     let args = Adapter::Claude.protocol().sign_in_status_args();
-    let (_, text) = sign_in_status(program, args.ok_or("it has no status command")?)?;
+    let claude = Agent::from_name("claude").ok_or("no claude agent")?;
+    let (_, text) = sign_in_status(claude, program, args.ok_or("it has no status command")?)?;
     serde_json::from_str(&text).map_err(|_| "its status was not understood".into())
 }
 
 /// Runs an agent's own status command: whether it went well, and all it said.
-fn sign_in_status(program: &Path, args: &[&str]) -> Result<(bool, String), String> {
+fn sign_in_status(agent: Agent, program: &Path, args: &[&str]) -> Result<(bool, String), String> {
+    output_of(agent, program, args, Duration::from_secs(3))
+        .map_err(|_| "status probe timed out or failed; retry /task capabilities".into())
+}
+
+/// What a command of the agent's own program printed, and whether it went well. It is stopped after `limit`.
+fn output_of(agent: Agent, program: &Path, args: &[&str], limit: Duration) -> Result<(bool, String), String> {
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null());
     agent_env(&mut cmd);
+    agent.spec().use_account(&mut cmd);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     {
@@ -9657,18 +9726,18 @@ fn sign_in_status(program: &Path, args: &[&str]) -> Result<(bool, String), Strin
         cmd.process_group(0);
     }
     let Ok(child) = cmd.spawn() else {
-        return Err("its status command did not run".into());
+        return Err("it did not run".into());
     };
     let pid = child.id();
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
         let _ = tx.send(child.wait_with_output());
     });
-    let out = match rx.recv_timeout(Duration::from_secs(3)) {
+    let out = match rx.recv_timeout(limit) {
         Ok(Ok(out)) => out,
         _ => {
             stop_group(pid, Duration::from_millis(100), false);
-            return Err("status probe timed out or failed; retry /task capabilities".into());
+            return Err("it did not answer in time".into());
         }
     };
     let text = format!(
@@ -9774,6 +9843,7 @@ pub fn plan(agent: Agent, program: &Path) -> Result<Plan, String> {
     match agent.spec().adapter {
         Adapter::Claude => {
             let mut cmd = Command::new(program);
+            agent.spec().use_account(&mut cmd);
             cmd.args([
                 "-p",
                 "--input-format",
@@ -9806,6 +9876,7 @@ pub fn plan(agent: Agent, program: &Path) -> Result<Plan, String> {
         }
         Adapter::Codex => {
             let mut cmd = Command::new(program);
+            agent.spec().use_account(&mut cmd);
             cmd.args([
                 "app-server",
                 "-c",
@@ -10088,12 +10159,14 @@ pub struct Model {
     pub name: String,
     pub what: String,
     pub default: bool,
+    /// The efforts it takes, by the provider's own names; empty when the provider lists none.
+    pub efforts: Vec<String>,
 }
 
-/// Whether an agent's turns can be given a model (`Session::models`): Claude Code and Codex take one; agy and a
-/// plain agent choose their own.
+/// Whether an agent's turns can be given a model (`Session::models`): Claude Code, Codex and agy take one; a plain
+/// agent and one that speaks ACP choose their own.
 pub fn takes_model(agent: Agent) -> bool {
-    matches!(agent.spec().adapter, Adapter::Claude | Adapter::Codex)
+    matches!(agent.spec().adapter, Adapter::Claude | Adapter::Codex | Adapter::Agy)
 }
 
 /// A model's name as it can go to an agent's program: one word of letters, digits and `. _ - : / [ ]`.
@@ -10105,12 +10178,21 @@ pub fn valid_model(name: &str) -> bool {
 }
 
 /// The models an agent's plan offers, asked of the agent with no model call. Codex's app-server lists them
-/// (`model/list`, about 0.3 s); Claude Code has no such list, so its models are named by alias or full name.
+/// (`model/list`, about 0.3 s), agy has a command for it (`agy models`); Claude Code has no such list, so its models are
+/// named by alias or full name.
 pub fn models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
+    if agent.spec().adapter == Adapter::Agy {
+        let (ok, text) = output_of(agent, program, &["models"], Duration::from_secs(15))?;
+        return match ok {
+            true => Ok(agy_models(&text)),
+            false => Err(parse::short(text.trim(), 120)),
+        };
+    }
     if agent.spec().adapter != Adapter::Codex {
         return Err("has no list of its models to read".into());
     }
     let mut cmd = Command::new(program);
+    agent.spec().use_account(&mut cmd);
     cmd.args([
         "app-server",
         "-c",
@@ -10147,7 +10229,28 @@ pub fn codex_models(r: &serde_json::Value) -> Vec<Model> {
                 name: m["model"].as_str().or(m["id"].as_str())?.to_string(),
                 what: m["description"].as_str().unwrap_or("").to_string(),
                 default: m["isDefault"] == true,
+                efforts: m["supportedReasoningEfforts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| Some(e["reasoningEffort"].as_str()?.to_string()))
+                    .collect(),
             })
+        })
+        .collect()
+}
+
+/// What `agy models` prints (agy 1.5.27): a line of its own, then a name, a tab and what it is called, for each.
+pub fn agy_models(text: &str) -> Vec<Model> {
+    text.lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(name, what)| (name.trim(), what.trim()))
+        .filter(|(name, _)| valid_model(name))
+        .map(|(name, what)| Model {
+            name: name.into(),
+            what: what.into(),
+            default: false,
+            efforts: Vec::new(), // its name says it
         })
         .collect()
 }
@@ -13395,6 +13498,125 @@ sleep 10 & wait $!"#;
         let turns = s.lane(agent, 21);
         let (rich, _) = s.fresh_record(agent, &turns, record_cap(100_000, Some(13_000)));
         assert!(count(&rich) == 1 && rich.contains("r18-LAST-PARAGRAPH"), "{rich}");
+    }
+
+    #[test]
+    fn a_second_account_is_the_owners_to_choose_and_gets_no_work_by_itself() {
+        let root = std::env::temp_dir().join(format!("ringo-account-{}", std::process::id()));
+        let (claude, codex) = (Agent::from_name("claude").unwrap(), Agent::from_name("codex").unwrap());
+        let name = format!("claude-work-{}", std::process::id());
+        let work = add_account(&root, claude, &name).unwrap();
+        let folder = work.spec().account.clone().unwrap();
+        assert!(folder.is_dir() && folder.starts_with(std::path::absolute(&root).unwrap()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&folder).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        assert_eq!(
+            credential_home(work.spec()),
+            Some(("Anthropic", folder.display().to_string()))
+        );
+        assert!(
+            read_agents_file(&root)["agents"].is_null(),
+            "it is not among the agents set up"
+        );
+        // no other agent asks it, it asks none, and it is not where work goes when a limit runs out
+        let mut s = record_session();
+        s.peers = vec![claude, codex, work];
+        for agent in s.peers.clone() {
+            let there = std::env::current_exe().expect("a program that exists");
+            s.programs.insert(agent, there);
+        }
+        assert_eq!(s.askable(claude), [codex]);
+        assert!(!s.askable(claude).contains(&work) && !s.askable(codex).contains(&work));
+        assert!(s.askable(work).is_empty());
+        for (limited, others) in [(claude, [work, codex]), (codex, [work, claude])] {
+            let next = receipt_routing::next_best_after_limit(&[], &others, limited, &[], None);
+            assert_eq!(next.map(|n| n.0), Some(others[1]));
+        }
+        assert!(receipt_routing::next_best_after_limit(&[], &[claude, codex], work, &[], None).is_none());
+        // an account that does not say what it is stays refused, and so does another name or program
+        let hidden =
+            serde_json::json!({"name": "hidden", "program": "env", "args": ["CLAUDE_CONFIG_DIR=/x", "claude"]});
+        assert!(
+            add_custom_agent(&root, hidden)
+                .unwrap_err()
+                .contains("does not pool accounts")
+        );
+        assert!(add_account(&root, claude, &name).is_err() && add_account(&root, claude, "a b").is_err());
+        assert!(add_account(&root, Agent::from_name("agy").unwrap(), "agy-work").is_err());
+        assert!(add_account(&root, work, "third").is_err());
+        assert!(remove_custom_agent(&root, &name).unwrap() && folder.is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_turn_signs_in_to_its_agents_account_and_agy_runs_the_chosen_model() {
+        let entry = serde_json::json!({"name": "turn-work", "adapter": "claude", "program": "claude", "read": true,
+                                       "account": "/accounts/turn-work"});
+        let work = Agent::register(Spec::from_json(&entry, true).unwrap()).unwrap();
+        let agy = Agent::from_name("agy").unwrap();
+        for (agent, model) in [(work, None), (agy, Some("gemini-helium-high")), (agy, None)] {
+            let mut s = record_session();
+            s.tier = Tier::Deep;
+            let id = s.new_job(Kind::Agent { agent, write: false }, "fix bug").unwrap();
+            let (cwd, dir) = (s.repo.clone(), s.dir.clone());
+            let prepared = s
+                .prepare_agent_command(agent_command::CommandRequest {
+                    agent,
+                    id,
+                    write: false,
+                    edits: true,
+                    connectors: false,
+                    prompt: "fix bug",
+                    cwd: &cwd,
+                    dir: &dir,
+                    resume: None,
+                    chosen_model: model,
+                    sent: "fix bug".into(),
+                    content: serde_json::json!("fix bug"),
+                    own: None,
+                    own_model: None,
+                    own_tools: None,
+                    ws_ctx: None,
+                    ws_in_prefix: false,
+                    raw_owner_turn: true,
+                    servers: &[],
+                    key: None,
+                })
+                .unwrap();
+            let account = prepared.cmd.get_envs().find(|(k, _)| *k == "CLAUDE_CONFIG_DIR");
+            let args: Vec<_> = prepared.cmd.get_args().map(|a| a.to_string_lossy()).collect();
+            let has = |word: &str| args.iter().any(|a| a == word);
+            assert_eq!(
+                account.is_some_and(|(_, v)| v == Some("/accounts/turn-work".as_ref())),
+                agent == work
+            );
+            if agent == agy {
+                assert_eq!(
+                    (has("--model"), has("gemini-helium-high")),
+                    (model.is_some(), model.is_some())
+                );
+                assert_eq!(has("--effort"), model.is_none(), "agy refuses both");
+            }
+            s.effort = Some("ultra"); // the provider's own word goes before the tier's, in one that each of them knows
+            let asked = [Adapter::Codex, Adapter::Claude, Adapter::Agy].map(|a| s.effort_for(a).unwrap());
+            assert_eq!(asked, ["ultra", "max", "high"]);
+            s.effort = None;
+            assert_eq!(s.effort_for(Adapter::Claude), Some("xhigh"));
+        }
+    }
+
+    #[test]
+    fn agys_models_are_read_from_its_list() {
+        let said = "Fetching available models...\ngemini-helium-high\tGemini Helium (High)\n--bad\tNo\n";
+        let models = agy_models(said);
+        assert_eq!(models.len(), 1);
+        assert_eq!(
+            (&*models[0].name, &*models[0].what),
+            ("gemini-helium-high", "Gemini Helium (High)")
+        );
     }
 
     #[test]

@@ -180,7 +180,8 @@ Each agent runs on its own default model until you choose another, from those yo
 Ringo remembers your choice, and each turn's first line names the model at work (` claude  #3 · claude-opus-5-5`).
 If your plan does not include a model, the turn says so when it starts, and Ringo says which choice it came from.
 `/ask`, `/review`, `/design` and `/research` run on the backend, which takes a model too: `/backend claude@opus`. So
-one model can write the code and another can review it. agy chooses its own model.
+one model can write the code and another can review it. agy takes a model from its own list (`agy models`), and the effort is part
+of that name (`/model agy gemini-helium-high`).
 
 ## Bring an agent of your own
 

@@ -22,6 +22,14 @@ fn ask(prompt: &str) -> Option<String> {
     }
 }
 
+/// The agent's own sign-in, for the account it is on.
+fn login(agent: Agent, program: &std::path::Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(&agent.spec().login);
+    agent.spec().use_account(&mut cmd);
+    cmd
+}
+
 fn yes(prompt: &str) -> bool {
     ask(prompt).is_some_and(|a| a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes"))
 }
@@ -51,7 +59,7 @@ fn connect(agent: Agent, t: &Theme) -> bool {
                 if yes(&format!(
                     "  Open {name} now to sign in (sign in in the browser, then exit {name} to come back)? [y/n] "
                 )) {
-                    let _ = Command::new(program).args(&agent.spec().login).status(); // its own sign-in, if it has one
+                    let _ = login(agent, program).status(); // its own sign-in, if it has one
                 }
                 return true;
             }
@@ -64,7 +72,7 @@ fn connect(agent: Agent, t: &Theme) -> bool {
                     "  Starting `{name} {}`: finish signing in, then you come back here.",
                     agent.spec().login.join(" ")
                 );
-                let _ = Command::new(program).args(&agent.spec().login).status();
+                let _ = login(agent, program).status();
             }
             SignIn::No(why) => {
                 println!(
@@ -350,7 +358,7 @@ pub fn run() -> Result<Option<Vec<Agent>>, String> {
                         );
                     } else {
                         println!("  Starting `{target} {}`...", agent.spec().login.join(" "));
-                        let _ = Command::new(&program).args(&agent.spec().login).status();
+                        let _ = login(agent, &program).status();
                         connect(agent, &t);
                     }
                 } else {

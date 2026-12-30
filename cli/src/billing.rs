@@ -158,6 +158,9 @@ fn today() -> String {
 /// The account an agent's turns would bill: its own, or that of the agent a specialist is made from.
 fn account_of(agent: Agent) -> Option<&'static str> {
     let spec = agent.spec();
+    if spec.account.is_some() {
+        return None; // an account of its own is signed in to, and a key chosen for the other one never goes there
+    }
     let account = match spec.adapter {
         Adapter::Claude => ACCOUNTS[0],
         Adapter::Codex => ACCOUNTS[1],

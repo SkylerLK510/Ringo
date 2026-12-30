@@ -265,6 +265,13 @@ impl AdapterProtocol for ClaudeAdapter {
         Adapter::Claude
     }
 
+    fn map_effort(&self, effort: Option<&'static str>) -> Option<&'static str> {
+        match effort {
+            Some("ultra" | "persistent") => Some("max"), // Codex's own words
+            other => other,
+        }
+    }
+
     fn id(&self) -> &'static str {
         "claude"
     }
@@ -386,7 +393,7 @@ impl AdapterProtocol for AgyAdapter {
 
     fn map_effort(&self, effort: Option<&'static str>) -> Option<&'static str> {
         match effort {
-            Some("xhigh") => Some("high"),
+            Some("xhigh" | "max" | "ultra" | "persistent") => Some("high"),
             other => other,
         }
     }
@@ -588,6 +595,15 @@ impl Adapter {
             Adapter::Local => &LOCAL_ADAPTER,
             Adapter::Plain => &PLAIN_ADAPTER,
             Adapter::Acp => &ACP_ADAPTER,
+        }
+    }
+
+    /// The variable that tells the adapter's program which folder its sign-in is in.
+    pub fn account_variable(self) -> Option<&'static str> {
+        match self {
+            Adapter::Claude => Some("CLAUDE_CONFIG_DIR"),
+            Adapter::Codex => Some("CODEX_HOME"),
+            _ => None,
         }
     }
 
