@@ -7207,3 +7207,88 @@ fn unavailable_turn_patch_reports_error_instead_of_empty_diff() {
     );
     assert!(!summary.contains("changed nothing"), "{summary}");
 }
+
+#[test]
+fn turn_patch_covers_unchanged_failed_partial_apply_outside_git_and_trace() {
+    let r = repo("turn-patch-edges");
+    let noop = fake(
+        &root(),
+        "codex-turn-patch-noop",
+        &codex_script("", &codex_done("no edits", (10, 4, 2))),
+    );
+    let mut s = session(&r, agent("codex"), &noop);
+    let unchanged = s.launch_agent(agent("codex"), false, "just look").unwrap();
+    assert_eq!(wait(&mut s, unchanged), Status::Done);
+    let unchanged_dir = s.job(unchanged).unwrap().dir.clone();
+    let rec = ringo_cli::turn_patch::load_record(&unchanged_dir).unwrap();
+    assert_eq!(rec.capture, "git");
+    assert_eq!(rec.status, "done");
+    let empty_sha = ringo_cli::turn_patch::sha256_hex(b"");
+    assert_eq!(rec.patch_sha256.as_deref(), Some(empty_sha.as_str()));
+    assert_eq!(s.diff(unchanged).unwrap(), "");
+    assert!(s.diff_summary(unchanged).unwrap().contains("changed nothing"));
+    assert_eq!(
+        s.trace.turns.last().and_then(|t| t.patch_sha256.as_deref()),
+        Some(empty_sha.as_str())
+    );
+
+    // Failed in-folder turn that ran a command and wrote a partial edit before exiting non-zero.
+    let failing = fake(
+        &root(),
+        "codex-turn-patch-fail",
+        &codex_script(
+            r#"echo partial > partial.txt
+echo '{"method":"item/completed","params":{"threadId":"t-1","item":{"type":"commandExecution","command":"echo partial","exitCode":0,"aggregatedOutput":""}}}'
+exit 1"#,
+            "",
+        ),
+    );
+    s.programs.insert(agent("codex"), failing);
+    let failed = s.launch_agent(agent("codex"), false, "crash mid edit").unwrap();
+    assert!(matches!(wait(&mut s, failed), Status::Failed(_)));
+    let failed_dir = s.job(failed).unwrap().dir.clone();
+    let failed_rec = ringo_cli::turn_patch::load_record(&failed_dir).unwrap();
+    assert_eq!(failed_rec.status, "failed");
+    assert_eq!(failed_rec.capture, "git");
+    assert!(s.diff(failed).unwrap().contains("partial.txt"));
+    assert_eq!(
+        s.trace.turns.last().and_then(|t| t.patch_sha256.as_deref()),
+        failed_rec.patch_sha256.as_deref()
+    );
+    s.undo().unwrap();
+
+    // Copy partial apply keeps applied=false; full apply flips applied=true; drop keeps summary clean.
+    let codex = fake(&root(), "codex-turn-patch-copy", &codex_ok());
+    s.programs.insert(agent("codex"), codex.clone());
+    let copy = s.launch_agent(agent("codex"), true, "multi-file copy").unwrap();
+    assert_eq!(wait(&mut s, copy), Status::Done);
+    let copy_dir = s.job(copy).unwrap().dir.clone();
+    s.apply_selection(copy, &["made.txt".into()], false).unwrap();
+    assert!(!ringo_cli::turn_patch::load_record(&copy_dir).unwrap().applied);
+    s.apply_selection(copy, &[], false).unwrap();
+    assert!(ringo_cli::turn_patch::load_record(&copy_dir).unwrap().applied);
+    s.drop_worktree_with_force(copy, false).unwrap();
+    let dropped_rec = ringo_cli::turn_patch::load_record(&copy_dir).unwrap();
+    assert!(dropped_rec.applied && dropped_rec.dropped);
+    let dropped_summary = s.diff_summary(copy).unwrap();
+    assert!(dropped_summary.contains("applied"), "{dropped_summary}");
+    assert!(dropped_summary.contains("copy dropped"), "{dropped_summary}");
+    assert!(!dropped_summary.contains("not undoable"), "{dropped_summary}");
+
+    // Outside-git folder still captures change.patch and turn.json via Ringo's bare undo store.
+    let plain = root().join("turn-patch-outside-git");
+    let _ = fs::remove_dir_all(&plain);
+    fs::create_dir_all(&plain).unwrap();
+    fs::write(plain.join("seed.txt"), "seed\n").unwrap();
+    let mut outside = session(&plain, agent("codex"), &codex);
+    assert!(!outside.git);
+    let out_job = outside.launch_agent(agent("codex"), false, "edit outside git").unwrap();
+    assert_eq!(wait(&mut outside, out_job), Status::Done);
+    let out_dir = outside.job(out_job).unwrap().dir.clone();
+    let out_rec = ringo_cli::turn_patch::load_record(&out_dir).unwrap();
+    assert_eq!(out_rec.capture, "git");
+    assert!(out_rec.patch_sha256.is_some());
+    assert!(outside.diff(out_job).unwrap().contains("made.txt"));
+    assert!(outside.diff_file(out_job, "made.txt").unwrap().contains("made.txt"));
+    assert!(outside.diff_summary(out_job).unwrap().contains("made.txt"));
+}

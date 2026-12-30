@@ -435,4 +435,20 @@ mod tests {
         assert_eq!(load_patch(&dir).unwrap(), patch);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn list_session_sorts_numerically_and_skips_non_records() {
+        let dir = temp_dir("list-session");
+        for job_id in [10usize, 2, 1] {
+            let mut rec = sample_record("folder", "git");
+            rec.job = job_id;
+            save(&dir.join("jobs").join(job_id.to_string()), &rec, b"").unwrap();
+        }
+        fs::create_dir_all(dir.join("jobs").join("not-a-job")).unwrap();
+        fs::write(dir.join("jobs").join("not-a-job").join("turn.json"), b"not json").unwrap();
+        let listed = list_session(&dir);
+        let ids: Vec<usize> = listed.into_iter().map(|(_, r)| r.job).collect();
+        assert_eq!(ids, vec![1, 2, 10]);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
