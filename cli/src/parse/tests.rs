@@ -3040,7 +3040,7 @@ fn what_a_command_printed_is_told_only_when_asked_for_and_without_secrets() {
             let at = notes.iter().position(|n| matches!(n, Note::Printed(_)));
             assert_eq!(at.is_some(), asked);
             let Some(at) = at else { continue };
-            assert!(matches!(notes[at - 1], Note::Step(_)), "{notes:?}");
+            assert!(matches!(notes[at + 1], Note::Step(_)), "{notes:?}");
             let Note::Printed(text) = &notes[at] else {
                 unreachable!()
             };

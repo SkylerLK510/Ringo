@@ -263,7 +263,7 @@ pub(super) const NEW_FILE_PREVIEW: usize = 4;
 
 pub struct Parser {
     pub(crate) capture_commands: bool,
-    /// Tell each command in full with what it printed, after its step.
+    /// Tell each command in full with what it printed, before its step.
     pub(crate) show_output: bool,
     style: Style,
     line_number: usize,

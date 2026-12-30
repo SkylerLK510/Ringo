@@ -985,7 +985,7 @@ pub enum Said {
     Thought(String),
     /// A step it took (a tool call or a command) and what came of it.
     Step(String),
-    /// The command of the step before this and what it printed, for a shell that asked (`Session::show_output`).
+    /// The command of the step that follows and what it printed, for a shell that asked (`Session::show_output`).
     Printed(String),
     /// A line shown as it is: a plain agent's output, or Ringo's note about the job.
     Line(String),

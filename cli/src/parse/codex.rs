@@ -515,16 +515,16 @@ impl Parser {
                     notes.extend(looks);
                 } else {
                     let mark = if how.is_empty() { "" } else { FAILED };
-                    notes.push(Note::Step(format!(
-                        "{mark}$ {}{how}",
-                        short(bare_command(s(item, "command")), 300)
-                    )));
                     if self.show_output {
                         notes.push(printed(
                             bare_command(s(item, "command")),
                             s(item, "aggregatedOutput").to_string(),
                         ));
                     }
+                    notes.push(Note::Step(format!(
+                        "{mark}$ {}{how}",
+                        short(bare_command(s(item, "command")), 300)
+                    )));
                     notes.push(Note::Ran);
                     if self.capture_commands && how.is_empty() {
                         notes.push(Note::Command(crate::command_for_record(bare_command(s(item, "command")))));

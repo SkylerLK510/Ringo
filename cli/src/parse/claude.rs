@@ -318,12 +318,12 @@ impl Parser {
                         }
                         let shown = self.claude.shown_commands.remove(id);
                         let text = format!("{text}{}", outcome(&tool, block, ok));
+                        notes.extend(shown.map(|command| printed(&command, result_text(block))));
                         notes.push(match (ok, looked(&tool)) {
                             (true, Some(kind)) => Note::Looked { kind, text },
                             (true, None) => Note::Step(format!("{text}{rows}")),
                             (false, _) => Note::Step(format!("{FAILED}{text}")),
                         });
-                        notes.extend(shown.map(|command| printed(&command, result_text(block))));
                     }
                 }
             }
