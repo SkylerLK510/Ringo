@@ -10,6 +10,7 @@ mod background;
 pub mod base_prompt;
 pub mod billing;
 pub mod blackboard_lock;
+pub mod change_reader;
 mod command_outputs;
 pub mod compaction_hooks;
 pub mod context_policy;
@@ -71,6 +72,7 @@ pub mod worktree;
 #[cfg(test)]
 use snapshot::{fits_store, git_path_text, undo_store};
 use snapshot::{git, git_raw, run_git};
+mod wake;
 pub mod warm;
 pub mod workbench;
 pub mod workspace;
@@ -1033,7 +1035,7 @@ pub struct Session {
     /// The branch the project is on, read once when the session opens.
     pub branch: Option<String>,
     /// Polymorphic snapshot and `/undo` backend (git repo, bare undo store, or disabled).
-    snapshot_store: Box<dyn snapshot::SnapshotStore>,
+    snapshot_store: Arc<dyn snapshot::SnapshotStore>,
     /// Why /undo is off here, when it is.
     pub no_undo: Option<String>,
     /// The turn that the last `/undo` took back in part, and how many jobs there were then.
@@ -1206,7 +1208,7 @@ pub struct Session {
     /// For a turn Ringo takes again by itself: the names of the servers of `/mcp` that the first one had. Its words are
     /// not the owner's to the ledger, which has them already.
     pub retry_names: Option<String>,
-    tx: Sender<Event>,
+    tx: wake::EventSender,
     rx: Receiver<Event>,
     /// Holds the computer awake while a model call runs (`awake`); off in tests and with RINGO_KEEP_AWAKE=0.
     awake: Option<awake::KeepAwake<awake::System>>,
@@ -2099,13 +2101,14 @@ impl Session {
             .find(|d| fs::create_dir(d).is_ok())
             .ok_or(format!("cannot create a session folder in {}", parent.display()))?;
         private_dir(&dir)?;
-        let (tx, rx) = channel();
+        let (tx, rx) = wake::events();
         let programs = Agent::all()
             .into_iter()
             .map(|a| (a, PathBuf::from(&a.spec().program)))
             .collect();
         let always_ask = ask_rules(root);
-        let snapshot_store = snapshot::open_snapshot_store(root, &repo, &home, index);
+        let snapshot_store: Arc<dyn snapshot::SnapshotStore> =
+            snapshot::open_snapshot_store(root, &repo, &home, index).into();
         let no_undo = snapshot_store.disabled_reason().map(str::to_string);
         let at_home = !home.as_os_str().is_empty() && home.starts_with(&repo);
         let (context_mode, context_note) = context_policy::Mode::parse(std::env::var("RINGO_CONTEXT").ok().as_deref());
@@ -2496,7 +2499,7 @@ impl Session {
             self.warm.shutdown_all();
             if self.is_remote() {
                 let (store, is_git) = snapshot::open_remote_snapshot_store(self.runner(), &self.repo);
-                self.snapshot_store = store;
+                self.snapshot_store = store.into();
                 self.git = is_git;
                 if let Some(ws) = &self.workspace
                     && let Some(notice) = workspace::container_ownership_notice(ws)
@@ -2517,7 +2520,8 @@ impl Session {
                         if path.is_absolute() { path } else { self.repo.join(path) }
                     });
                 self.git = git_index.is_some();
-                self.snapshot_store = snapshot::open_snapshot_store(&self.root, &self.repo, &self.home, git_index);
+                self.snapshot_store =
+                    snapshot::open_snapshot_store(&self.root, &self.repo, &self.home, git_index).into();
             }
             self.no_undo = self.snapshot_store.disabled_reason().map(str::to_owned);
         }
@@ -2552,6 +2556,10 @@ impl Session {
     }
 
     pub fn installed(&self, agent: Agent) -> bool {
+        let spec = agent.spec();
+        if spec.custom && spec.adapter == Adapter::Local && !self.is_remote() {
+            return installed(&self.asker); // Ringo's own worker talks to its server: there is no program of its own
+        }
         let prog = self.program(agent);
         if self.is_remote() {
             self.runner().command_exists(&prog.to_string_lossy())
@@ -4093,8 +4101,11 @@ impl Session {
         }
         let job = &mut self.jobs[id - 1];
         job.undone = true;
-        turn_patch::update_flags(&job.dir, Some(true), None, None);
+        let marked = turn_patch::update_flags(&job.dir, Some(true), None, None);
         job.left = left.iter().cloned().chain(stayed).collect();
+        if let Err(e) = marked {
+            self.record_diagnostic("turn-patch", format!("#{id}: {e}"));
+        }
         self.part_undone = (!left.is_empty()).then_some((id, self.jobs.len()));
         if !failed.is_empty() {
             // what was put back stays so: a second try would find it changed
@@ -6871,6 +6882,23 @@ impl Session {
         }
     }
 
+    /// Has `wake` called when a job has something for `pump`, so a front end can sleep until then. It is called from
+    /// the jobs' own threads: it should only signal. An agent's question to another agent arrives as a file, so while
+    /// `wants_looking_at` a front end still calls `pump` now and then.
+    pub fn on_event(&self, wake: impl Fn() + Send + Sync + 'static) {
+        self.tx.on_event(Arc::new(wake));
+    }
+
+    /// Whether a running turn may leave something for `pump` that no event announces.
+    pub fn wants_looking_at(&self) -> bool {
+        self.jobs.iter().any(|j| j.running())
+    }
+
+    /// Reads this folder's changes apart from the session, from any thread.
+    pub fn change_reader(&self) -> change_reader::ChangeReader {
+        change_reader::ChangeReader::new(self.snapshot_store.clone(), self.dir.join("changes.index"))
+    }
+
     /// Folds pending events into the jobs; true when anything changed.
     /// Hold the computer awake while a backend process runs and the owner is not the one being waited on.
     fn keep_awake(&mut self) {
@@ -8499,7 +8527,7 @@ impl Session {
                     base,
                 ],
             )?;
-            state_file::replace(&turn_patch::patch_path(&job.dir), &patch).map_err(|e| e.to_string())?;
+            turn_patch::refresh_patch(&job.dir, &patch)?;
             return Ok(String::from_utf8_lossy(&patch).into_owned());
         }
         self.saved_patch(id)
@@ -8957,7 +8985,9 @@ impl Session {
             }
         }
         let fully = self.jobs[id - 1].is_fully_applied();
-        turn_patch::update_flags(&self.jobs[id - 1].dir, None, Some(fully), None);
+        if let Err(e) = turn_patch::update_flags(&self.jobs[id - 1].dir, None, Some(fully), None) {
+            self.record_diagnostic("turn-patch", format!("#{id}: {e}"));
+        }
         Ok(stat)
     }
 
@@ -9021,7 +9051,9 @@ impl Session {
         self.persist_copy_patch(id);
         git(&self.repo, &["worktree", "remove", "--force", &wt.to_string_lossy()])?;
         self.jobs[id - 1].worktree = None;
-        turn_patch::update_flags(&self.jobs[id - 1].dir, None, None, Some(true));
+        if let Err(e) = turn_patch::update_flags(&self.jobs[id - 1].dir, None, None, Some(true)) {
+            self.record_diagnostic("turn-patch", format!("#{id}: {e}"));
+        }
         Ok(())
     }
 

@@ -19,7 +19,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Metadata-only analytics event stream stored alongside `usage.jsonl` in Ringo's state root.
-pub const ANALYTICS_FILE: &str = "analytics.jsonl";
+pub const ANALYTICS_FILE: &str = "gui-events.jsonl";
 /// Five-hour rolling quota block duration (matches Anthropic/OpenAI plan windows).
 pub const BILLING_BLOCK_SECS: u64 = 5 * 3600;
 
@@ -35,7 +35,7 @@ pub enum Granularity {
 }
 
 impl Granularity {
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn from_name(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "hour" | "hourly" => Some(Self::Hourly),
             "day" | "daily" => Some(Self::Daily),
@@ -421,7 +421,7 @@ pub struct AnalyticsReport {
     pub custom_event_counts: BTreeMap<String, u64>,
 }
 
-/// Metadata-only analytics event persisted in `<state_root>/analytics.jsonl`.
+/// Metadata-only analytics event persisted in `<state_root>/gui-events.jsonl`.
 /// Strictly excludes raw prompts, replies, file contents, or secrets.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AnalyticsEvent {
@@ -448,7 +448,7 @@ pub fn emit(root: &Path, mut event: AnalyticsEvent) -> Result<(), String> {
     if event.at == 0 {
         event.at = limits::unix_now();
     }
-    // Bound tag sizes so analytics.jsonl stays lean and metadata-only.
+    // Bound tag sizes so the file stays lean and metadata-only.
     event.tags.retain(|k, v| {
         !k.is_empty()
             && k.len() <= 64
@@ -470,7 +470,7 @@ pub fn emit(root: &Path, mut event: AnalyticsEvent) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Reads custom analytics events from `<state_root>/analytics.jsonl` within an optional time window.
+/// Reads custom analytics events from `<state_root>/gui-events.jsonl` within an optional time window.
 pub fn read_events(root: &Path, since_unix: Option<u64>, until_unix: Option<u64>) -> Vec<AnalyticsEvent> {
     let path = root.join(ANALYTICS_FILE);
     let Ok(raw) = std::fs::read_to_string(&path) else {
@@ -584,17 +584,33 @@ pub fn build_report_from_rows(
         let job_str = row["job"].as_str().unwrap_or("");
         let project = resolve_project_for_job(job_str, session_projects);
         if let Some(filter_project) = &query.project
-            && !project.to_ascii_lowercase().contains(&filter_project.to_ascii_lowercase())
-            && !job_str.to_ascii_lowercase().contains(&filter_project.to_ascii_lowercase())
+            && !project
+                .to_ascii_lowercase()
+                .contains(&filter_project.to_ascii_lowercase())
+            && !job_str
+                .to_ascii_lowercase()
+                .contains(&filter_project.to_ascii_lowercase())
         {
             continue;
         }
 
         let unknown = row["unknown"].as_bool().unwrap_or(false);
         let input = if unknown { 0 } else { row["input"].as_u64().unwrap_or(0) };
-        let cache_read = if unknown { 0 } else { row["cache_read"].as_u64().unwrap_or(0) };
-        let cache_write = if unknown { 0 } else { row["cache_write"].as_u64().unwrap_or(0) };
-        let output = if unknown { 0 } else { row["output"].as_u64().unwrap_or(0) };
+        let cache_read = if unknown {
+            0
+        } else {
+            row["cache_read"].as_u64().unwrap_or(0)
+        };
+        let cache_write = if unknown {
+            0
+        } else {
+            row["cache_write"].as_u64().unwrap_or(0)
+        };
+        let output = if unknown {
+            0
+        } else {
+            row["output"].as_u64().unwrap_or(0)
+        };
         let total = input + cache_read + cache_write + output;
         let calls = row["calls"].as_u64().unwrap_or(0);
         let uncounted = row["uncounted_calls"].as_u64().unwrap_or(0);
@@ -899,31 +915,43 @@ pub fn build_report_from_rows(
             }
         })
         .collect();
-    by_model.sort_by(|a, b| b.totals.total_tokens.cmp(&a.totals.total_tokens).then_with(|| a.model.cmp(&b.model)));
+    by_model.sort_by(|a, b| {
+        b.totals
+            .total_tokens
+            .cmp(&a.totals.total_tokens)
+            .then_with(|| a.model.cmp(&b.model))
+    });
 
     // Finalize per-agent
     let mut by_agent: Vec<AgentBreakdown> = agent_map
         .into_iter()
-        .map(|(agent, (mut t, mut ttfts, plan_turns, api_turns, unknown_billing_turns))| {
-            t.estimated_api_cost_usd = round6(t.estimated_api_cost_usd);
-            t.estimated_cache_savings_usd = round6(t.estimated_cache_savings_usd);
-            let cache_hit_ratio = t.cache_hit_ratio();
-            let ttft_samples = ttfts.len();
-            let (ttft_p50_ms, ttft_p95_ms, _) = percentiles(&mut ttfts);
-            AgentBreakdown {
-                agent,
-                totals: t,
-                cache_hit_ratio,
-                ttft_p50_ms,
-                ttft_p95_ms,
-                ttft_samples,
-                plan_turns,
-                api_turns,
-                unknown_billing_turns,
-            }
-        })
+        .map(
+            |(agent, (mut t, mut ttfts, plan_turns, api_turns, unknown_billing_turns))| {
+                t.estimated_api_cost_usd = round6(t.estimated_api_cost_usd);
+                t.estimated_cache_savings_usd = round6(t.estimated_cache_savings_usd);
+                let cache_hit_ratio = t.cache_hit_ratio();
+                let ttft_samples = ttfts.len();
+                let (ttft_p50_ms, ttft_p95_ms, _) = percentiles(&mut ttfts);
+                AgentBreakdown {
+                    agent,
+                    totals: t,
+                    cache_hit_ratio,
+                    ttft_p50_ms,
+                    ttft_p95_ms,
+                    ttft_samples,
+                    plan_turns,
+                    api_turns,
+                    unknown_billing_turns,
+                }
+            },
+        )
         .collect();
-    by_agent.sort_by(|a, b| b.totals.total_tokens.cmp(&a.totals.total_tokens).then_with(|| a.agent.cmp(&b.agent)));
+    by_agent.sort_by(|a, b| {
+        b.totals
+            .total_tokens
+            .cmp(&a.totals.total_tokens)
+            .then_with(|| a.agent.cmp(&b.agent))
+    });
 
     // Finalize per-project
     let mut by_project: Vec<ProjectBreakdown> = project_map
@@ -941,7 +969,12 @@ pub fn build_report_from_rows(
             }
         })
         .collect();
-    by_project.sort_by(|a, b| b.totals.total_tokens.cmp(&a.totals.total_tokens).then_with(|| a.project.cmp(&b.project)));
+    by_project.sort_by(|a, b| {
+        b.totals
+            .total_tokens
+            .cmp(&a.totals.total_tokens)
+            .then_with(|| a.project.cmp(&b.project))
+    });
 
     // Finalize heatmap
     let max_day_tokens = day_map.values().map(|v| v.1).max().unwrap_or(0);
@@ -1000,7 +1033,9 @@ pub fn build_report_from_rows(
         .collect();
 
     let reuse_multiplier = if totals.cache_write_tokens > 0 {
-        Some(round2(totals.cache_read_tokens as f64 / totals.cache_write_tokens as f64))
+        Some(round2(
+            totals.cache_read_tokens as f64 / totals.cache_write_tokens as f64,
+        ))
     } else {
         None
     };
@@ -1067,7 +1102,7 @@ pub fn build_report_from_rows(
 /// Maps each session directory under `<state_root>` to its `folder` path from `resume.json`.
 pub(crate) fn map_session_dirs_to_projects(root: &Path) -> BTreeMap<PathBuf, String> {
     let mut map = BTreeMap::new();
-    let Ok(entries) = std::fs::read_dir(root) else {
+    let Ok(entries) = std::fs::read_dir(crate::session_index::sessions_dir(root)) else {
         return map;
     };
     for entry in entries.flatten() {
@@ -1235,9 +1270,7 @@ pub fn format_summary(report: &AnalyticsReport) -> String {
     if !report.by_agent.is_empty() {
         lines.push("  Agents:".into());
         for a in &report.by_agent {
-            let ahit = a
-                .cache_hit_ratio
-                .map_or("n/a".into(), |r| format!("{:.1}%", r * 100.0));
+            let ahit = a.cache_hit_ratio.map_or("n/a".into(), |r| format!("{:.1}%", r * 100.0));
             lines.push(format!(
                 "    {:<10} {:>6} turns  {:>12} tok  cache {:>5}  ${:.4}",
                 a.agent, a.totals.turns, a.totals.total_tokens, ahit, a.totals.estimated_api_cost_usd

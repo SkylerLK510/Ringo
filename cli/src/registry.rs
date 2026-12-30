@@ -244,6 +244,9 @@ impl Spec {
                 "{name}: an ACP agent takes no {{prompt}} in \"args\": Ringo sends the prompt over its input"
             ));
         }
+        if adapter == Adapter::Local {
+            crate::local_agent::check_own_args(&args).map_err(|e| format!("{name}: {e}"))?;
+        }
         let os = if cfg!(windows) { "windows" } else { "unix" };
         let installer = v
             .get("installer")
@@ -392,6 +395,30 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_model_of_the_owners_says_where_it_answers_and_nothing_else() {
+        let entry =
+            |args: &[&str]| serde_json::json!({"name": "my-model", "adapter": "local", "read": true, "args": args});
+        let good = [
+            "--url",
+            "http://127.0.0.1:1234/v1/chat/completions",
+            "--window",
+            "65536",
+            "--model",
+            "qwen",
+        ];
+        assert_eq!(Spec::from_json(&entry(&good), true).unwrap().args, good);
+        for bad in [
+            &["--mode", "auto"][..],
+            &["--url", "http://example.com/v1"],
+            &["--window", "12"],
+            &["--model"],
+            &["--model", "--mode"],
+        ] {
+            assert!(Spec::from_json(&entry(bad), true).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn an_acp_entry_with_a_prompt_in_its_arguments_is_refused_with_the_reason() {

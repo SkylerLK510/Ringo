@@ -145,6 +145,27 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 }
 
+/// Checks the `args` of a local model the owner added: where it answers, its window and its name. The rest of the
+/// worker's options are the shell's to set for each turn.
+pub(crate) fn check_own_args(args: &[String]) -> Result<(), String> {
+    let mut rest = args.iter();
+    while let Some(flag) = rest.next() {
+        if flag == "--allow-commands" {
+            continue;
+        }
+        let value = rest.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        match flag.as_str() {
+            "--url" => drop(LocalEndpoint::parse(value)?),
+            "--window" if value.parse::<u64>().is_ok_and(|n| n >= 1024) => {}
+            "--window" => return Err("--window must be 1024 tokens or more".into()),
+            "--model" if !value.trim().is_empty() && !value.starts_with('-') => {}
+            "--model" => return Err("--model needs a model name".into()),
+            _ => return Err(format!("a local model takes --url, --window and --model, not {flag}")),
+        }
+    }
+    Ok(())
+}
+
 fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
     let mut session_dir: Option<PathBuf> = None;
     let mut cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));

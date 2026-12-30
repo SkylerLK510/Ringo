@@ -889,7 +889,7 @@ fn run_analytics_cli(args: &[OsString]) -> ExitCode {
             }
             other if !other.starts_with('-') => {
                 view = other.to_ascii_lowercase();
-                if let Some(g) = Granularity::from_str(&view) {
+                if let Some(g) = Granularity::from_name(&view) {
                     query.granularity = g;
                 }
             }

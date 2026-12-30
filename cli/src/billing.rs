@@ -686,7 +686,11 @@ pub fn snapshot(root: &Path) -> Result<BillingSnapshot, String> {
                     remaining_today: Some(remaining),
                     utilization_pct,
                     open_unknown_turns: open,
-                    day: if entry.day.is_empty() { day.clone() } else { entry.day.clone() },
+                    day: if entry.day.is_empty() {
+                        day.clone()
+                    } else {
+                        entry.day.clone()
+                    },
                     limit_reached: spent >= limit,
                     error,
                 });

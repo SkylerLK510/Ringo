@@ -188,11 +188,36 @@ pub fn snapshot(root: &Path, repo: &Path, paused_mcp: &[String], external_mcp: &
         workspaces,
     };
 
-    // Hash deterministic state (with generated_at = 0 and revision = "") for zero-poll diffing.
-    let canonical = serde_json::to_vec(&snap).unwrap_or_default();
-    snap.revision = trace::sha256_hex(&canonical);
+    snap.revision = revision(&snap);
     snap.generated_at = now;
     snap
+}
+
+/// The hash of what a snapshot says, without the clock readings in it: two snapshots of one state share it.
+fn revision(snap: &ControlPlaneSnapshot) -> String {
+    let mut value = serde_json::to_value(snap).unwrap_or_default();
+    drop_clock_readings(&mut value);
+    trace::sha256_hex(value.to_string().as_bytes())
+}
+
+fn drop_clock_readings(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for key in [
+                "revision",
+                "generated_at",
+                "resets_in_secs",
+                "next_repo_due_in_secs",
+                "projected_exhaustion_secs",
+                "projected_exhaustion_unix",
+            ] {
+                map.remove(key);
+            }
+            map.values_mut().for_each(drop_clock_readings);
+        }
+        Value::Array(items) => items.iter_mut().for_each(drop_clock_readings),
+        _ => {}
+    }
 }
 
 /// Inspects git worktrees and branch/dirty status for `repo` (read-only, fast).
@@ -451,7 +476,10 @@ prunable gitdir file points to non-existent location
         std::fs::create_dir_all(&repo).unwrap();
 
         let s1 = snapshot(&state, &repo, &[], &[]);
-        let s2 = snapshot(&state, &repo, &[], &[]);
+        let mut s2 = snapshot(&state, &repo, &[], &[]);
+        s2.quota.generated_at += 60;
+        s2.sessions.generated_at += 60;
+        s2.revision = revision(&s2);
         assert_eq!(s1.revision.len(), 64);
         assert_eq!(s1.revision, s2.revision);
         assert!(!s1.git_hub.is_git_repo);

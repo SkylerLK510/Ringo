@@ -1465,8 +1465,10 @@ impl Session {
                     (true, _) => "ask",
                 };
                 cmd = Command::new(&self.asker);
+                cmd.arg("local-worker");
+                // The owner's own address, window and model come first, so nothing in them can change the mode below.
+                cmd.args(&agent.spec().args);
                 cmd.args([
-                    "local-worker",
                     "--dir",
                     &self.dir.to_string_lossy(),
                     "--cwd",

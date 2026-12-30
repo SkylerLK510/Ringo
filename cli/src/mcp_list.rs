@@ -1006,7 +1006,11 @@ pub fn snapshot(root: &Path, repo: &Path, paused: &[String], theirs: &[String]) 
                     }
                     None => {
                         pending_approval_count += 1;
-                        (false, "pending_approval", Some(digest[..8.min(digest.len())].to_string()))
+                        (
+                            false,
+                            "pending_approval",
+                            Some(digest[..8.min(digest.len())].to_string()),
+                        )
                     }
                 };
                 let (env_vars, missing_env_count) = env_statuses(&server.env);

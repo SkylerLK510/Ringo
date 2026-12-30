@@ -96,11 +96,29 @@ pub fn load_patch(dir: &Path) -> Result<Vec<u8>, String> {
     fs::read(patch_path(dir)).map_err(|e| format!("{}: {e}", patch_path(dir).display()))
 }
 
-/// Marks a saved record after undo, apply, or drop without rewriting the patch bytes.
-pub fn update_flags(dir: &Path, undone: Option<bool>, applied: Option<bool>, dropped: Option<bool>) {
-    let Some(mut record) = load_record(dir) else {
-        return;
-    };
+/// Replaces the patch of a copy that is still being worked on, and the hash in its record with it.
+pub fn refresh_patch(dir: &Path, patch: &[u8]) -> Result<(), String> {
+    match load_record(dir) {
+        Some(record) => save(dir, &record, patch),
+        None => state_file::replace(&patch_path(dir), patch).map_err(|e| e.to_string()),
+    }
+}
+
+/// Marks a saved record after undo, apply, or drop without rewriting the patch bytes. A turn without a record has
+/// nothing to mark.
+pub fn update_flags(
+    dir: &Path,
+    undone: Option<bool>,
+    applied: Option<bool>,
+    dropped: Option<bool>,
+) -> Result<(), String> {
+    let path = record_path(dir);
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    if !path.exists() {
+        return Ok(());
+    }
+    let _lock = state_file::lock(&path).map_err(failed)?;
+    let mut record = load_record(dir).ok_or_else(|| format!("{}: cannot be read", path.display()))?;
     if let Some(v) = undone {
         record.undone = v;
     }
@@ -110,9 +128,8 @@ pub fn update_flags(dir: &Path, undone: Option<bool>, applied: Option<bool>, dro
     if let Some(v) = dropped {
         record.dropped = v;
     }
-    if let Ok(body) = serde_json::to_vec_pretty(&record) {
-        let _ = state_file::replace(&record_path(dir), &body);
-    }
+    let body = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
+    state_file::replace(&path, &body).map_err(failed)
 }
 
 fn unescape_git_quoted(inner: &str) -> String {
@@ -428,7 +445,7 @@ mod tests {
         let dir = temp_dir("flags");
         let patch = b"diff --git a/a.txt b/a.txt\n+one\n";
         save(&dir, &sample_record("folder", "git"), patch).unwrap();
-        update_flags(&dir, Some(true), None, None);
+        update_flags(&dir, Some(true), None, None).unwrap();
         let loaded = load_record(&dir).unwrap();
         assert!(loaded.undone);
         assert_eq!(loaded.patch_sha256.as_deref(), Some(sha256_hex(patch).as_str()));
