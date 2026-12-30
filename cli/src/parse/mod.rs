@@ -27,6 +27,9 @@ use acp::AcpState;
 use agy::AgyState;
 use claude::ClaudeState;
 use codex::CodexState;
+use ringo_logs::Ran;
+use ringo_logs::show::{middle_cut, output_of};
+use ringo_safety::secrets::text_without_secrets;
 use serde_json::Value;
 
 pub(super) type DefaultEffort = dyn Fn(Option<&str>) -> Option<String> + Send;
@@ -260,6 +263,8 @@ pub(super) const NEW_FILE_PREVIEW: usize = 4;
 
 pub struct Parser {
     pub(crate) capture_commands: bool,
+    /// Tell each command in full with what it printed, after its step.
+    pub(crate) show_output: bool,
     style: Style,
     line_number: usize,
     pub(super) reply: String,
@@ -483,12 +488,33 @@ impl Parser {
 }
 
 /// What a tool call came to, for its line: an error's first line; how much a search or a read found.
-pub(super) fn outcome(tool: &str, result: &Value, ok: bool) -> String {
-    let text = match result.get("content") {
+fn result_text(result: &Value) -> String {
+    match result.get("content") {
         Some(Value::String(t)) => t.clone(),
         Some(Value::Array(parts)) => parts.iter().map(|p| s(p, "text")).collect::<Vec<_>>().join("\n"),
         _ => String::new(),
-    };
+    }
+}
+
+/// A command and what it printed, without what looks like a secret and cut in the middle when it is long.
+pub(super) fn printed(command: &str, output: String) -> Note {
+    const MOST: usize = 32_000;
+    let command = command.to_string();
+    let how = String::new();
+    let shown = text_without_secrets(&command);
+    let output = output_of(
+        &Ran { command, how, output },
+        crate::workbench::sight::home().as_deref(),
+    );
+    Note::Printed(
+        format!("$ {}\n{}", shown.trim(), middle_cut(&output, MOST))
+            .trim_end()
+            .to_string(),
+    )
+}
+
+pub(super) fn outcome(tool: &str, result: &Value, ok: bool) -> String {
+    let text = result_text(result);
     let text = text.replace("<tool_use_error>", "").replace("</tool_use_error>", "");
     let (first, n) = (text.trim().lines().next().unwrap_or(""), text.trim().lines().count());
     let lines = |what: &str| format!(" · {n} {what}{}", if n == 1 { "" } else { "s" });
@@ -771,6 +797,7 @@ impl Parser {
     pub fn new(style: Style) -> Parser {
         Parser {
             capture_commands: false,
+            show_output: false,
             style,
             line_number: 0,
             reply: String::new(),

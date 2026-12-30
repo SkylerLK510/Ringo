@@ -202,6 +202,8 @@ pub enum Note {
     /// A step the agent took (a tool call or a command) and, once known, what came of it. An edit's step carries its
     /// changed lines after the first line, each starting with `-` or `+` (see `preview`).
     Step(String),
+    /// What the step just told of printed, only when it was asked for (`Session::show_output`).
+    Printed(String),
     /// A step that only looked (read a file, searched, listed a folder) and went through: the shell counts these
     /// instead of giving each a line. `kind` is read, search or list; `text` is the step as a log line.
     Looked {

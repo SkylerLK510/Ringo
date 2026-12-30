@@ -2,7 +2,8 @@
 
 use super::{
     FAILED, NEW_FILE_PREVIEW, NULL, Note, Parser, Permission, Tokens, UNFINISHED, WORK, base_name, edit_rows,
-    edit_step, fmt_tokens, looked, mentions_lost_session, outcome, preview, s, short, u, work_notes, work_permission,
+    edit_step, fmt_tokens, looked, mentions_lost_session, outcome, preview, printed, result_text, s, short, u,
+    work_notes, work_permission,
 };
 use crate::limits::{self, Limit, LimitKind};
 use serde_json::Value;
@@ -11,6 +12,8 @@ use serde_json::Value;
 pub(super) struct ClaudeState {
     /// Only the main agent's Bash calls awaiting confirmation. An unanswered call is not a command it ran.
     pending_commands: std::collections::HashMap<String, String>,
+    /// By call, while it runs (`Parser::show_output`).
+    shown_commands: std::collections::HashMap<String, String>,
     /// Claude's tool calls waiting for their result (tool_use id, tool, how the call reads, an edit's changed lines).
     pub(super) calls: Vec<(String, String, String, String)>,
     /// Claude's usage per API message so far (message id, usage): each id counts once.
@@ -313,12 +316,14 @@ impl Parser {
                             notes.extend(did);
                             continue;
                         }
+                        let shown = self.claude.shown_commands.remove(id);
                         let text = format!("{text}{}", outcome(&tool, block, ok));
                         notes.push(match (ok, looked(&tool)) {
                             (true, Some(kind)) => Note::Looked { kind, text },
                             (true, None) => Note::Step(format!("{text}{rows}")),
                             (false, _) => Note::Step(format!("{FAILED}{text}")),
                         });
+                        notes.extend(shown.map(|command| printed(&command, result_text(block))));
                     }
                 }
             }
@@ -329,6 +334,7 @@ impl Parser {
                 self.claude.answered = true;
                 self.claude.seen.clear();
                 self.claude.pending_commands.clear();
+                self.claude.shown_commands.clear();
                 notes.extend(
                     self.claude
                         .calls
@@ -554,6 +560,10 @@ impl Parser {
         }
         if name == "Bash" {
             notes.push(Note::Ran);
+            if self.show_output && parent.is_none() {
+                let command = s(input, "command").to_string();
+                self.claude.shown_commands.insert(s(block, "id").to_string(), command);
+            }
             if self.capture_commands && parent.is_none() && !s(block, "id").is_empty() {
                 let command = crate::command_for_record(s(input, "command"));
                 if !command.is_empty() {

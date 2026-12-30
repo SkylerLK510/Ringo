@@ -3018,3 +3018,34 @@ fn a_turn_that_bills_a_key_fails_on_the_plan() {
     assert!(codex(KEY, &login("chatgpt")) && codex(None, &login("apiKey")));
     assert!(codex(KEY, r#"{"id":4,"error":{"code":-1,"message":"no"}}"#));
 }
+
+#[test]
+fn what_a_command_printed_is_told_only_when_asked_for_and_without_secrets() {
+    let secret = format!("ghp_{}", "a1B2".repeat(9));
+    let call = json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "b", "name": "Bash",
+        "input": {"command": "make list", "description": "List them"}}]}, "parent_tool_use_id": null});
+    let result = json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "b",
+        "content": format!("one\ntwo {secret}\n"), "is_error": false}]}, "parent_tool_use_id": null});
+    let codex = json!({"method": "item/completed", "params": {"item": {"type": "commandExecution",
+        "command": "make list", "aggregatedOutput": format!("one\ntwo {secret}\n"), "exitCode": 0,
+        "status": "completed"}}});
+    for (style, lines) in [
+        (Style::Claude, vec![call.to_string(), result.to_string()]),
+        (Style::Codex, vec![codex.to_string()]),
+    ] {
+        for asked in [false, true] {
+            let mut parser = Parser::new(style);
+            parser.show_output = asked;
+            let notes: Vec<Note> = lines.iter().flat_map(|l| parser.line(l)).collect();
+            let at = notes.iter().position(|n| matches!(n, Note::Printed(_)));
+            assert_eq!(at.is_some(), asked);
+            let Some(at) = at else { continue };
+            assert!(matches!(notes[at - 1], Note::Step(_)), "{notes:?}");
+            let Note::Printed(text) = &notes[at] else {
+                unreachable!()
+            };
+            assert!(text.starts_with("$ make list\none"), "{text}");
+            assert!(!text.contains(&secret), "{text}");
+        }
+    }
+}

@@ -2594,6 +2594,7 @@ impl App {
                             }
                         }
                     }
+                    Said::Printed(_) => {}
                     Said::Line(text) => {
                         for line in clean(&text).lines() {
                             self.out.push(Out::text(&format!("  {line}")));

@@ -850,7 +850,8 @@ impl Job {
             &said
         else {
             if !quiet {
-                self.fresh.push(said); // a piece of the reply: the log takes the whole reply when it comes
+                // a piece of the reply, whose log line is the whole reply; or output, which the raw log has
+                self.fresh.push(said);
             }
             return;
         };
@@ -984,6 +985,8 @@ pub enum Said {
     Thought(String),
     /// A step it took (a tool call or a command) and what came of it.
     Step(String),
+    /// The command of the step before this and what it printed, for a shell that asked (`Session::show_output`).
+    Printed(String),
     /// A line shown as it is: a plain agent's output, or Ringo's note about the job.
     Line(String),
     /// A step that only looked (see `Note::Looked`): the shell counts these; the log keeps each one.
@@ -1112,6 +1115,8 @@ pub struct Session {
     /// `RINGO_RECORD_OUTPUTS`: a fresh start of Claude or Codex also gets a file of what its own earlier commands printed
     /// (`command_outputs`). Off by default.
     pub record_outputs: bool,
+    /// Tell the shell what each command printed too (`Said::Printed`), with secrets left out. Off by default.
+    pub show_output: bool,
     /// Number of zero-token Ringo handoff compactions performed in this session.
     pub compactions: u32,
     /// Cumulative context tokens shed across Ringo handoff compactions in this session.
@@ -2171,6 +2176,7 @@ impl Session {
             edit_tx_guard: env_flag("RINGO_EDIT_TX_GUARD"),
             select_record: env_flag("RINGO_SELECT_RECORD"),
             record_outputs: env_flag("RINGO_RECORD_OUTPUTS"),
+            show_output: false,
             compactions: 0,
             context_saved: 0,
             verify_gate,
@@ -5018,6 +5024,7 @@ impl Session {
             });
         let mut parser = Parser::new(style).billing_key(key.as_ref().map(billing::Key::claude_source));
         parser.capture_commands = self.select_record;
+        parser.show_output = self.show_output;
         if let Some(prompt) = acp_prompt {
             parser = parser.with_acp(
                 cwd.to_string_lossy().into_owned(),
@@ -7271,6 +7278,7 @@ impl Session {
                             }
                         }
                         Note::Step(text) => job.push(Said::Step(text)),
+                        Note::Printed(text) => job.push(Said::Printed(text)),
                         Note::Looked { kind, text } => job.push(Said::Looked(kind, text)),
                         Note::Subagent { id: sub, label } => {
                             job.activity = format!("started subagent {label}");
