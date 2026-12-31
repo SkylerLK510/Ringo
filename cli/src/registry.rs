@@ -58,7 +58,7 @@ pub struct Spec {
     pub skills: bool,
     /// Another account of the owner's: the folder its sign-in is in, apart from the one the program uses by itself.
     /// A Claude or Codex agent only. The owner chooses it for each thread. Ringo never gives it work by itself: not
-    /// when a limit runs out, and not as a helper of another agent (see `Agent::apart_from`).
+    /// when another's limit runs out, and not as a helper of another agent (see `Agent::apart_from`).
     pub account: Option<PathBuf>,
 }
 
