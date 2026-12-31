@@ -28,9 +28,13 @@ Subscriptions, access & updates:
   ringo setup               connect, re-sign in, or remove coding agents (claude, codex, agy, grok)
   ringo login openai        sign in with ChatGPT (OAuth PKCE) for the `openai-plan` review backend
   ringo connect             manage connected services (GitHub, Git, ClickUp...) and web access (yes/no)
-  ringo mcp                 the MCP servers a line can name, one list for every agent (add, remove, on, off)
-  ringo billing             which agents bill an API key in place of your plan (none, until you say so)
+  ringo mcp                 the MCP servers a line can name, one list for every agent (add, remove, on, off, --json)
+  ringo billing             which agents bill an API key in place of your plan (none, until you say so; --json)
   ringo env                 manage workspace targets for prompt context (--json, add, probe)
+  ringo analytics           token usage, prompt-cache intelligence, 5h blocks & API-equivalent cost (--json)
+  ringo quota               multi-provider 5h/7d quota, P90 burn-rate forecast & headroom ranking (--json)
+  ringo sessions            session attention inbox, search, pin/archive & trace/diff inspection (--json)
+  ringo hub                 unified GUI control-plane snapshot (git worktrees, schedules, MCP, quota, sessions; --json)
   ringo doctor | status     check connected subscriptions, billing hygiene, Python/git & limits (--json, --limits, --compliance)
   ringo schedule ...        list, drop, run, or manage closed-Ringo schedules (refused under RINGO_CHILD)
   ringo update              check and apply updates for Ringo, connected agents & pipelines (--check, --json, --auto on|off)
@@ -71,6 +75,10 @@ const KNOWN_COMMANDS: &[&str] = &[
     "billing",
     "env",
     "workspace",
+    "analytics",
+    "quota",
+    "sessions",
+    "hub",
     "doctor",
     "status",
     "schedule",
@@ -211,6 +219,27 @@ fn main() -> ExitCode {
         Some(name @ ("mcp" | "billing")) => {
             let words: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
             let state = ringo_cli::state_root();
+            if words.len() == 1 && words[0] == "--json" {
+                let json = if name == "mcp" {
+                    let paused = connect::AccessConfig::load().paused_keywords();
+                    let (repo, _) = task_binding(&std::env::current_dir().unwrap_or_default());
+                    ringo_cli::mcp_list::snapshot(&state, &repo, &paused, &[])
+                        .and_then(|s| serde_json::to_string_pretty(&s).map_err(|e| e.to_string()))
+                } else {
+                    ringo_cli::billing::snapshot(&state)
+                        .and_then(|s| serde_json::to_string_pretty(&s).map_err(|e| e.to_string()))
+                };
+                return match json {
+                    Ok(text) => {
+                        println!("{text}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("ringo {name}: {e}");
+                        ExitCode::from(2)
+                    }
+                };
+            }
             let said = if name == "mcp" {
                 let paused = connect::AccessConfig::load().paused_keywords();
                 let (repo, _) = task_binding(&std::env::current_dir().unwrap_or_default());
@@ -230,6 +259,10 @@ fn main() -> ExitCode {
             }
         }
         Some("env" | "workspace") => run_env_cli(&args[1..]),
+        Some("analytics") => run_analytics_cli(&args[1..]),
+        Some("quota") => run_quota_cli(&args[1..]),
+        Some("sessions") => run_sessions_cli(&args[1..]),
+        Some("hub") => run_hub_cli(&args[1..]),
         Some("doctor" | "status") => doctor::run_cli(&args[1..]),
         Some("schedule") => {
             let rest: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -754,6 +787,411 @@ fn run_env_cli(args: &[OsString]) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// `ringo analytics [summary|hourly|daily|weekly|monthly|blocks|models|agents|projects|cache|heatmap]`
+/// `[--json] [--days N] [--since UNIX] [--until UNIX] [--agent NAME] [--model SUBSTR] [--billing plan|api] [--project SUBSTR]`
+fn run_analytics_cli(args: &[OsString]) -> ExitCode {
+    use ringo_cli::analytics::{AnalyticsQuery, Granularity, build_report, format_summary};
+    let strs: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    if strs.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "ringo analytics — token usage, prompt-cache intelligence, 5h blocks & API-equivalent cost\n\n\
+             Usage:\n  \
+             ringo analytics [VIEW] [OPTIONS]\n\n\
+             Views:\n  \
+             summary (default), hourly, daily, weekly, monthly, blocks, models, agents, projects, cache, heatmap\n\n\
+             Options:\n  \
+             --json              output machine-readable JSON\n  \
+             --days N            restrict to the last N days\n  \
+             --since UNIX        lower bound unix timestamp (seconds)\n  \
+             --until UNIX        upper bound unix timestamp (seconds)\n  \
+             --agent NAME        filter by agent (e.g. claude, codex)\n  \
+             --model SUBSTR      filter by model substring\n  \
+             --billing MODE      filter by billing mode (plan, api, unknown)\n  \
+             --project SUBSTR    filter by project path substring\n  \
+             --state DIR         override Ringo state directory"
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let mut view = "summary".to_string();
+    let mut json_out = false;
+    let mut state_override: Option<PathBuf> = None;
+    let mut query = AnalyticsQuery::default();
+    let mut i = 0;
+    while i < strs.len() {
+        match strs[i].as_str() {
+            "--json" => json_out = true,
+            "--days" => {
+                let Some(n) = strs.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("ringo analytics: --days requires a positive integer");
+                    return ExitCode::from(2);
+                };
+                query.since_unix = Some(ringo_cli::limits::unix_now().saturating_sub(n * 86_400));
+                i += 1;
+            }
+            "--since" => {
+                let Some(n) = strs.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("ringo analytics: --since requires a unix timestamp");
+                    return ExitCode::from(2);
+                };
+                query.since_unix = Some(n);
+                i += 1;
+            }
+            "--until" => {
+                let Some(n) = strs.get(i + 1).and_then(|s| s.parse::<u64>().ok()) else {
+                    eprintln!("ringo analytics: --until requires a unix timestamp");
+                    return ExitCode::from(2);
+                };
+                query.until_unix = Some(n);
+                i += 1;
+            }
+            "--agent" => {
+                let Some(v) = strs.get(i + 1) else {
+                    eprintln!("ringo analytics: --agent requires a value");
+                    return ExitCode::from(2);
+                };
+                query.agent = Some(v.clone());
+                i += 1;
+            }
+            "--model" => {
+                let Some(v) = strs.get(i + 1) else {
+                    eprintln!("ringo analytics: --model requires a value");
+                    return ExitCode::from(2);
+                };
+                query.model = Some(v.clone());
+                i += 1;
+            }
+            "--billing" => {
+                let Some(v) = strs.get(i + 1) else {
+                    eprintln!("ringo analytics: --billing requires plan|api|unknown");
+                    return ExitCode::from(2);
+                };
+                query.billing = Some(v.clone());
+                i += 1;
+            }
+            "--project" => {
+                let Some(v) = strs.get(i + 1) else {
+                    eprintln!("ringo analytics: --project requires a value");
+                    return ExitCode::from(2);
+                };
+                query.project = Some(v.clone());
+                i += 1;
+            }
+            "--state" => {
+                let Some(v) = strs.get(i + 1) else {
+                    eprintln!("ringo analytics: --state requires a directory");
+                    return ExitCode::from(2);
+                };
+                state_override = Some(PathBuf::from(v));
+                i += 1;
+            }
+            other if !other.starts_with('-') => {
+                view = other.to_ascii_lowercase();
+                if let Some(g) = Granularity::parse(&view) {
+                    query.granularity = g;
+                }
+            }
+            other => {
+                eprintln!("ringo analytics: unknown option '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let state = state_override.unwrap_or_else(ringo_cli::state_root);
+    let report = build_report(&state, &query);
+    if json_out {
+        let out = match view.as_str() {
+            "blocks" => serde_json::to_string_pretty(&report.billing_blocks),
+            "models" => serde_json::to_string_pretty(&report.by_model),
+            "agents" => serde_json::to_string_pretty(&report.by_agent),
+            "projects" => serde_json::to_string_pretty(&report.by_project),
+            "cache" => serde_json::to_string_pretty(&report.cache_intelligence),
+            "heatmap" => serde_json::to_string_pretty(&report.activity_heatmap),
+            "hourly" | "daily" | "weekly" | "monthly" => serde_json::to_string_pretty(&report.time_series),
+            _ => serde_json::to_string_pretty(&report),
+        };
+        match out {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("ringo analytics: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    } else {
+        println!("{}", format_summary(&report));
+        ExitCode::SUCCESS
+    }
+}
+
+/// `ringo quota [--json] [--state DIR]`
+fn run_quota_cli(args: &[OsString]) -> ExitCode {
+    let strs: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    if strs.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "ringo quota — multi-provider 5h/7d quota, P90 burn-rate forecast & headroom ranking\n\n\
+             Usage:\n  \
+             ringo quota [--json] [--state DIR]"
+        );
+        return ExitCode::SUCCESS;
+    }
+    let mut json_out = false;
+    let mut state_override: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < strs.len() {
+        match strs[i].as_str() {
+            "--json" => json_out = true,
+            "--state" => {
+                let Some(v) = strs.get(i + 1) else {
+                    eprintln!("ringo quota: --state requires a directory");
+                    return ExitCode::from(2);
+                };
+                state_override = Some(PathBuf::from(v));
+                i += 1;
+            }
+            other => {
+                eprintln!("ringo quota: unknown option '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+    let state = state_override.unwrap_or_else(ringo_cli::state_root);
+    let snap = ringo_cli::quota_monitor::snapshot(&state);
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&snap).unwrap_or_default());
+    } else {
+        println!("{}", ringo_cli::quota_monitor::format_summary(&snap));
+    }
+    ExitCode::SUCCESS
+}
+
+/// `ringo sessions [list|search QUERY|pin ID|unpin ID|archive ID|unarchive ID|detail ID] [--json] [--all] [--state DIR]`
+fn run_sessions_cli(args: &[OsString]) -> ExitCode {
+    use ringo_cli::session_index::{
+        SessionQuery, format_summary, inspect_session, list_sessions, set_archived, set_pinned,
+    };
+    let strs: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    if strs.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "ringo sessions — session attention inbox, full-text search, pin/archive & trace/diff inspection\n\n\
+             Usage:\n  \
+             ringo sessions [list] [--json] [--all] [--pinned] [--limit N]\n  \
+             ringo sessions search QUERY [--json] [--all]\n  \
+             ringo sessions detail SESSION_ID [--json]\n  \
+             ringo sessions pin|unpin|archive|unarchive SESSION_ID [--json]"
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let mut json_out = false;
+    let mut include_archived = false;
+    let mut pinned_only = false;
+    let mut limit: Option<usize> = None;
+    let mut state_override: Option<PathBuf> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < strs.len() {
+        match strs[i].as_str() {
+            "--json" => json_out = true,
+            "--all" => include_archived = true,
+            "--pinned" => pinned_only = true,
+            "--limit" => {
+                let Some(n) = strs.get(i + 1).and_then(|s| s.parse::<usize>().ok()) else {
+                    eprintln!("ringo sessions: --limit requires an integer");
+                    return ExitCode::from(2);
+                };
+                limit = Some(n);
+                i += 1;
+            }
+            "--state" => {
+                let Some(v) = strs.get(i + 1) else {
+                    eprintln!("ringo sessions: --state requires a directory");
+                    return ExitCode::from(2);
+                };
+                state_override = Some(PathBuf::from(v));
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("ringo sessions: unknown option '{other}'");
+                return ExitCode::from(2);
+            }
+            other => positional.push(other.to_string()),
+        }
+        i += 1;
+    }
+    let state = state_override.unwrap_or_else(ringo_cli::state_root);
+
+    let sub: Vec<&str> = positional.iter().map(String::as_str).collect();
+    match sub.as_slice() {
+        [] | ["list"] => {
+            let snap = list_sessions(
+                &state,
+                &SessionQuery {
+                    include_archived,
+                    include_snoozed: include_archived,
+                    pinned_only,
+                    limit,
+                    ..Default::default()
+                },
+            );
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&snap).unwrap_or_default());
+            } else {
+                println!("{}", format_summary(&snap));
+            }
+            ExitCode::SUCCESS
+        }
+        ["search", rest @ ..] if !rest.is_empty() => {
+            let snap = list_sessions(
+                &state,
+                &SessionQuery {
+                    search: Some(rest.join(" ")),
+                    include_archived,
+                    include_snoozed: include_archived,
+                    pinned_only,
+                    limit,
+                    ..Default::default()
+                },
+            );
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&snap).unwrap_or_default());
+            } else {
+                println!("{}", format_summary(&snap));
+            }
+            ExitCode::SUCCESS
+        }
+        ["detail", id] => match inspect_session(&state, id) {
+            Ok(detail) => {
+                println!("{}", serde_json::to_string_pretty(&detail).unwrap_or_default());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("ringo sessions: {e}");
+                ExitCode::from(2)
+            }
+        },
+        ["pin", id] => match set_pinned(&state, id, true) {
+            Ok(meta) => {
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&meta).unwrap_or_default());
+                } else {
+                    println!("pinned {id}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("ringo sessions: {e}");
+                ExitCode::from(2)
+            }
+        },
+        ["unpin", id] => match set_pinned(&state, id, false) {
+            Ok(meta) => {
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&meta).unwrap_or_default());
+                } else {
+                    println!("unpinned {id}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("ringo sessions: {e}");
+                ExitCode::from(2)
+            }
+        },
+        ["archive", id] => match set_archived(&state, id, true) {
+            Ok(meta) => {
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&meta).unwrap_or_default());
+                } else {
+                    println!("archived {id}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("ringo sessions: {e}");
+                ExitCode::from(2)
+            }
+        },
+        ["unarchive", id] => match set_archived(&state, id, false) {
+            Ok(meta) => {
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&meta).unwrap_or_default());
+                } else {
+                    println!("unarchived {id}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("ringo sessions: {e}");
+                ExitCode::from(2)
+            }
+        },
+        _ => {
+            eprintln!("usage: ringo sessions [list|search QUERY|detail ID|pin|unpin|archive|unarchive ID] [--json]");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// `ringo hub [--json] [--repo PATH] [--state DIR]`
+fn run_hub_cli(args: &[OsString]) -> ExitCode {
+    let strs: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    if strs.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "ringo hub — unified GUI control-plane snapshot (git worktrees, schedules, MCP, billing, quota, sessions)\n\n\
+             Usage:\n  \
+             ringo hub [--json] [--repo PATH] [--state DIR]"
+        );
+        return ExitCode::SUCCESS;
+    }
+    let mut json_out = false;
+    let mut repo_override: Option<PathBuf> = None;
+    let mut state_override: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < strs.len() {
+        match strs[i].as_str() {
+            "--json" => json_out = true,
+            "--repo" => {
+                let Some(v) = strs.get(i + 1) else {
+                    eprintln!("ringo hub: --repo requires a path");
+                    return ExitCode::from(2);
+                };
+                repo_override = Some(PathBuf::from(v));
+                i += 1;
+            }
+            "--state" => {
+                let Some(v) = strs.get(i + 1) else {
+                    eprintln!("ringo hub: --state requires a directory");
+                    return ExitCode::from(2);
+                };
+                state_override = Some(PathBuf::from(v));
+                i += 1;
+            }
+            other => {
+                eprintln!("ringo hub: unknown option '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (repo, _) = task_binding(repo_override.as_deref().unwrap_or(&cwd));
+    let state = state_override.unwrap_or_else(ringo_cli::state_root);
+    let paused = connect::AccessConfig::load().paused_keywords();
+    let snap = ringo_cli::gui_hub::snapshot(&state, &repo, &paused, &[]);
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&snap).unwrap_or_default());
+    } else {
+        println!("{}", ringo_cli::gui_hub::format_summary(&snap));
+    }
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]

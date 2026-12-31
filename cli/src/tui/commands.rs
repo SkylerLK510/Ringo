@@ -1481,4 +1481,69 @@ mod tests {
         assert_eq!(parse("/check last", &agents), Ok(Cmd::Check(CheckCmd::Last)));
         assert!(parse("/check auto maybe", &agents).is_err());
     }
+
+    /// Deterministic parser fuzz: odd bytes must return Ok or Err, never panic.
+    #[test]
+    fn parse_never_panics_on_adversarial_lines() {
+        let agents = vec![Agent::from_name("claude").unwrap(), Agent::from_name("codex").unwrap()];
+        let seeds = [
+            "",
+            "/",
+            "/ask",
+            "/ask ",
+            "/diff",
+            "/diff #1",
+            "/show -1",
+            "/show 999999999999999999999",
+            "/note 1",
+            "/note 1 \"unclosed",
+            "/task graph load \"/tmp/my plans/graph.json\"",
+            "/theme 猫",
+            "/name 名前 🐱",
+            "/find \u{1b}[31mred",
+            "@",
+            "@all",
+            "@claude!",
+            "@nobody do it",
+            "plain 😀 line",
+            "/mode ask extra",
+            "/export \"out dir/session.md\"",
+            "/attach ../../etc/passwd",
+            "?\n/help",
+            "/\0help",
+        ];
+        for line in seeds {
+            let _ = parse(line, &agents);
+        }
+        let mut state = 0xC0FFEE_u64;
+        let alphabet: &[char] = &[
+            'a', '/', '@', ' ', '#', '"', '\'', '\\', '\n', '\t', '猫', '😀', '\u{1b}', '\0', '-', '1',
+        ];
+        let iters = std::env::var("RINGO_FUZZ_ITERS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(80)
+            .clamp(1, 5_000);
+        for _ in 0..iters {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let len = (state as usize % 48) + 1;
+            let mut line = String::new();
+            for _ in 0..len {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                line.push(alphabet[state as usize % alphabet.len()]);
+            }
+            let _ = parse(&line, &agents);
+        }
+    }
+
+    #[test]
+    #[ignore = "GUI-FUZZ-2: /ask with no text is reported as an unknown command and suggests /task"]
+    fn empty_ask_is_an_incomplete_ask_not_an_unknown_command() {
+        let agents = vec![Agent::from_name("claude").unwrap()];
+        let err = parse("/ask", &agents).expect_err("/ask with no text must be rejected");
+        assert!(
+            err.contains("/ask") && !err.contains("unknown") && !err.contains("/task"),
+            "{err}"
+        );
+    }
 }
