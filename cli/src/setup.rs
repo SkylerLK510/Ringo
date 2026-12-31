@@ -186,13 +186,8 @@ fn found(t: &Theme) -> Result<Option<Vec<Agent>>, String> {
     let mut optional = false;
     for agent in &known {
         let spec = agent.spec();
-        let mode = if agent.name() == "grok" {
-            " (auto mode only)"
-        } else {
-            ""
-        };
         if here.contains(agent) {
-            println!("  {} {:<7} {}{mode}", t.paint(t.ok, "✓"), agent.name(), spec.company);
+            println!("  {} {:<7} {}", t.paint(t.ok, "✓"), agent.name(), spec.company);
         } else if installed(agent) {
             optional = true;
             println!(
@@ -203,7 +198,7 @@ fn found(t: &Theme) -> Result<Option<Vec<Agent>>, String> {
             );
         } else {
             println!(
-                "  · {:<7} {}{mode} is not installed; to add it: {}",
+                "  · {:<7} {} is not installed; to add it: {}",
                 agent.name(),
                 spec.company,
                 spec.install
@@ -310,12 +305,7 @@ pub fn run() -> Result<Option<Vec<Agent>>, String> {
                     SignIn::Unknown => t.paint(t.dim, "· installed (status unknown)"),
                 }
             };
-            let mode = if agent.name() == "grok" {
-                " (auto mode only)"
-            } else {
-                ""
-            };
-            println!("  {:<8}{ver}  {status}{mode}", agent.name());
+            println!("  {:<8}{ver}  {status}", agent.name());
         }
         println!("\nAgents set up: {}.", names.join(", "));
         println!(

@@ -3170,3 +3170,147 @@ fn a_command_an_acp_agent_ran_without_asking_is_said_where_that_matters() {
         assert_eq!(said(p.line(&call("quiet", "completed"))), tells);
     }
 }
+
+/// Grok Build, as its published source has it (xai-org/grok-build at 2bdd1d6).
+fn grok(resume: Option<&str>, effort: Option<&str>) -> Parser {
+    let effort = effort.map(String::from);
+    acp(resume, json!([])).with_grok(Some(Grok { asks: true, effort }))
+}
+
+#[test]
+fn grok_is_held_to_asking_and_steps_down_to_an_effort_its_model_takes() {
+    let init = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#;
+    let held = |sent: &str| {
+        let sent: Value = serde_json::from_str(sent).unwrap();
+        assert_eq!(sent["params"]["_meta"], json!({"yoloMode": false, "autoMode": false}));
+        sent["method"].as_str().unwrap().to_string()
+    };
+    assert_eq!(held(&acp_step(&mut grok(None, None), init).1), "session/new");
+    let mut p = grok(Some("old"), Some("max")).on_model(Some("grok-5".into()));
+    assert_eq!(held(&acp_step(&mut p, init).1), "session/load");
+    // an agent the owner added is told nothing of Grok's
+    assert!(!acp_step(&mut acp(None, json!([])), init).1.contains("yoloMode"));
+
+    let session = r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s1","models":{"currentModelId":"grok-4",
+        "availableModels":[{"modelId":"grok-4","name":"Grok 4"},{"modelId":"grok-5","name":"Grok 5",
+        "_meta":{"reasoningEfforts":[{"value":"low"},{"id":"high","value":"high"}]}}]}}}"#
+        .replace('\n', "");
+    let told: Value = serde_json::from_str(&session).unwrap();
+    assert_eq!(acp_efforts(&told["result"], "grok-5"), ["low", "high"]);
+    assert!(acp_efforts(&told["result"], "grok-4").is_empty());
+    let done = r#"{"jsonrpc":"2.0","id":6,"result":{}}"#;
+    let refused = r#"{"jsonrpc":"2.0","id":6,"error":{"code":-32602,"message":"Invalid params","data":"unknown reasoning_effort value"}}"#;
+    assert!(acp_step(&mut p, &session).1.contains(r#""modelId":"grok-5""#));
+    assert!(acp_step(&mut p, done).1.contains(r#""value":"max""#));
+    let (notes, sent) = acp_step(&mut p, refused);
+    assert!(sent.contains(r#""value":"xhigh""#) && !fails(&notes));
+    assert!(acp_step(&mut p, refused).1.contains(r#""value":"high""#));
+    let (notes, sent) = acp_step(&mut p, refused);
+    assert!(
+        sent.contains("session/prompt") && matches!(&notes[..], [Note::Log(l)] if l.contains("on its own")),
+        "{notes:?}"
+    );
+    // a refusal of anything else still ends the turn
+    let mut p = grok(None, None).on_model(Some("grok-5".into()));
+    p.line(init);
+    p.line(&session);
+    assert!(fails(&p.line(refused)));
+}
+
+#[test]
+fn a_no_to_grok_takes_a_word_with_it_and_its_tokens_are_counted_once() {
+    let start = || {
+        let mut p = grok(None, None).telling_unasked(true);
+        p.line(ACP_INIT);
+        p.line(ACP_SESSION);
+        p
+    };
+    let first = r#"{"sessionUpdate":"tool_call","toolCallId":"c","kind":"other","title":"run_terminal_command","status":"pending"}"#;
+    let known = r#"{"sessionUpdate":"tool_call_update","toolCallId":"c","kind":"execute","title":"Execute `make`","rawInput":{"variant":"Bash","command":"make"}}"#;
+    let asks = r#"{"jsonrpc":"2.0","id":"q","method":"session/request_permission","params":{"sessionId":"s1",
+        "toolCall":{"toolCallId":"c","title":"Execute `make` \u2014 hook 'plugin/ringo-asks/0' asks for confirmation"},
+        "options":[{"optionId":"allow-once","kind":"allow_once"},{"optionId":"reject-once","kind":"reject_once"}]}}"#
+        .replace('\n', "");
+    let mut p = start();
+    assert!(p.line(&acp_update(first)).is_empty(), "only the tool's name yet");
+    let notes = p.line(&acp_update(known));
+    assert_eq!(notes, [Note::Ran, Note::Step(format!("{STARTED}Execute `make`"))]);
+    let Some(Note::Permission(asked)) = p.line(&asks).pop() else {
+        panic!()
+    };
+    assert_eq!((asked.tool.as_str(), asked.what.as_str()), ("Bash", "Bash make"));
+    assert_eq!(
+        acp_permission_answer(&asked, true),
+        json!({"jsonrpc": "2.0", "id": "q", "result": {"outcome": {"outcome": "selected", "optionId": "allow-once"}}})
+    );
+    let no = acp_permission_answer(&asked, false);
+    assert_eq!(no["result"]["outcome"]["optionId"], "reject-once");
+    assert!(
+        no["result"]["_meta"]["followup_message"]
+            .as_str()
+            .unwrap()
+            .contains("said no")
+    );
+
+    // one that stops at the no all the same
+    let failed =
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"failed","content":[{"type":"content",
+        "content":{"type":"text","text":"User rejected the execution for tool `run_terminal_command`"}}]}"#
+            .replace('\n', "");
+    p.line(&acp_says("I will build it."));
+    p.line(&acp_update(&failed));
+    let end = r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled","_meta":{"cancellationCategory":
+        "PermissionRejected","usage":{"inputTokens":100,"outputTokens":7,"cachedReadTokens":60,"cacheCreationTokens":10,
+        "reasoningTokens":3}}}}"#
+        .replace('\n', "");
+    let used = Tokens {
+        input: 30,
+        cache_read: 60,
+        cache_write: 10,
+        output: 7,
+    };
+    assert!(p.line(&end).contains(&Note::Tokens(used)) && p.finish().is_ok());
+    assert_eq!(
+        p.reply(),
+        "I will build it.\n\nIt stopped here, as this was not allowed: Execute `make`"
+    );
+    // stopped for any other reason, it is no answer
+    let mut p = start();
+    assert!(fails(
+        &p.line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}"#)
+    ));
+    // a file it changed with no question is told of, as a command is
+    let mut p = start();
+    let edited = r#"{"sessionUpdate":"tool_call_update","toolCallId":"e","kind":"edit","title":"Edit `a`","status":"completed"}"#;
+    let told = p.line(&acp_update(edited));
+    assert!(
+        told.iter()
+            .any(|n| matches!(n, Note::Log(l) if l.contains("without asking")))
+    );
+}
+
+#[test]
+fn an_acp_error_is_told_with_what_its_data_says() {
+    for (data, wanted) in [
+        (
+            r#""subscription:free-usage-exhausted: You have used all your free usage.""#,
+            "used all your free usage",
+        ),
+        (
+            r#"{"message":"You ran out of credits"}"#,
+            "Rate limited: You ran out of credits",
+        ),
+        ("null", "acp: Rate limited"),
+    ] {
+        let mut p = grok(None, None);
+        p.line(ACP_INIT);
+        p.line(ACP_SESSION);
+        p.line(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"error":{{"code":-32003,"message":"Rate limited","data":{data}}}}}"#
+        ));
+        let why = p.finish().unwrap_err();
+        assert!(why.contains(wanted), "{why}");
+        let usage = crate::limits::limit_in_words("grok", &why).unwrap().kind == crate::limits::LimitKind::Usage;
+        assert_eq!(usage, data != "null");
+    }
+}

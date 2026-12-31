@@ -39,6 +39,8 @@ pub(super) struct PreparedCommand {
     pub warm_payload: Option<String>,
     /// How Antigravity is started where it asks Ringo.
     pub agy: Option<parse::Agy>,
+    /// How Grok Build is started.
+    pub grok: Option<parse::Grok>,
     /// Its stdin stays open for the owner's answers.
     pub asks: bool,
 }
@@ -47,6 +49,20 @@ pub(super) struct PreparedCommand {
 /// which is not relied on under Windows: nobody has seen it hold there with Ringo's tool.
 fn waits(adapter: Adapter) -> bool {
     adapter == Adapter::Claude || cfg!(windows) && adapter == Adapter::Codex
+}
+
+/// The tools of Grok Build that change, run or fetch something, as a hook names them; `__` is in the name of each tool
+/// of a connected service. What it only reads with is left out: a hook that says "ask" would have it ask there too.
+const GROK_ACTS: &str = "^(Bash|PowerShell|Write|Edit|WebFetch|run_terminal_command|run_terminal_cmd|bash|shell|Shell|\
+                         monitor|search_replace|write|edit|hashline_edit|apply_patch|StrReplace|Delete|web_fetch)$|__";
+
+/// Grok Build as a program that speaks ACP, up to its own `stdio`. `--no-leader`: a process of its own, as one that
+/// other windows share would not take the turn's own hook.
+pub(super) fn grok_command(cmd: &mut Command, spec: &Spec, cwd: &Path) {
+    for arg in &spec.args {
+        cmd.arg(arg.replace("{cwd}", &cwd.to_string_lossy()));
+    }
+    cmd.args(["agent", "--no-leader"]);
 }
 
 /// What Claude Code asks Ringo about in ask mode with `firm_access`: files, commands, and what a connected service does.
@@ -664,7 +680,7 @@ impl Session {
                 .and_then(|job| job.optimization_telemetry.as_ref())
                 .is_some_and(|telemetry| telemetry.assignment_id.is_some());
         let (mut input, mut turn, mut warm_payload) = (Some(sent.clone()), None, None::<String>);
-        let (mut agy_asks, mut asks) = (None, false);
+        let (mut agy_asks, mut grok, mut asks) = (None, None, false);
         let style = match spec.adapter {
             #[cfg(feature = "turnrun")]
             Adapter::Codex if self.trial_broker.is_some() => {
@@ -1754,10 +1770,12 @@ impl Session {
                 input = Some(format!("{}\n", parse::acp_initialize()));
                 Style::Acp
             }
+            Adapter::Grok => {
+                grok = Some(self.start_grok(&mut cmd, spec, cwd, dir)?);
+                input = Some(format!("{}\n", parse::acp_initialize()));
+                Style::Acp
+            }
             Adapter::Plain => {
-                // The entry's own command line, e.g. grok's documented headless flags (docs.x.ai/build/cli/
-                // headless-scripting; unverified here). Grok's --always-approve runs every tool call unsandboxed
-                // inside its worktree.
                 for arg in &spec.args {
                     // the prompt goes in last, so its own text is never filled in
                     cmd.arg(arg.replace("{cwd}", &cwd.to_string_lossy()).replace("{prompt}", &sent));
@@ -1788,7 +1806,7 @@ impl Session {
         spec.use_account(&mut cmd);
         // for the servers alone, and named in their entries: but the agent's own commands can read them too. An ACP agent
         // is sent them in the protocol, so it needs none of them itself.
-        if spec.adapter != Adapter::Acp {
+        if !matches!(spec.adapter, Adapter::Acp | Adapter::Grok) {
             for (var, value) in mcp_list::variables(servers) {
                 cmd.env(var, value);
             }
@@ -1824,6 +1842,7 @@ impl Session {
             turn,
             warm_payload,
             agy: agy_asks,
+            grok,
             asks,
         })
     }
@@ -1876,6 +1895,32 @@ impl Session {
             setup.push_back(("session/set_config_option", choice));
         }
         Ok(parse::Agy { folder, setup })
+    }
+
+    /// Starts Grok Build so that it asks Ringo before each command, each edit and each use of a connected service,
+    /// whatever its owner allowed in it. An owner's "always approve" is turned off for the session (`parse::Grok`), and
+    /// the rules they saved are gone past by a hook that says "ask": Grok puts that to the owner before any "allow",
+    /// and a "deny" of theirs still holds (xai-org/grok-build at 2bdd1d6, `permission/manager`; not seen live).
+    fn start_grok(&self, cmd: &mut Command, spec: &Spec, cwd: &Path, dir: &Path) -> Result<parse::Grok, String> {
+        grok_command(cmd, spec, cwd);
+        // where the mode is not Ringo's to hold, an auto turn acts by itself, as it did
+        let asks = self.firm_access || !self.mode.acts();
+        if asks {
+            // a folder of this one run, which Grok reads as a plugin and keeps nothing of
+            let plugin = dir.join("ringo-asks");
+            let failed = |e: std::io::Error| format!("{}: {e}", plugin.display());
+            fs::create_dir_all(plugin.join("hooks")).map_err(failed)?;
+            let hook = serde_json::json!({"type": "command", "command": r#"echo '{"decision":"ask"}'"#, "timeout": 30});
+            let hooks = serde_json::json!({"hooks": {"PreToolUse": [{"matcher": GROK_ACTS, "hooks": [hook]}]}});
+            let about = serde_json::json!({"name": "ringo-asks", "version": "1.0.0",
+                                           "description": "Has Grok ask Ringo before it acts."});
+            fs::write(plugin.join("plugin.json"), about.to_string()).map_err(failed)?;
+            fs::write(plugin.join("hooks/hooks.json"), hooks.to_string()).map_err(failed)?;
+            cmd.arg("--plugin-dir").arg(&plugin);
+        }
+        cmd.arg("stdio");
+        let effort = self.effort_for(Adapter::Grok).map(String::from);
+        Ok(parse::Grok { asks, effort })
     }
 
     /// The owner's plugins, each turned off for one turn. A turn with an MCP server cannot have `--safe-mode`, and

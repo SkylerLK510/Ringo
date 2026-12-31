@@ -53,6 +53,10 @@ pub(super) struct AcpState {
     setup: VecDeque<(&'static str, Value)>,
     /// Antigravity, which is known better than the protocol tells.
     pub(super) agy: Option<Agy>,
+    /// Grok Build, likewise.
+    pub(super) grok: Option<Grok>,
+    /// The effort that was asked for last, whose refusal does not end the turn.
+    trying: Option<String>,
 }
 
 /// How Antigravity is started so that it asks Ringo about everything (`agy acp`).
@@ -62,6 +66,50 @@ pub struct Agy {
     pub folder: PathBuf,
     /// Requests that go before the prompt: the model, its effort and its mode.
     pub setup: VecDeque<(&'static str, Value)>,
+}
+
+/// How Grok Build is started (`grok agent stdio`). What is known of it here is from its published source
+/// (xai-org/grok-build at 2bdd1d6), not from a run.
+pub struct Grok {
+    /// It puts each action to Ringo: what its owner chose in Grok itself, to approve everything or let Grok judge, is
+    /// off for the session.
+    pub asks: bool,
+    pub effort: Option<String>,
+}
+
+/// The option of Grok's that sets its effort.
+const GROK_EFFORT: &str = "reasoning_effort";
+
+/// What Grok is told with a no, so that it goes on without the action. With no word it would end its turn there.
+const GROK_GOES_ON: &str = "I said no to that action, so it did not run. Do not try it another way: go on without it, \
+                            or stop and say what you need it for.";
+
+/// The request for `effort`.
+fn grok_effort(effort: &str) -> (&'static str, Value) {
+    let choice = json!({"configId": GROK_EFFORT, "value": effort});
+    ("session/set_config_option", choice)
+}
+
+/// The next lower effort, for a model that does not take this one. Below `high` a model that refuses takes none.
+fn lower_effort(effort: &str) -> Option<&'static str> {
+    match effort {
+        "max" => Some("xhigh"),
+        "xhigh" => Some("high"),
+        _ => None,
+    }
+}
+
+/// The efforts a model takes, where the agent says so beside its name, as Grok does.
+pub(crate) fn acp_efforts(session: &Value, model: &str) -> Vec<String> {
+    let all = session.pointer("/models/availableModels").and_then(Value::as_array);
+    let this = all.into_iter().flatten().find(|m| s(m, "modelId") == model);
+    let efforts = this.and_then(|m| m.pointer("/_meta/reasoningEfforts"));
+    let named = |e: &Value| {
+        let name = e.as_str().or(e["id"].as_str()).or(e["value"].as_str());
+        name.map(String::from)
+    };
+    let efforts = efforts.and_then(Value::as_array).into_iter().flatten();
+    efforts.filter_map(named).collect()
 }
 
 /// The part of a session's answer that says which models there are: a list of its own, or a choice among others.
@@ -117,12 +165,18 @@ struct Call {
     input: Value,
     content: Value,
     locations: Value,
+    /// It was said that it began.
+    begun: bool,
+    /// It was counted as a command that ran.
+    ran: bool,
 }
 
 impl Call {
-    /// Whether it failed at a no. Antigravity's words for it: "user denied permission to run command".
+    /// Whether it failed at a no. Antigravity's words for it: "user denied permission to run command", and Grok's:
+    /// "User rejected the execution for tool `x`".
     fn was_denied(&self) -> bool {
-        self.content.to_string().contains("denied permission")
+        let said = self.content.to_string();
+        said.contains("denied permission") || said.contains("User rejected the execution")
     }
 
     fn take(&mut self, update: &Value) {
@@ -280,16 +334,132 @@ impl Call {
                     .map(|d| edit_rows(s(d, "oldText"), s(d, "newText")))
                     .unwrap_or_default();
                 p.what = format!("Edit {path}{}", preview(&rows, 40));
-                // a yes for the session is for every file of the folder, and outside it for this one
-                let real = |path: &str| crate::resolved(Path::new(path));
-                p.rule = match real(path).starts_with(real(cwd)) {
-                    true => "Edit".into(),
-                    false => format!("Edit({path})"),
-                };
+                p.rule = edit_rule(path, cwd);
             }
             _ => {}
         }
         p
+    }
+}
+
+impl Call {
+    /// Takes off what Grok adds to a question Ringo's hook made it ask, and returns which tool of its own it names.
+    fn as_grok_says(&mut self) -> String {
+        if let Some(end) = self.title.rfind(" \u{2014} hook '") {
+            self.title.truncate(end);
+        }
+        let input = self.input.as_object_mut();
+        let named = input.and_then(|input| input.remove("variant"));
+        named.and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
+    }
+
+    /// The file an edit of Grok's is to: the one it says it will change, else the name its model gave, where that can
+    /// only mean one file. Grok reads `~` and takes off quotes, so a name with those is not guessed at.
+    fn grok_file(&self, cwd: &str) -> Option<String> {
+        let parts = |v: &Value| v.as_array().cloned().unwrap_or_default();
+        let diffs = parts(&self.content).into_iter().filter(|c| s(c, "type") == "diff");
+        let mut told: Vec<String> = diffs
+            .chain(parts(&self.locations))
+            .map(|part| s(&part, "path").to_string())
+            .filter(|path| Path::new(path).is_absolute())
+            .collect();
+        told.sort();
+        told.dedup();
+        match &told[..] {
+            [one] => return Some(one.clone()),
+            [] => {}
+            _ => return None,
+        }
+        let named = s(&self.input, "file_path");
+        let plain = named
+            .strip_prefix(|c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '/' | '\\'))
+            .is_some_and(|_| named.trim_end_matches(['"', '\'']).trim_end() == named);
+        plain.then(|| Path::new(cwd).join(named).to_string_lossy().into_owned())
+    }
+
+    /// The question as one that rules and the mode can stand for, by the tool of Grok's it is about.
+    fn of_grok(&self, variant: &str, mut p: Permission, cwd: &str) -> Permission {
+        p.input["followUp"] = GROK_GOES_ON.into();
+        let text = |key: &str| s(&self.input, key).to_string();
+        let command = text("command");
+        if (self.kind == "execute" || matches!(variant, "Bash" | "Monitor")) && !command.is_empty() {
+            p.what = format!("Bash {command}");
+            p.rule = format!("Bash({command})");
+            p.tool = "Bash".into();
+            p.input["command"] = command.into();
+            return p;
+        }
+        match variant {
+            "MCPTool" | "UseTool" if text("tool_name").contains("__") => {
+                p.tool = format!("mcp__{}", text("tool_name"));
+                p.rule = p.tool.clone();
+                let given = self.input.get("tool_input").unwrap_or(&NULL);
+                p.what = bounded(&format!("{} {given}", p.tool));
+            }
+            "WebFetch" if !text("url").is_empty() => {
+                p.tool = "WebFetch".into();
+                p.rule = format!("WebFetch({})", text("url"));
+                p.what = bounded(&format!("WebFetch {}", text("url")));
+            }
+            "Task" => {
+                p.tool = "Task".into();
+                p.what = bounded(&format!("Task {}: {}", text("description"), text("prompt")));
+            }
+            // a patch may be of several files, and is asked about whole
+            "SearchReplace" | "Write" | "HashlineEdit" => {
+                let Some(path) = self.grok_file(cwd) else {
+                    return p;
+                };
+                let diff = self.content.as_array().into_iter().flatten();
+                let diff = diff.clone().find(|c| s(c, "type") == "diff");
+                let rows = match diff {
+                    Some(d) => edit_rows(s(d, "oldText"), s(d, "newText")),
+                    None if variant == "Write" => edit_rows("", &text("content")),
+                    None => edit_rows(&text("old_string"), &text("new_string")),
+                };
+                if !rows.is_empty() {
+                    p.what = format!("Edit {path}{}", preview(&rows, 40));
+                }
+                p.rule = edit_rule(&path, cwd);
+                p.tool = "Edit".into();
+                p.input["file_path"] = path.into();
+            }
+            _ => {}
+        }
+        p
+    }
+}
+
+/// What a yes for the session to an edit stands for: every file of the folder, and outside it this one.
+fn edit_rule(path: &str, cwd: &str) -> String {
+    let real = |path: &str| crate::resolved(Path::new(path));
+    match real(path).starts_with(real(cwd)) {
+        true => "Edit".into(),
+        false => format!("Edit({path})"),
+    }
+}
+
+/// What a turn of Grok's used: its input is told whole, with what came from the cache in it.
+fn grok_tokens(usage: &Value) -> super::Tokens {
+    let (cache_read, cache_write) = (u(usage, "cachedReadTokens"), u(usage, "cacheCreationTokens"));
+    super::Tokens {
+        input: u(usage, "inputTokens").saturating_sub(cache_read + cache_write),
+        cache_read,
+        cache_write,
+        output: u(usage, "outputTokens"),
+    }
+}
+
+/// What an error says: its message, and the words its `data` adds. Grok's says only "Rate limited", and why in there.
+fn error_words(e: &Value) -> String {
+    let message = s(e, "message").trim();
+    let data = e.get("data").unwrap_or(&NULL);
+    let more = data.as_str().or(data["message"].as_str()).unwrap_or("").trim();
+    match (message, more) {
+        (_, "") => short(message, 200),
+        ("", more) => short(more, 300),
+        (message, more) if message.contains(more) => short(message, 200),
+        (message, more) => short(&format!("{message}: {more}"), 300),
     }
 }
 
@@ -372,7 +542,11 @@ pub fn permission_answer(p: &Permission, allow: bool) -> Value {
         None => json!({"outcome": "cancelled"}),
     };
     let id: Value = serde_json::from_str(&p.id).unwrap_or_default();
-    json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}})
+    let mut result = json!({"outcome": outcome});
+    if let Some(word) = p.input.get("followUp").filter(|_| !allow) {
+        result["_meta"] = json!({"followup_message": word});
+    }
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
 /// What a turn's agent is sent when the owner stops it: the cancel, and each open question answered with it.
@@ -442,6 +616,7 @@ impl Parser {
         let known = self.acp.calls.get(s(update, "toolCallId"));
         let mut call = known.cloned().unwrap_or_default();
         call.take(update);
+        let variant = self.acp.grok.is_some().then(|| call.as_grok_says());
         let mut what = call.question();
         let option = |kind: &str| {
             let options = params.get("options").and_then(Value::as_array);
@@ -461,9 +636,11 @@ impl Parser {
             rule: String::new(),
             ..Permission::default()
         };
-        match self.acp.agy.is_some() && !once.is_null() {
-            true => call.of_agy(p, &self.acp.cwd),
-            false => p,
+        match variant {
+            _ if once.is_null() => p,
+            Some(variant) => call.of_grok(&variant, p, &self.acp.cwd),
+            None if self.acp.agy.is_some() => call.of_agy(p, &self.acp.cwd),
+            None => p,
         }
     }
 
@@ -473,7 +650,7 @@ impl Parser {
             return self.fail(format!("acp: an answer to a request not made (id {id})"));
         }
         if let Some(e) = m.get("error") {
-            let why = short(s(e, "message"), 200);
+            let why = error_words(e);
             // -32000: "authentication required"
             let must_sign_in = e.get("code").and_then(Value::as_i64) == Some(-32000);
             if step == Step::Session {
@@ -491,6 +668,19 @@ impl Parser {
                          the files and not what was said"
                     ))];
                 }
+            }
+            if step == Step::Setup
+                && let Some(effort) = self.acp.trying.take()
+            {
+                let lower = lower_effort(&effort);
+                if let Some(lower) = lower {
+                    self.acp.setup.push_front(grok_effort(lower));
+                }
+                self.acp_go_on();
+                return vec![Note::Log(match lower {
+                    Some(lower) => format!("this model does not take the effort {effort}: trying {lower}"),
+                    None => format!("this model does not take the effort {effort}: it runs on its own"),
+                })];
             }
             if self.acp.agy.is_some()
                 && let Some(limit) = crate::limits::agy_limit(&why, self.clock.unix)
@@ -585,6 +775,9 @@ impl Parser {
                         None => return self.fail(format!("this agent does not offer the model {model}")),
                     }
                 }
+                if let Some(effort) = self.acp.grok.as_mut().and_then(|g| g.effort.take()) {
+                    self.acp.setup.push_back(grok_effort(&effort));
+                }
                 self.acp_go_on();
                 vec![Note::Session(session)]
             }
@@ -607,7 +800,36 @@ impl Parser {
                         Note::ReasoningReported { tokens, scope }
                     }));
                 }
+                if self.acp.grok.is_some() {
+                    let usage = result.pointer("/_meta/usage").unwrap_or(&NULL);
+                    let used = grok_tokens(usage);
+                    notes.push(match used.total() {
+                        0 => Note::Uncounted,
+                        _ => Note::Tokens(used),
+                    });
+                    if used.total() > 0 && usage.get("usageIsIncomplete") == Some(&true.into()) {
+                        notes.push(Note::Log("Grok says it may have used more than it counted".into()));
+                    }
+                    notes.extend(usage.get("reasoningTokens").and_then(Value::as_u64).map(|tokens| {
+                        let scope = ReasoningScope::ResultTotal;
+                        Note::ReasoningReported { tokens, scope }
+                    }));
+                }
+                let why = result.pointer("/_meta/cancellationCategory").and_then(Value::as_str);
                 notes.extend(match s(result, "stopReason") {
+                    // a Grok that did not take the word that goes with a no
+                    "cancelled" if why.is_some_and(|why| why.starts_with("Permission")) => {
+                        let refused = match self.acp.refused.as_str() {
+                            "" => "what it asked for",
+                            refused => refused,
+                        };
+                        let so_far = match self.reply.trim_end() {
+                            "" => String::new(),
+                            said => format!("{said}\n\n"),
+                        };
+                        self.reply = format!("{so_far}It stopped here, as this was not allowed: {refused}");
+                        vec![Note::Reply(self.reply.clone())]
+                    }
                     "" => self.fail("acp: the turn ended with no stopReason".into()),
                     // Antigravity stops at a no and says nothing, also where the owner added it as an agent of their own
                     "end_turn" if self.reply.trim().is_empty() && !self.acp.refused.is_empty() => {
@@ -627,6 +849,8 @@ impl Parser {
     fn acp_go_on(&mut self) {
         let session = self.acp.session.as_str();
         let next = self.acp.setup.pop_front();
+        let effort = next.as_ref().filter(|(_, ask)| s(ask, "configId") == GROK_EFFORT);
+        self.acp.trying = effort.map(|(_, ask)| s(ask, "value").to_string());
         let (step, method, params) = match next {
             Some((method, mut params)) => {
                 params["sessionId"] = session.into();
@@ -647,6 +871,10 @@ impl Parser {
     fn acp_open(&mut self) {
         self.acp.step = Step::Session;
         let mut params = json!({"cwd": self.acp.cwd, "mcpServers": self.acp.mcp_servers});
+        if let Some(grok) = &self.acp.grok {
+            // both are said, as a session starts with what its owner saved, and goes on with what it had
+            params["_meta"] = json!({"yoloMode": !grok.asks, "autoMode": false});
+        }
         let method = match (&self.acp.resume, self.acp.goes_on) {
             (Some(id), Some(method)) => {
                 params["sessionId"] = id.as_str().into();
@@ -703,6 +931,8 @@ impl Parser {
         let first = !self.acp.calls.contains_key(&id);
         let was_asked = self.acp.asked.contains(&id);
         let unasked = self.acp.tells_unasked && s(update, "status") == "completed" && !was_asked;
+        // Grok first names only the tool, and says what it is for once it has read what its model wrote
+        let named = self.acp.grok.is_none() || !first || s(update, "status") != "pending";
         let call = self.acp.calls.entry(id).or_default();
         call.take(update);
         if self.acp.agy.is_some() {
@@ -716,9 +946,11 @@ impl Parser {
         let step = match s(update, "status") {
             "completed" => Some(shown.to_string()),
             "failed" => Some(format!("{FAILED}{shown}")),
-            _ => first.then(|| format!("{STARTED}{shown}")),
+            _ => (named && !call.begun).then(|| format!("{STARTED}{shown}")),
         };
-        let mut notes: Vec<Note> = (first && kind == "execute").then_some(Note::Ran).into_iter().collect();
+        let ran = kind == "execute" && !call.ran;
+        (call.begun, call.ran) = (call.begun || step.is_some(), call.ran || ran);
+        let mut notes: Vec<Note> = ran.then_some(Note::Ran).into_iter().collect();
         for place in update.get("locations").and_then(Value::as_array).into_iter().flatten() {
             let path = s(place, "path").to_string();
             match kind {
@@ -727,7 +959,7 @@ impl Parser {
                 _ => {}
             }
         }
-        if unasked && kind == "execute" {
+        if unasked && (kind == "execute" || kind == "edit" && self.acp.grok.is_some()) {
             notes.push(Note::Log(format!(
                 "it ran this without asking, as its own settings let it: {shown}. Ringo cannot hold this agent back"
             )));

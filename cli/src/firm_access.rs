@@ -634,6 +634,149 @@ fn what_antigravity_asks_is_answered_by_the_mode() {
     );
 }
 
+/// A question of Grok's, as its published source has it (xai-org/grok-build at 2bdd1d6).
+fn grok_asks(kind: &str, input: Value) -> Note {
+    let call = json!({"toolCallId": "c", "kind": kind, "rawInput": input,
+        "title": "Do it \u{2014} hook 'plugin/ringo-asks/x' asks for confirmation"});
+    let options = json!([{"optionId": "always", "kind": "allow_always"}, {"optionId": "yes", "kind": "allow_once"},
+        {"optionId": "no", "kind": "reject_once"}]);
+    let line = json!({"jsonrpc": "2.0", "id": 5, "method": "session/request_permission",
+        "params": {"sessionId": "s", "toolCall": call, "options": options}});
+    let parser = parse::Parser::new(parse::Style::Acp).with_acp("/work".into(), "hi".into(), json!([]), None);
+    let grok = parse::Grok {
+        asks: true,
+        effort: None,
+    };
+    let mut notes = parser.with_grok(Some(grok)).line(&line.to_string()).into_iter();
+    notes.next_back().unwrap()
+}
+
+#[test]
+fn grok_is_started_with_ringos_own_hook_wherever_the_mode_is_ringos_to_hold() {
+    let hook = |grok: &[String]| {
+        let folder = Path::new(after(grok, "--plugin-dir")).to_path_buf();
+        assert!(folder.join("plugin.json").is_file());
+        let hooks: Value = serde_json::from_slice(&fs::read(folder.join("hooks/hooks.json")).unwrap()).unwrap();
+        hooks["hooks"]["PreToolUse"][0].clone()
+    };
+    for mode in [Mode::Ask, Mode::Auto] {
+        let mut p = place(mode);
+        let (id, grok) = args(&mut p.s, "grok", true);
+        assert_eq!(grok[..4], ["--no-auto-update", "agent", "--no-leader", "--plugin-dir"]);
+        assert!(grok[5] == "stdio" && grok[6].contains("initialize") && p.s.jobs[id - 1].speaks_acp());
+        let asks = hook(&grok);
+        let acts = regex::Regex::new(asks["matcher"].as_str().unwrap()).unwrap();
+        for tool in [
+            "run_terminal_command",
+            "search_replace",
+            "write",
+            "web_fetch",
+            "pet__feed",
+        ] {
+            assert!(acts.is_match(tool), "{tool}");
+        }
+        for tool in ["read_file", "grep", "todo_write", "list_dir"] {
+            assert!(!acts.is_match(tool), "{tool}");
+        }
+        // what the hook runs says what Grok reads
+        #[cfg(unix)]
+        {
+            let line = asks["hooks"][0]["command"].as_str().unwrap();
+            let said = Command::new("sh").args(["-c", line]).output().unwrap().stdout;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&said).unwrap(),
+                json!({"decision": "ask"})
+            );
+        }
+    }
+    // where it is not, an auto turn acts by itself, and an ask turn still asks
+    let mut p = place(Mode::Auto);
+    p.s.firm_access = false;
+    let (_, grok) = args(&mut p.s, "grok", true);
+    assert!(!grok.contains(&"--plugin-dir".to_string()) && !grok.join(" ").contains("approve"));
+    p.s.mode = Mode::Ask;
+    let (_, grok) = args(&mut p.s, "grok", true);
+    hook(&grok);
+}
+
+#[test]
+fn what_grok_asks_is_answered_by_the_mode() {
+    let command = |c: &str| grok_asks("execute", json!({"variant": "Bash", "command": c, "description": "d"}));
+    let edit = |file: &str| {
+        let input = json!({"variant": "SearchReplace", "file_path": file, "old_string": "a", "new_string": "b"});
+        grok_asks("edit", input)
+    };
+    let service = || {
+        grok_asks(
+            "other",
+            json!({"variant": "UseTool", "tool_name": "pet__feed", "tool_input": {}}),
+        )
+    };
+    let page = || grok_asks("fetch", json!({"variant": "WebFetch", "url": "https://example.com"}));
+    let helper = || {
+        let input = json!({"variant": "Task", "description": "look", "prompt": "find it"});
+        grok_asks("think", input)
+    };
+    let unknown = || grok_asks("other", json!({"variant": "Newest", "x": 1}));
+    let mut p = terminal(Mode::Ask);
+    let (inside, outside) = (p.s.repo.join("a.rs"), p.root.join("b.rs"));
+    let (inside, outside) = (inside.to_string_lossy(), outside.to_string_lossy());
+    let hooks = p.s.repo.join(".grok/hooks/x.json");
+    let hooks = hooks.to_string_lossy();
+    let s = &mut p.s;
+    let (yes, no) = (Some(true), Some(false));
+    for (mode, edits_go, wanted) in [
+        // a file here, one elsewhere, one that decides what runs later, a command, one of the always-ask list, a
+        // connected service, a web page, a helper, a tool Ringo does not know
+        (Mode::Ask, true, [yes, None, None, None, None, None, None, yes, None]),
+        (Mode::Ask, false, [None, None, None, None, None, None, None, yes, None]),
+        (Mode::Auto, true, [yes, None, None, yes, None, yes, yes, yes, None]),
+        (Mode::Full, true, [yes, None, None, yes, None, yes, yes, yes, yes]),
+        (Mode::Read, true, [no; 9]),
+    ] {
+        (s.mode, s.folder_edits_go) = (mode, edits_go);
+        let (id, _) = args(s, "grok", true);
+        let notes = [
+            edit(&inside),
+            edit(&outside),
+            edit(&hooks),
+            command("make"),
+            command("sudo ls"),
+            service(),
+            page(),
+            helper(),
+            unknown(),
+        ];
+        assert_eq!(notes.map(|n| asks(s, id, n)), wanted, "{mode:?} {edits_go}");
+    }
+    // a name that Grok would read another way is not taken for a file here
+    s.mode = Mode::Auto;
+    let (id, _) = args(s, "grok", true);
+    for odd in ["~/a.rs", "'/etc/a'", " ~/a.rs", "/work/../etc/a"] {
+        assert_eq!(asks(s, id, edit(odd)), None, "{odd}");
+    }
+    let patch = json!({"variant": "ApplyPatch", "patch": "*** Update File: a.rs", "file_path": "a.rs"});
+    assert_eq!(asks(s, id, grok_asks("edit", patch)), None);
+    let shown = |note| match note {
+        Note::Permission(p) => (p.what, p.rule),
+        _ => panic!(),
+    };
+    assert_eq!(
+        shown(command("git push")),
+        ("Bash git push".into(), "Bash(git push)".into())
+    );
+    let (what, rule) = shown(edit("src/a.rs"));
+    assert!(
+        what.starts_with("Edit /work/src/a.rs") && rule == "Edit",
+        "{what} {rule}"
+    );
+    let (what, rule) = shown(unknown());
+    assert!(
+        what.starts_with("Do it\ninput") && !what.contains("hook") && rule.is_empty(),
+        "{what}"
+    );
+}
+
 #[test]
 fn a_local_models_commands_go_ahead_only_where_its_owner_turned_them_on() {
     let mut p = terminal(Mode::Ask);

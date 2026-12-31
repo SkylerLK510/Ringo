@@ -25,7 +25,8 @@ pub use types::{
 use crate::limits::{self, Clock, Limit};
 use acp::AcpState;
 pub use acp::Agy;
-pub(crate) use acp::acp_models;
+pub use acp::Grok;
+pub(crate) use acp::{acp_efforts, acp_models};
 use agy::AgyState;
 use claude::ClaudeState;
 use codex::CodexState;
@@ -859,6 +860,12 @@ impl Parser {
     /// The same turn of Antigravity's.
     pub fn with_agy(mut self, agy: Option<Agy>) -> Parser {
         self.acp.agy = agy;
+        self
+    }
+
+    /// The same turn of Grok Build's.
+    pub fn with_grok(mut self, grok: Option<Grok>) -> Parser {
+        self.acp.grok = grok;
         self
     }
 

@@ -360,7 +360,7 @@ pub fn limit_in_words(agent: &'static str, said: &str) -> Option<Limit> {
     static USAGE: OnceLock<Regex> = OnceLock::new();
     static RATE: OnceLock<Regex> = OnceLock::new();
     let lower = said.to_ascii_lowercase();
-    let usage = r"\b(?:reached|hit|exceeded|exhausted)\b[^.\n]{0,60}\busage limit|usage limit (?:reached|hit|exceeded)|usage[- ](?:balance )?exhausted|rate limit for your plan|out of credits|spending limit|quota[ _](?:exceeded|exhausted)|exceeded your[^.\n]{0,40}quota|insufficient_quota";
+    let usage = r"\b(?:reached|hit|exceeded|exhausted)\b[^.\n]{0,60}\busage limit|usage limit (?:reached|hit|exceeded)|usage[- ](?:balance )?exhausted|rate limit for your plan|out of credits|used all your[^.\n]{0,40}\busage|spending limit|quota[ _](?:exceeded|exhausted)|exceeded your[^.\n]{0,40}quota|insufficient_quota";
     let kind = if regex(&USAGE, usage).is_match(&lower) {
         LimitKind::Usage
     } else if regex(&RATE, r"\brate[- ]limit|too many requests").is_match(&lower) {
@@ -567,6 +567,8 @@ mod tests {
             "You\u{2019}ve hit the rate limit for your plan. Upgrade your account or try again later.",
             "Grok Build usage limit reached",
             "subscription:free-usage-exhausted",
+            "acp: Rate limited: You have used all your free usage.",
+            "acp: Rate limited: You ran out of credits",
             "You exceeded your current quota, please check your plan",
         ] {
             assert_eq!(kind(usage), Some(LimitKind::Usage), "{usage}");

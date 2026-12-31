@@ -998,7 +998,7 @@ fn agent_commands_are_pinned() {
         echo '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'\n"
         ),
     );
-    let grok = fake(&root(), "grok-golden", &format!("#!/bin/sh\n{RECORD}echo done\n"));
+    let grok = fake(&root(), "grok-golden", &format!("#!/bin/sh\n{RECORD}{GROK}"));
     let mut s = session(&r, agent("codex"), &codex);
     s.codex_home = root().join("codex-home-golden"); // none: the owner's own Codex instructions add nothing
     s.separate = true; // each agent on its own, so no turn here is told another's (see the handoff tests)
@@ -1006,14 +1006,6 @@ fn agent_commands_are_pinned() {
     s.programs.insert(agent("grok"), grok.clone());
     let repo = s.repo.to_string_lossy().into_owned();
     let mut turn = |agent: Agent, write: bool, program: &Path| -> (Vec<String>, String) {
-        if agent.name() == "grok" {
-            assert!(
-                s.launch_agent(agent, write, "the task")
-                    .unwrap_err()
-                    .contains("ask mode")
-            );
-            s.mode = Mode::Auto;
-        }
         let id = s.launch_agent(agent, write, "the task").unwrap();
         assert_eq!(wait(&mut s, id), Status::Done);
         let job = s.job(id).unwrap();
@@ -1161,25 +1153,116 @@ fn agent_commands_are_pinned() {
             message.clone()
         )
     );
+    let (argv, sent) = turn(agent("grok"), true, &grok);
+    let wanted = [
+        "--no-auto-update",
+        "agent",
+        "--no-leader",
+        "--plugin-dir",
+        "JOB/ringo-asks",
+        "stdio",
+    ];
+    assert_eq!(argv, wanted);
+    let sent: Vec<serde_json::Value> = sent.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(
-        turn(agent("grok"), true, &grok),
-        (
-            want(
-                &[
-                    "-p",
-                    "the task",
-                    "--output-format",
-                    "plain",
-                    "--no-auto-update",
-                    "--always-approve",
-                    "--cwd",
-                    "WT"
-                ],
-                &[]
-            ),
-            String::new()
-        )
+        sent.iter().map(|m| m["method"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["initialize", "session/new", "session/prompt"]
     );
+    assert_eq!(sent[1]["params"]["_meta"]["yoloMode"], false);
+    assert_eq!(sent[2]["params"]["prompt"][0]["text"], "the task");
+}
+
+/// A stand-in for `grok agent stdio`, after Grok Build's published source. Told to `ask`, it asks before it writes
+/// `made.txt`, and goes on after a no that brings a word with it.
+const GROK: &str = r##"
+say() { printf '%s\n' "$1"; }
+update() { say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"g1","update":'"$1"'}}'; }
+end() {
+    update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"'"$1"'"}}'
+    say '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"usage":{"inputTokens":50,"outputTokens":5,"cachedReadTokens":20}}}}'
+}
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$0.stdin"
+    case "$line" in
+    *'"method":"initialize"'*) say '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"grok","version":"1.0.0"}}}' ;;
+    *'"method":"session/new"'*) say '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"g1"}}' ;;
+    *'"method":"session/prompt"'*'out of plan'*) say '{"jsonrpc":"2.0","id":4,"error":{"code":-32003,"message":"Rate limited","data":"subscription:free-usage-exhausted: You have used all your free usage."}}' ;;
+    *'"method":"session/prompt"'*'ask first'*)
+        update '{"sessionUpdate":"tool_call","toolCallId":"c","kind":"other","title":"run_terminal_command","status":"pending"}'
+        say '{"jsonrpc":"2.0","id":"q1","method":"session/request_permission","params":{"sessionId":"g1","toolCall":{"toolCallId":"c","kind":"execute","title":"Execute `make it`","rawInput":{"variant":"Bash","command":"make it"}},"options":[{"optionId":"allow-always","kind":"allow_always","name":"a"},{"optionId":"allow-once","kind":"allow_once","name":"y"},{"optionId":"reject-once","kind":"reject_once","name":"n"}]}}' ;;
+    *'"method":"session/prompt"'*) end done ;;
+    *'"optionId":"allow-once"'*) echo made > made.txt; end 'made it' ;;
+    *'"followup_message"'*) end 'left it' ;;
+    esac
+done
+"##;
+
+#[test]
+fn whether_grok_is_signed_in_is_read_from_the_ways_it_offers() {
+    use ringo_cli::SignIn;
+    let state = |name: &str, ways: &str| {
+        let hello = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"authMethods":[{ways}]}}}}"#);
+        let program = fake(
+            &root(),
+            name,
+            &format!("#!/bin/sh\nread -r l\nsay='{hello}'\necho \"$say\"\ncat >/dev/null\n"),
+        );
+        ringo_cli::sign_in(agent("grok"), &program)
+    };
+    let login = r#"{"id":"cached_token"}"#;
+    assert!(matches!(state("grok-in", login), SignIn::Yes(_)));
+    let out = r#"{"id":"grok.com"}"#;
+    assert!(matches!(state("grok-out", out), SignIn::No(_)));
+    let key = r#"{"id":"xai.api_key"},{"id":"grok.com"}"#;
+    assert!(matches!(state("grok-key", key), SignIn::Unknown));
+    let silent = fake(&root(), "grok-old", "#!/bin/sh\nexit 2\n");
+    assert!(matches!(ringo_cli::sign_in(agent("grok"), &silent), SignIn::Unknown));
+}
+
+#[test]
+fn grok_asks_before_it_acts_and_goes_on_after_a_no() {
+    let r = repo("grok-asks");
+    let program = fake(&root(), "grok-asks", &format!("#!/bin/sh\n{GROK}"));
+    let mut s = session(&r, agent("grok"), &program);
+    s.hold_agents_to_the_mode();
+    let turn = |s: &mut Session, answer: Option<Decision>, text: &str| {
+        let id = s.launch_agent(agent("grok"), true, text).unwrap();
+        if let Some(answer) = answer {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while s.pending().is_none() {
+                assert!(
+                    Instant::now() < deadline && s.job(id).unwrap().running(),
+                    "it did not ask"
+                );
+                s.pump();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let (_, asked) = s.pending().unwrap();
+            assert_eq!(asked.what, "Bash make it");
+            let request = asked.id.clone();
+            s.decide(id, &request, answer).unwrap();
+        }
+        let status = wait(s, id);
+        let job = s.job(id).unwrap();
+        let made = job.worktree.as_ref().unwrap().join("made.txt").exists();
+        (status, job.reply().to_string(), made, job.tokens.total())
+    };
+    assert_eq!(
+        turn(&mut s, Some(Decision::Once), "ask first"),
+        (Status::Done, "made it".into(), true, 55)
+    );
+    assert_eq!(
+        turn(&mut s, Some(Decision::Deny), "ask first"),
+        (Status::Done, "left it".into(), false, 55)
+    );
+    // in auto mode Ringo answers, by the same rules as for the others
+    s.mode = Mode::Auto;
+    let (status, reply, made, _) = turn(&mut s, None, "ask first");
+    assert_eq!((status, reply.as_str(), made), (Status::Done, "made it", true));
+    let (status, ..) = turn(&mut s, None, "out of plan");
+    assert!(matches!(status, Status::Failed(why) if why.contains("used all your free usage")));
+    let limit = s.jobs.last().unwrap().limit.clone().unwrap();
+    assert_eq!((limit.agent, limit.kind), ("grok", ringo_cli::limits::LimitKind::Usage));
 }
 
 /// A Codex turn is told it is already in Ringo when the owner's own Codex instructions send Codex to Ringo (one small

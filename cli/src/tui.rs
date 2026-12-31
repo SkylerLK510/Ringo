@@ -5367,6 +5367,9 @@ impl App {
                         (None, ringo_cli::Adapter::Agy) => {
                             ("its own default".into(), "takes a model `agy models` lists")
                         }
+                        (None, ringo_cli::Adapter::Acp | ringo_cli::Adapter::Grok) => {
+                            ("its own default".into(), "takes a model by the name it has there")
+                        }
                         (None, _) => ("its own".into(), "it takes no model from Ringo"),
                     };
                     self.out.push(Out::Line(
@@ -11208,7 +11211,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
             pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
         };
         // one agent takes a model: its models at once, the one it runs on marked
-        let mut a = app(&["claude", "grok"]);
+        let mut a = app(&["claude", "ollama"]);
         let claude = Agent::from_name("claude").unwrap();
         assert_eq!(
             listed_for(&mut a, "/model "),
@@ -11290,7 +11293,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         );
 
         // two agents take one: whose first, then which; a model's first letters find it under either
-        let mut a = app(&["codex", "claude", "grok"]);
+        let mut a = app(&["codex", "claude", "ollama"]);
         let codex = Agent::from_name("codex").unwrap();
         a.offered = vec![
             ringo_cli::Model {
@@ -11335,7 +11338,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         );
         assert_eq!(listed_for(&mut a, "/model o"), own(&[("opus", "claude")]));
         assert!(
-            listed_for(&mut a, "/model grok ").is_empty() && listed_for(&mut a, "/model codex gpt-big x").is_empty()
+            listed_for(&mut a, "/model ollama ").is_empty() && listed_for(&mut a, "/model codex gpt-big x").is_empty()
         );
         a.main = codex;
         assert_eq!(
@@ -11347,7 +11350,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
             (Ok(claude), Ok(codex), Ok(codex)),
             "a model goes to the agent it belongs to, whoever the owner talks to; default to the one they talk to"
         );
-        a.main = Agent::from_name("grok").unwrap();
+        a.main = Agent::from_name("ollama").unwrap();
         assert!(
             a.model_owner("some-new-model")
                 .unwrap_err()
@@ -11366,7 +11369,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         assert!(a.bg.listing_said(), "the read under way is the one shown");
         a.bg.clear_listing();
         a.s.programs.remove(&codex);
-        a.main = Agent::from_name("grok").unwrap();
+        a.main = Agent::from_name("ollama").unwrap();
         // the list is read for Codex once, unseen, when /model is being typed (here no codex is installed to ask)
         listed_for(&mut a, "/mode");
         a.want_models();

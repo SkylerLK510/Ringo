@@ -809,7 +809,9 @@ impl Job {
     }
 
     fn speaks_acp(&self) -> bool {
-        self.over_acp || matches!(self.kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Acp)
+        self.over_acp
+            || matches!(self.kind, Kind::Agent { agent, .. }
+                if matches!(agent.spec().adapter, Adapter::Acp | Adapter::Grok))
     }
 
     pub fn running(&self) -> bool {
@@ -4527,8 +4529,8 @@ impl Session {
             }
         }
         let (name, spec) = (agent.name(), agent.spec());
-        // Only a built-in agent that cannot ask (grok, which runs with --always-approve) is refused here: an agent the
-        // owner added runs with the arguments they gave it, as it did before the adapter protocol.
+        // Only a built-in agent that cannot ask is refused here: an agent the owner added runs with the arguments they
+        // gave it, as it did before the adapter protocol.
         // Nor where the mode chosen here is the only one that counts.
         if self.mode == Mode::Ask
             && (self.firm_access || !spec.custom)
@@ -4748,7 +4750,10 @@ impl Session {
                 None => Vec::new(),
             }
         };
-        if !matches!(spec.adapter, Adapter::Claude | Adapter::Codex | Adapter::Acp) {
+        if !matches!(
+            spec.adapter,
+            Adapter::Claude | Adapter::Codex | Adapter::Acp | Adapter::Grok
+        ) {
             for (server, _) in servers.drain(..) {
                 self.jobs[id - 1].push_log(format!(
                     "@{name} takes no MCP server from Ringo: it goes without {server}"
@@ -5030,7 +5035,7 @@ impl Session {
                 );
             }
         }
-        let acp_prompt = matches!(spec.adapter, Adapter::Acp | Adapter::Agy).then(|| sent.clone());
+        let acp_prompt = matches!(spec.adapter, Adapter::Acp | Adapter::Agy | Adapter::Grok).then(|| sent.clone());
         let agent_command::PreparedCommand {
             cmd,
             style,
@@ -5038,6 +5043,7 @@ impl Session {
             turn,
             warm_payload,
             agy,
+            grok,
             asks,
         } = match self.prepare_agent_command(agent_command::CommandRequest {
             agent,
@@ -5089,7 +5095,8 @@ impl Session {
                     resume.clone(),
                 )
                 .with_agy(agy)
-                .on_model(chosen_model.clone().filter(|_| spec.adapter == Adapter::Acp))
+                .with_grok(grok)
+                .on_model(chosen_model.clone().filter(|_| spec.adapter != Adapter::Agy))
                 .telling_unasked(self.firm_access && self.mode == Mode::Ask);
         }
         let parser = match turn {
@@ -8395,7 +8402,7 @@ impl Session {
         };
         let adapter = agent.spec().adapter;
         let mode = self.mode_of(id);
-        let judged_here = matches!(adapter, Adapter::Agy | Adapter::Local);
+        let judged_here = matches!(adapter, Adapter::Agy | Adapter::Grok | Adapter::Local);
         let acts = mode.acts() && judged_here;
         match p.tool.as_str() {
             tool if EDITS.contains(&tool) => {
@@ -8405,6 +8412,11 @@ impl Session {
                 acts && (p.input["turnedOn"] == true || (job.launch_mode, mode) == (Mode::Full, Mode::Full))
             }
             "Bash" => acts,
+            // each thing its helper then does is asked about by itself
+            "Task" if adapter == Adapter::Grok => mode != Mode::Read,
+            "WebFetch" if adapter == Adapter::Grok => acts,
+            // a tool of Grok's own that Ringo does not know: only where everything goes
+            "acp" if adapter == Adapter::Grok => (job.launch_mode, mode) == (Mode::Full, Mode::Full),
             tool => acts && tool.starts_with("mcp__"),
         }
     }
@@ -8453,11 +8465,13 @@ impl Session {
         if file.ancestors().any(Path::is_symlink) {
             return false;
         }
-        const KEPT: [&str; 10] = [
+        const KEPT: [&str; 12] = [
             ".git",
             ".claude",
             ".codex",
             ".gemini",
+            ".grok",
+            ".cursor",
             ".agents",
             ".vscode",
             ".idea",
@@ -9884,6 +9898,9 @@ pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
     if adapter == Adapter::Local {
         return SignIn::Yes("local".into());
     }
+    if adapter == Adapter::Grok {
+        return grok_sign_in(agent, program);
+    }
     let console = match billing::signed_in(&state_root(), agent) {
         Some(Err(why)) => return SignIn::No(why),
         Some(Ok(billing::SignedIn::Key(which))) => return SignIn::Yes(which),
@@ -9932,6 +9949,33 @@ pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
             }
         }
         _ => SignIn::No(parse::short(&text, 120)),
+    }
+}
+
+/// Grok has no command that tells: it names the ways to sign in where it is greeted, a saved login among them only when
+/// it has one (xai-org/grok-build at 2bdd1d6, `auth_method.rs`). That a key of its owner's may do instead is not a no.
+fn grok_sign_in(agent: Agent, program: &Path) -> SignIn {
+    let mut cmd = Command::new(program);
+    agent.spec().use_account(&mut cmd);
+    let folder = std::env::temp_dir();
+    agent_command::grok_command(&mut cmd, agent.spec(), &folder);
+    cmd.arg("stdio").current_dir(&folder);
+    let Ok(hello) = serde_json::from_str(&parse::acp_initialize()) else {
+        return SignIn::Unknown;
+    };
+    let told = ask_once(cmd, &[hello], |v| v["id"] == 1, Duration::from_secs(5)).unwrap_or_default();
+    let ways: Vec<&str> = told["result"]["authMethods"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|way| way["id"].as_str())
+        .collect();
+    if ways.contains(&"cached_token") {
+        SignIn::Yes("your Grok login".into())
+    } else if ways.is_empty() || ways.contains(&"xai.api_key") {
+        SignIn::Unknown
+    } else {
+        SignIn::No("not signed in".into())
     }
 }
 
@@ -10136,7 +10180,9 @@ pub fn plan(agent: Agent, program: &Path) -> Result<Plan, String> {
             }
             Ok(codex_plan(&v["result"]))
         }
-        Adapter::Agy | Adapter::Local | Adapter::Plain | Adapter::Acp => Err("reports no plan usage".into()),
+        Adapter::Agy | Adapter::Local | Adapter::Plain | Adapter::Acp | Adapter::Grok => {
+            Err("reports no plan usage".into())
+        }
     }
 }
 
@@ -10402,8 +10448,8 @@ pub struct Model {
 /// Whether an agent's turns can be given a model (`Session::models`): Claude Code, Codex and agy take one, and so does
 /// one that speaks ACP where it lists its models; a plain agent chooses its own.
 pub fn takes_model(agent: Agent) -> bool {
-    use Adapter::{Acp, Agy, Claude, Codex};
-    matches!(agent.spec().adapter, Claude | Codex | Agy | Acp)
+    use Adapter::{Acp, Agy, Claude, Codex, Grok};
+    matches!(agent.spec().adapter, Claude | Codex | Agy | Acp | Grok)
 }
 
 /// A model's name as it can go to an agent's program: one word of letters, digits and `. _ - : / [ ]`.
@@ -10425,7 +10471,7 @@ pub fn models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
             false => Err(parse::short(text.trim(), 120)),
         };
     }
-    if agent.spec().adapter == Adapter::Acp {
+    if matches!(agent.spec().adapter, Adapter::Acp | Adapter::Grok) {
         return acp_models(agent, program);
     }
     if agent.spec().adapter != Adapter::Codex {
@@ -10464,8 +10510,13 @@ fn acp_models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
     let cwd = resolved(&folder);
     let mut cmd = Command::new(program);
     agent.spec().use_account(&mut cmd);
-    for arg in &agent.spec().args {
-        cmd.arg(arg.replace("{cwd}", &cwd.to_string_lossy()));
+    if agent.spec().adapter == Adapter::Grok {
+        agent_command::grok_command(&mut cmd, agent.spec(), &cwd);
+        cmd.arg("stdio");
+    } else {
+        for arg in &agent.spec().args {
+            cmd.arg(arg.replace("{cwd}", &cwd.to_string_lossy()));
+        }
     }
     cmd.current_dir(&cwd);
     let hello = serde_json::from_str(&parse::acp_initialize()).map_err(|e| e.to_string())?;
@@ -10481,10 +10532,10 @@ fn acp_models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
     let named = all
         .filter(|(id, ..)| valid_model(id))
         .map(|(name, what, default)| Model {
+            efforts: parse::acp_efforts(&told["result"], &name),
             name,
             what,
             default,
-            efforts: Vec::new(),
         });
     Ok(named.collect())
 }
@@ -15718,12 +15769,14 @@ sleep 10 & wait $!"#;
     }
 
     #[test]
-    fn grok_turn_is_refused_before_creating_an_ask_mode_job() {
-        let dir = std::env::temp_dir().join(format!("ringo-grok-ask-{}", std::process::id()));
+    fn a_turn_that_cannot_ask_is_refused_before_creating_an_ask_mode_job() {
+        let dir = std::env::temp_dir().join(format!("ringo-plain-ask-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let mut session = Session::new(&dir).unwrap();
         session.mode = Mode::Ask;
-        let agent = Agent::from_name("grok").unwrap();
+        session.firm_access = true;
+        let own = serde_json::json!({"name": "ask-plain", "adapter": "plain", "program": "true"});
+        let agent = Agent::register(Spec::from_json(&own, true).unwrap()).unwrap();
         assert!(
             session
                 .launch_agent(agent, false, "hello")
