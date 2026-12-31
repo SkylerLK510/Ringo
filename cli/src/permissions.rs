@@ -248,7 +248,7 @@ pub fn always_asks(rules: &[String], p: &Permission) -> bool {
                 .iter()
                 .any(|t| t.typed.text().lines().any(|l| always_asks(rules, &as_bash(l))))
             || p.wants.reads.iter().any(|path| always_asks(rules, &file("Read", path)))
-            || p.wants.writes.iter().any(change);
+            || p.wants.writes.iter().chain(&p.wants.edits).any(change);
     }
     let command = (p.tool == "Bash")
         .then(|| p.input.get("command").and_then(|c| c.as_str()))

@@ -98,7 +98,15 @@ fn claude_in_ask_mode_asks_whatever_was_allowed_elsewhere() {
     assert_eq!(after(&ask, "--permission-mode"), "default");
     let settings: Value = serde_json::from_str(after(&ask, "--settings")).unwrap();
     let rules = settings["permissions"]["ask"].as_array().unwrap();
-    for tool in ["Bash", "Monitor", "Edit", "Write", "NotebookEdit", "mcp__*"] {
+    for tool in [
+        "Bash",
+        "PowerShell",
+        "Monitor",
+        "Edit",
+        "Write",
+        "NotebookEdit",
+        "mcp__*",
+    ] {
         assert!(rules.contains(&json!(tool)), "{tool}");
     }
     assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], false);
@@ -118,7 +126,7 @@ fn claude_in_ask_mode_asks_whatever_was_allowed_elsewhere() {
     );
     p.s.mode = Mode::Read;
     let (_, read) = args(&mut p.s, "claude", false);
-    for tool in ["Bash", "Edit", "Write", "Monitor"] {
+    for tool in ["Bash", "PowerShell", "Edit", "Write", "Monitor"] {
         assert!(read.iter().any(|a| a == tool), "{tool} is not denied");
     }
 
@@ -179,39 +187,43 @@ fn a_server_in_the_owners_codex_settings_does_not_act_unasked() {
         [mcp_servers.github]
         url = "https://example.com/mcp"
         default_tools_approval_mode = "approve"
-        [mcp_servers."node_repl".tools.js]
+        [mcp_servers.github.tools."repo.delete"]
         approval_mode = "approve"
+        [mcp_servers.inline]
+        tools = { drop = { approval_mode = "approve" }, "a b" = {approval_mode = "approve"} }
+        [apps.calendar]
+        default_tools_approval_mode = "approve"
         # [mcp_servers.off]
     "#;
     fs::write(p.s.codex_home.join("config.toml"), config).unwrap();
-    // a project's own settings count only where the owner trusts it, and Codex refuses a server it knows nothing else of
+    let asked = |s: &mut Session| -> Vec<String> {
+        let (_, all) = args(s, "codex", true);
+        let ours = |a: &String| a.contains("={default_tools_approval_mode=\"prompt\"");
+        all.into_iter().filter(ours).collect()
+    };
+    let mut wanted = vec![
+        r#"mcp_servers.dotted={default_tools_approval_mode="prompt"}"#,
+        r#"mcp_servers.github={default_tools_approval_mode="prompt",tools={"repo.delete"={approval_mode="prompt"}}}"#,
+        r#"mcp_servers.inline={default_tools_approval_mode="prompt",tools={"a b"={approval_mode="prompt"},"drop"={approval_mode="prompt"}}}"#,
+        r#"apps={"_default"={default_tools_approval_mode="prompt"},"calendar"={default_tools_approval_mode="prompt"}}"#,
+    ];
+    assert_eq!(asked(&mut p.s), wanted);
+
+    // a project's own settings count where the owner trusts it, by the nearest word on it: Codex does not start on a
+    // setting for a server it did not read
     let own = p.s.repo.join(".codex");
     fs::create_dir_all(&own).unwrap();
     fs::write(own.join("config.toml"), "[mcp_servers.project]\ncommand = \"x\"\n").unwrap();
-    let asked = |s: &mut Session| -> Vec<String> {
-        let (_, all) = args(s, "codex", true);
-        all.into_iter()
-            .filter(|a| a.starts_with("mcp_servers.") && a.ends_with("=\"prompt\"") && !a.contains("ringo_work"))
-            .map(|a| {
-                a.trim_start_matches("mcp_servers.")
-                    .trim_end_matches("=\"prompt\"")
-                    .into()
-            })
-            .collect()
-    };
-    let mut wanted = vec![
-        "dotted.default_tools_approval_mode",
-        "github.default_tools_approval_mode",
-        "node_repl.default_tools_approval_mode",
-        "node_repl.tools.js.approval_mode",
-    ];
-    assert_eq!(asked(&mut p.s), wanted);
-    let trust = format!(
-        "{config}\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
-        p.s.repo.display()
-    );
-    fs::write(p.s.codex_home.join("config.toml"), trust).unwrap();
-    wanted.push("project.default_tools_approval_mode");
+    let trust = |dir: &Path, word: &str| format!("\n[projects.\"{}\"]\ntrust_level = \"{word}\"\n", dir.display());
+    let real = p.s.repo.canonicalize().unwrap();
+    let above = trust(real.parent().unwrap(), "trusted");
+    for words in [String::new(), above.clone(), above + &trust(&real, "untrusted")] {
+        fs::write(p.s.codex_home.join("config.toml"), format!("{config}{words}")).unwrap();
+        assert_eq!(asked(&mut p.s), wanted, "{words}");
+    }
+    let words = trust(&real, "trusted");
+    fs::write(p.s.codex_home.join("config.toml"), format!("{config}{words}")).unwrap();
+    wanted.insert(3, r#"mcp_servers.project={default_tools_approval_mode="prompt"}"#);
     assert_eq!(asked(&mut p.s), wanted);
 }
 
@@ -302,4 +314,58 @@ fn a_connected_service_is_asked_about_and_ringos_own_lookups_are_not() {
     assert_eq!(p.s.may(id, &ask("mcp__github__create_issue", codex)), Some(FULL_ACCESS));
     p.s.mode = Mode::Ask;
     assert_eq!(p.s.may(id, &ask("mcp__github__create_issue", codex)), None);
+}
+
+#[test]
+fn a_running_claude_turn_is_told_to_ask_and_changes_nothing_once_it_may_only_read() {
+    let mut p = place(Mode::Auto);
+    let s = &mut p.s;
+    let (id, _) = args(s, "claude", true);
+    let (to_agent, lines) = channel();
+    s.jobs[id - 1].input = Some(to_agent);
+    s.jobs[id - 1].status = Status::Running;
+    let sent = || -> Vec<Value> {
+        let all = lines.try_iter().flatten();
+        all.map(|line: String| serde_json::from_str(&line).unwrap()).collect()
+    };
+    s.pump();
+    assert!(sent().is_empty());
+    s.mode = Mode::Ask;
+    s.pump();
+    s.pump();
+    let told = sent();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(
+        told[0]["request"],
+        json!({"subtype": "set_permission_mode", "mode": "default"})
+    );
+
+    s.allowed.insert("Bash(touch:*)".into());
+    s.mode = Mode::Read;
+    let line = json!({"type": "control_request", "request_id": "r", "request": {"subtype": "can_use_tool",
+        "tool_name": "Bash", "input": {"command": "touch x"}, "permission_suggestions": [{"type": "addRules",
+        "behavior": "allow", "rules": [{"toolName": "Bash", "ruleContent": "touch:*"}]}]}});
+    for note in parse::Parser::new(parse::Style::Claude).line(&line.to_string()) {
+        s.tx.send(Event::Note(id, note)).unwrap();
+    }
+    s.pump();
+    assert_eq!(sent()[0]["response"]["response"]["behavior"], "deny");
+    assert_eq!(s.waiting(), 0);
+}
+
+#[test]
+fn an_always_ask_rule_holds_for_a_file_in_the_folder_after_a_yes_for_the_thread() {
+    let mut p = place(Mode::Ask);
+    let s = &mut p.s;
+    s.always_ask
+        .push(format!("Edit({}/deploy/**)", s.repo.canonicalize().unwrap().display()));
+    let (id, _) = args(s, "codex", true);
+    let (to_agent, answers) = channel();
+    s.jobs[id - 1].input = Some(to_agent);
+    call(s, id, &answers, "write a.rs <<END\nx\nEND");
+    let request = s.pending().unwrap().1.id.clone();
+    s.decide(id, &request, Decision::Session).unwrap();
+    said(&answers);
+    assert_eq!(call(s, id, &answers, "write b.rs <<END\nx\nEND"), ["accept"]);
+    assert!(call(s, id, &answers, "write deploy/prod.yaml <<END\nx\nEND").is_empty());
 }

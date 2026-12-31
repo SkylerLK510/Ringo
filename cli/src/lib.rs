@@ -624,6 +624,8 @@ pub struct Job {
     pub planning: bool,
     /// Whether this Codex turn runs with `approvalPolicy: "on-request"` and serves command/file approvals.
     pub codex_asks: bool,
+    /// A Claude that began in auto or full mode was told to ask (`Session::hold_claude`).
+    held_to_ask: bool,
     /// Whether this turn consumed a pending `FORK_FILES_NOTICE` (restored if launch rolls back).
     had_fork_notice: bool,
     /// Whether this turn exposes the structured question tool (`AskUserQuestion` / `requestUserInput`).
@@ -4267,6 +4269,7 @@ impl Session {
             talk: false,
             planning: false,
             codex_asks: false,
+            held_to_ask: false,
             had_fork_notice: false,
             questions_enabled: false,
             unknown_fork_turn: false,
@@ -7031,6 +7034,7 @@ impl Session {
         let mut changed = self.take_asks() | self.take_tasks();
         self.keep_awake();
         self.mark_access();
+        self.hold_claude();
         self.reap_idle_warm();
         changed |= self.look_behind();
         while let Some(why) = self.extractor.as_ref().and_then(slm_delta::Extractor::failure) {
@@ -7207,6 +7211,14 @@ impl Session {
                                 job.asks.push_back(p);
                             }
                         }
+                    } else if self.firm_access
+                        && self.mode_of(id) == Mode::Read
+                        && p.tool != parse::WORK
+                        && !RINGOS_OWN.contains(&p.tool.as_str())
+                    {
+                        // a turn that began with more; Ringo's own tool looks at the mode itself
+                        self.send_said(id, &p, false, "The owner has this turn only read from here on.");
+                        self.note_answer(id, &p, false, "refused (read mode)");
                     } else if self.has_full() && p.tool == parse::WORK && p.wants.is_empty() {
                         // looking, and edits the tool holds to the workspace: nothing to ask, and its steps are logged
                         self.send_answer(id, &p, true);
@@ -8359,6 +8371,23 @@ impl Session {
             },
             read,
             net: edit && job.launch_mode.acts() && self.mode_of(id).acts() && self.web_access,
+        }
+    }
+
+    /// Has a running Claude, which began on its own judgement, ask from here on once the owner says so. It looks at its
+    /// own mode before each action and not at Ringo's (checked live, Claude Code's `set_permission_mode`).
+    fn hold_claude(&mut self) {
+        for id in 1..=self.jobs.len() {
+            let claude = |k: &Kind| matches!(k, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Claude);
+            let job = &self.jobs[id - 1];
+            let narrowed = job.launch_mode.acts() && !self.mode_of(id).acts();
+            if !(self.firm_access && narrowed && job.running() && claude(&job.kind)) || job.held_to_ask {
+                continue;
+            }
+            let line = serde_json::json!({"type": "control_request", "request_id": format!("ringo-ask-{id}"),
+                "request": {"subtype": "set_permission_mode", "mode": "default"}});
+            let sent = job.input.as_ref().map(|input| input.send(Some(format!("{line}\n"))));
+            self.jobs[id - 1].held_to_ask = matches!(sent, Some(Ok(())));
         }
     }
 

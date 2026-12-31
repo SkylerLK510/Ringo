@@ -46,70 +46,107 @@ fn waits(adapter: Adapter) -> bool {
 }
 
 /// What Claude Code asks about in ask mode with `firm_access`: files, commands, and what a connected service does.
-const EACH_ACTION: [&str; 6] = ["Bash", "Monitor", "Edit", "Write", "NotebookEdit", "mcp__*"];
+const EACH_ACTION: [&str; 7] = [
+    "Bash",
+    "PowerShell",
+    "Monitor",
+    "Edit",
+    "Write",
+    "NotebookEdit",
+    "mcp__*",
+];
 
-/// The settings that say whether a server in the owner's Codex settings may act unasked, and one for each tool that has
-/// its own: those of their own file, and of a project's where they trust the project, since Codex reads it only then.
-/// ceiling: tables and dotted keys are read, a tool inside a server written as one `{ … }` value is not.
-fn codex_approvals(home: &Path, repo: &Path) -> BTreeSet<String> {
-    let read = |dir: &Path| std::fs::read_to_string(dir.join("config.toml")).unwrap_or_default();
-    // each setting by its whole name, with what it is set to
-    let settings = |text: &str| -> Vec<(Vec<String>, String)> {
-        let names = |s: &str| -> Vec<String> {
-            let mut quote = None;
-            let mut out = vec![String::new()];
-            for c in s.trim().chars() {
-                match (quote, c) {
-                    (Some(q), c) if q == c => quote = None,
-                    (None, '"' | '\'') => quote = Some(c),
-                    (None, '.') => out.push(String::new()),
-                    (None, c) if c.is_whitespace() => {}
-                    (_, c) => out.last_mut().expect("starts with one").push(c),
-                }
-            }
-            out
-        };
-        let mut table = Vec::new();
-        let mut all = Vec::new();
-        for line in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
-            if let Some(name) = line.strip_prefix('[').and_then(|l| l.split_once(']')) {
-                table = names(name.0);
-                all.push((table.clone(), String::new()));
-            } else if let Some((key, value)) = line.split_once('=') {
-                all.push(([table.clone(), names(key)].concat(), value.trim().into()));
+/// Each setting of a TOML text by its whole name, with its value as written; a table has none.
+/// ceiling: read line by line, so a value that goes on over several lines is known by its first.
+fn toml_settings(text: &str) -> Vec<(Vec<String>, String)> {
+    let names = |s: &str| -> Vec<String> {
+        let mut quote = None;
+        let mut out = vec![String::new()];
+        for c in s.trim().chars() {
+            match (quote, c) {
+                (Some(q), c) if q == c => quote = None,
+                (None, '"' | '\'') => quote = Some(c),
+                (None, '.') => out.push(String::new()),
+                (None, c) if c.is_whitespace() => {}
+                (_, c) => out.last_mut().expect("starts with one").push(c),
             }
         }
-        all
+        out
     };
-    let mut all = settings(&read(home));
-    let trusted = |dir: &Path| {
-        all.iter().any(|(name, value)| {
-            matches!(&name[..], [a, path, b] if a == "projects" && b == "trust_level" && Path::new(path) == dir)
-                && value.contains("trusted")
-                && !value.contains("untrusted")
+    let mut table = Vec::new();
+    let mut all = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.split_once(']')) {
+            table = names(name.0);
+            all.push((table.clone(), String::new()));
+        } else if let Some((key, value)) = line.split_once('=') {
+            all.push(([table.clone(), names(key)].concat(), value.trim().into()));
+        }
+    }
+    all
+}
+
+/// Settings that have Codex ask before it uses a connected service, whatever its owner saved there: for each server in
+/// their own settings, and in the project's where they trust it (Codex reads it only then, and does not start on a
+/// setting for a server it knows nothing else of), for each tool with an answer of its own, and for the ChatGPT apps.
+/// ceiling: not for servers written as one `mcp_servers = { … }`.
+fn codex_asks_first(home: &Path, repo: &Path) -> Vec<String> {
+    let read = |dir: &Path| std::fs::read_to_string(dir.join("config.toml")).unwrap_or_default();
+    let mut all = toml_settings(&read(home));
+    // the project is the folder and what it is in, up to where git has it; the nearest word on trust counts
+    let real = repo.canonicalize().unwrap_or_else(|_| repo.into());
+    let top = real.ancestors().position(|d| d.join(".git").exists()).unwrap_or(0);
+    let dirs: Vec<&Path> = real.ancestors().take(top + 1).collect();
+    let word = |dir: &&Path| {
+        all.iter().find_map(|(name, value)| match &name[..] {
+            [a, path, b] if a == "projects" && b == "trust_level" && [*dir, repo].contains(&Path::new(path)) => {
+                Some(value.trim_matches(|c: char| !c.is_alphanumeric()) == "trusted")
+            }
+            _ => None,
         })
     };
-    let real = repo.canonicalize().unwrap_or_else(|_| repo.into());
-    if repo.ancestors().chain(real.ancestors()).any(trusted) {
-        let dirs = repo.ancestors().filter(|d| d.join(".codex") != home);
-        all.extend(dirs.flat_map(|d| settings(&read(&d.join(".codex")))));
+    if dirs.iter().find_map(word) == Some(true) {
+        let own = dirs.iter().map(|d| d.join(".codex")).filter(|d| d != home);
+        all.extend(own.flat_map(|d| toml_settings(&read(&d))));
     }
-    let plain = |s: &String| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
-    let mut out = BTreeSet::new();
-    for (name, _) in &all {
-        if let [a, server, rest @ ..] = &name[..]
-            && a == "mcp_servers"
-            && plain(server)
-        {
-            out.insert(format!("mcp_servers.{server}.default_tools_approval_mode"));
-            if let [b, tool, ..] = rest
-                && b == "tools"
-                && plain(tool)
-            {
-                out.insert(format!("mcp_servers.{server}.tools.{tool}.approval_mode"));
+    let inner = regex::Regex::new(r#"(?:"([^"]+)"|'([^']+)'|([\w-]+))\s*=\s*\{"#).expect("a fixed pattern");
+    let mut found: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::from([(("apps", "_default"), BTreeSet::new())]);
+    for (name, value) in &all {
+        let name: Vec<&str> = name.iter().map(String::as_str).collect();
+        if let [kind @ ("mcp_servers" | "apps"), service, rest @ ..] = &name[..] {
+            // Codex has no server by another kind of name
+            if *kind == "mcp_servers" && !service.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
+                continue;
+            }
+            let tools = found.entry((*kind, *service)).or_default();
+            if let ["tools", tool, ..] = rest {
+                tools.insert(*tool);
+            } else if value.starts_with('{') {
+                // one that is no tool's name does no harm
+                let names = inner.captures_iter(value).filter_map(|c| (1..4).find_map(|i| c.get(i)));
+                tools.extend(names.map(|m| m.as_str()));
             }
         }
     }
+    let quoted = |name: &str| serde_json::json!(name).to_string();
+    let one = |service: &str, tools: &BTreeSet<&str>| {
+        let tools = tools
+            .iter()
+            .map(|t| format!("{}={{approval_mode=\"prompt\"}}", quoted(t)));
+        let tools = match tools.collect::<Vec<_>>().join(",") {
+            none if none.is_empty() => none,
+            some => format!(",tools={{{some}}}"),
+        };
+        format!("{service}={{default_tools_approval_mode=\"prompt\"{tools}}}")
+    };
+    let mut out: Vec<String> = found
+        .iter()
+        .filter(|((kind, _), _)| *kind == "mcp_servers")
+        .map(|((_, server), tools)| format!("mcp_servers.{}", one(server, tools)))
+        .collect();
+    let apps = found.iter().filter(|((kind, _), _)| *kind == "apps");
+    let apps: Vec<String> = apps.map(|((_, app), tools)| one(&quoted(app), tools)).collect();
+    out.push(format!("apps={{{}}}", apps.join(",")));
     out
 }
 
@@ -460,7 +497,14 @@ impl Session {
         let is_remote = self.is_remote();
         let adapter = request.agent.spec().adapter;
         if is_remote {
-            if self.is_strict(adapter) {
+            if self.firm_access && adapter == Adapter::Codex {
+                return Err(
+                    "@codex works through Ringo's own local tools here, which a remote target does not have; use \
+                     @claude, or switch to `/env local`"
+                        .into(),
+                );
+            }
+            if self.native_strict {
                 return Err(
                     "strict mode requires Ringo's local tool server, which is not available on remote targets; turn off strict mode or switch to `/env local`"
                         .into(),
@@ -487,7 +531,8 @@ impl Session {
         }
         self.jobs[request.id - 1].workbench_offered =
             native_tools.is_some() && matches!(adapter, Adapter::Claude | Adapter::Codex);
-        let strict = !is_remote && self.is_strict(adapter) && native_tools.is_some();
+        let no_shell = self.firm_access && adapter == Adapter::Codex; // also in a turn that is not given the tool
+        let strict = !is_remote && (no_shell || self.native_strict && native_tools.is_some());
         let whole = native_tools.is_some() && self.has_whole_tool(adapter);
         let cli_tools = !is_remote
             && self.native_cli
@@ -718,8 +763,8 @@ impl Session {
                 }
                 if self.firm_access {
                     // The servers in the owner's Codex settings load too, and may be set there to act unasked.
-                    for key in codex_approvals(self.codex_home_of(agent), &self.repo) {
-                        cmd.args(["-c", &format!("{key}=\"prompt\"")]);
+                    for setting in codex_asks_first(self.codex_home_of(agent), &self.repo) {
+                        cmd.args(["-c", &setting]);
                     }
                 }
                 if strict {
@@ -800,6 +845,10 @@ impl Session {
                 ]);
                 if !connectors {
                     cmd.args(["-c", "features.plugins=false", "-c", "features.apps=false"]);
+                } else if self.firm_access && self.mode != Mode::Full {
+                    // Their servers are named in no settings file, so there is no telling Codex to ask about them, and
+                    // one of them uses the whole computer. The owner's own servers and the ChatGPT apps stay.
+                    cmd.args(["-c", "features.plugins=false"]);
                 }
                 // Image generation, and goals (an aim Codex pursues by itself over many turns), are tools no turn here
                 // uses: 14,733 tokens a trivial turn with them, 13,564 without (codex-cli 0.166.0).
@@ -1076,7 +1125,7 @@ impl Session {
                 if !edits {
                     deny.extend(["Bash", "Edit", "Write", "NotebookEdit"]);
                     if self.firm_access {
-                        deny.push("Monitor"); // it runs commands too
+                        deny.extend(["Monitor", "PowerShell"]); // they run commands too
                     }
                 }
                 if !self.web_access {
