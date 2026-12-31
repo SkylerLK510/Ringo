@@ -353,6 +353,31 @@ pub fn agy_limit(text: &str, now: u64) -> Option<Limit> {
     })
 }
 
+/// A limit in the words a program without a protocol for it fails with, such as Grok Build, whose own are here
+/// (xai-org/grok-build, `sampling/error.rs`): "You've reached your free Grok Build usage limit for now", "You've hit the
+/// rate limit for your plan". `said` is what it failed with, never an agent's reply. No reset time is in them.
+pub fn limit_in_words(agent: &'static str, said: &str) -> Option<Limit> {
+    static USAGE: OnceLock<Regex> = OnceLock::new();
+    static RATE: OnceLock<Regex> = OnceLock::new();
+    let lower = said.to_ascii_lowercase();
+    let usage = r"\b(?:reached|hit|exceeded|exhausted)\b[^.\n]{0,60}\busage limit|usage limit (?:reached|hit|exceeded)|usage[- ](?:balance )?exhausted|rate limit for your plan|out of credits|spending limit|quota[ _](?:exceeded|exhausted)|exceeded your[^.\n]{0,40}quota|insufficient_quota";
+    let kind = if regex(&USAGE, usage).is_match(&lower) {
+        LimitKind::Usage
+    } else if regex(&RATE, r"\brate[- ]limit|too many requests").is_match(&lower) {
+        LimitKind::Rate
+    } else if lower.contains("overloaded") {
+        LimitKind::Overloaded
+    } else {
+        return None;
+    };
+    Some(Limit {
+        agent,
+        kind,
+        resets_at: None,
+        message: crate::parse::short(said, 200),
+    })
+}
+
 /// The reasoning effort a Codex thread would run with when the tier names none, so it can be sent on every
 /// `turn/start`: `effort` there "overrides this turn and subsequent turns", and a thread that is resumed reports the
 /// last one sent, whatever `-c model_reasoning_effort` the process was launched with (codex-cli 0.170.0, checked live:
@@ -531,6 +556,33 @@ mod tests {
             codex_reset_from_snapshot(&json!({"primary": {"usedPercent": 100, "resetsAt": NOW - 10}}), NOW),
             None
         );
+    }
+
+    #[test]
+    fn a_limit_is_known_by_the_words_a_program_fails_with() {
+        let kind = |said: &str| limit_in_words("grok", said).map(|l| l.kind);
+        for usage in [
+            "exit 1: You\u{2019}ve reached your free Grok Build usage limit for now. Get SuperGrok for much higher limits, or try again later: https://grok.com/supergrok?referrer=grok-build",
+            "Rate limited: You've hit your usage limit: Get Cursor Pro for more Agent usage, unlimited Tab, and more.",
+            "You\u{2019}ve hit the rate limit for your plan. Upgrade your account or try again later.",
+            "Grok Build usage limit reached",
+            "subscription:free-usage-exhausted",
+            "You exceeded your current quota, please check your plan",
+        ] {
+            assert_eq!(kind(usage), Some(LimitKind::Usage), "{usage}");
+        }
+        assert_eq!(kind("rate_limit_error: rate limit exceeded"), Some(LimitKind::Rate));
+        assert_eq!(
+            kind("Model is temporarily overloaded. Try again in a moment."),
+            Some(LimitKind::Overloaded)
+        );
+        for other in [
+            "exit 1: Not signed in. Run grok login",
+            "no final reply",
+            "exit 101: panicked at src/limit.rs",
+        ] {
+            assert_eq!(kind(other), None, "{other}");
+        }
     }
 
     #[test]

@@ -5583,6 +5583,10 @@ impl Session {
         trace: Option<PathBuf>,
     ) -> Result<(), String> {
         let style = parser.style();
+        let whose = match self.jobs[id - 1].kind {
+            Kind::Agent { agent, .. } if matches!(style, Style::Plain | Style::Acp) => Some(agent.name()),
+            _ => None,
+        };
         let dir = self.jobs[id - 1].dir.clone();
         // A setup failure must not leave the job Running: no child exists to end it, so a later turn would be
         // refused as busy and /kill would have no process to stop. Mark it failed here, as the spawn path below does.
@@ -5898,6 +5902,21 @@ impl Session {
                     Err(e) => Status::Failed(e.to_string()),
                 }
             };
+            // A program with no protocol for its limits says one in what it failed with. A plain one may print that where
+            // its reply goes, as its last line, and says that it failed by its exit alone.
+            if let (Some(agent), Status::Failed(why)) = (whose, &status) {
+                let failed = style == Style::Plain && exit.as_ref().is_ok_and(|code| !code.success());
+                let last = parser.reply().trim_end().lines().last().filter(|_| failed);
+                let gist = parse::stderr_gist(&stderr_tail(&dir.join("stderr.txt")));
+                let said = [Some(why.as_str()), gist.as_deref(), last];
+                let limit = said
+                    .into_iter()
+                    .flatten()
+                    .find_map(|s| limits::limit_in_words(agent, s));
+                if let Some(limit) = limit {
+                    let _ = tx.send(Event::Note(id, Note::Limit(limit)));
+                }
+            }
             if let Some(code) = sigterm_exit {
                 // A numeric 143 and an OS-reported signal carry different evidence. Neither identifies a sender.
                 let diagnostic = serde_json::json!({
