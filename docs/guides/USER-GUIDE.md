@@ -128,8 +128,9 @@ agent's settings.
 | `full` | run any command on your machine, except those an always-ask rule names |
 
 Shift-Tab cycles the first three, `/mode ask|auto|read|full` sets one, and `/auto` turns auto on (never off: `/mode ask` does). A new mode
-applies to the turns started after it and is remembered for next time. Codex cannot stop to ask, so in `ask` mode it
-changes files in this folder but has no network. Grok runs only as `@grok!` in `auto` mode. Its tools run
+applies to the turns started after it and is remembered for next time. This mode is the one that counts: what you
+allowed for good in an agent's own app does not carry over ([how, agent by
+agent](../reference/SHELL.md#modes-and-permissions)). Grok runs only as `@grok!` in `auto` mode. Its tools run
 with automatic approval inside the job's worktree.
 
 `full` is never remembered and has to be typed. It works when Ringo was started with `RINGO_NATIVE_TOOLS=1`, where

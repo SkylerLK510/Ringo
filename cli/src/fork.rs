@@ -491,6 +491,7 @@ impl Session {
         forked.native_choice = self.native_choice;
         forked.native_strict = self.native_strict;
         forked.firm_access = self.firm_access;
+        forked.folder_edits_go = self.folder_edits_go;
         forked.observe_decisions = self.observe_decisions;
         forked.selected_task = self.selected_task.clone();
         forked.backend = self.backend.clone();

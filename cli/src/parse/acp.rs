@@ -1,9 +1,9 @@
 //! Agent Client Protocol: JSON-RPC 2.0, one message a line, over the agent's stdin and stdout.
 
-use super::{FAILED, NULL, Note, Parser, Permission, STARTED, edit_rows, preview, s, short};
+use super::{FAILED, NULL, Note, Parser, Permission, ReasoningScope, STARTED, edit_rows, preview, s, short, u};
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 
 /// Protocol version Ringo speaks. An agent that answers with another is stopped.
 const PROTOCOL_VERSION: u64 = 1;
@@ -24,6 +24,7 @@ enum Step {
     Session = 3,
     Prompt = 4,
     Over = 5,
+    Setup = 6,
 }
 
 #[derive(Default)]
@@ -40,6 +41,71 @@ pub(super) struct AcpState {
     saved_login: bool,
     session: String,
     calls: HashMap<String, Call>,
+    /// The calls the owner was asked about.
+    asked: HashSet<String>,
+    /// The last of them that did not go ahead, by its title.
+    refused: String,
+    /// Say when a command ran that nobody asked about.
+    pub(super) tells_unasked: bool,
+    /// The model the owner chose, for an agent that lists its models.
+    pub(super) model: Option<String>,
+    /// Requests that go before the prompt.
+    setup: VecDeque<(&'static str, Value)>,
+    /// Antigravity, which is known better than the protocol tells.
+    pub(super) agy: Option<Agy>,
+}
+
+/// How Antigravity is started so that it asks Ringo about everything (`agy acp`).
+pub struct Agy {
+    /// The folder it was told to read its settings from and to keep its log in. They are Ringo's: `agy acp` takes no
+    /// `--settings`, and what the owner allowed in their own file would go ahead unasked (checked live, agy 1.6.7).
+    pub folder: PathBuf,
+    /// Requests that go before the prompt: the model, its effort and its mode.
+    pub setup: VecDeque<(&'static str, Value)>,
+}
+
+/// The part of a session's answer that says which models there are: a list of its own, or a choice among others.
+fn model_choice(session: &Value) -> Option<&Value> {
+    let choices = session.get("configOptions")?.as_array()?;
+    choices
+        .iter()
+        .find(|c| s(c, "category") == "model" || s(c, "id") == "model")
+}
+
+/// The models an ACP agent offers, from its answer to `session/new`: the name to choose it by, what it is called, and
+/// whether it runs now.
+pub(crate) fn acp_models(session: &Value) -> Vec<(String, String, bool)> {
+    let list = |v: Option<&Value>| v.and_then(Value::as_array).cloned().unwrap_or_default();
+    let (all, key, now) = match model_choice(session) {
+        Some(choice) => {
+            // a choice may be in groups
+            let options = list(choice.get("options")).into_iter();
+            let flat = options.flat_map(|o| match o.get("options") {
+                Some(inner) => list(Some(inner)),
+                None => vec![o],
+            });
+            (flat.collect(), "value", s(choice, "currentValue"))
+        }
+        None => {
+            let now = session.pointer("/models/currentModelId").and_then(Value::as_str);
+            let all = list(session.pointer("/models/availableModels"));
+            (all, "modelId", now.unwrap_or_default())
+        }
+    };
+    let one = |m: Value| (s(&m, key).to_string(), s(&m, "name").to_string(), s(&m, key) == now);
+    all.into_iter().map(one).filter(|(id, ..)| !id.is_empty()).collect()
+}
+
+/// The request that has the session run on `model`, when it offers it.
+fn choose_model(session: &Value, model: &str) -> Option<(&'static str, Value)> {
+    acp_models(session).iter().find(|(id, ..)| id == model)?;
+    Some(match model_choice(session) {
+        Some(choice) => (
+            "session/set_config_option",
+            json!({"configId": s(choice, "id"), "value": model}),
+        ),
+        None => ("session/set_model", json!({"modelId": model})),
+    })
 }
 
 /// What is known of a tool call: an update names only what is new.
@@ -54,6 +120,11 @@ struct Call {
 }
 
 impl Call {
+    /// Whether it failed at a no. Antigravity's words for it: "user denied permission to run command".
+    fn was_denied(&self) -> bool {
+        self.content.to_string().contains("denied permission")
+    }
+
     fn take(&mut self, update: &Value) {
         for (kept, key) in [
             (&mut self.title, "title"),
@@ -158,6 +229,76 @@ impl Call {
             what.push_str(&format!("\nfiles: {}", bounded(&places.join(", "))));
         }
         what
+    }
+}
+
+impl Call {
+    /// Antigravity's title for a file is `File a.rs`, whatever it does to it.
+    fn named_as_agy_does(&mut self) {
+        if let Some(file) = self.title.strip_prefix("File ")
+            && !self.name.is_empty()
+        {
+            self.title = format!("{} {file}", self.name);
+        }
+    }
+
+    /// The question as one about a command, an edit or a connected service, which rules can stand for: Antigravity says
+    /// which it is.
+    fn of_agy(&self, mut p: Permission, cwd: &str) -> Permission {
+        let text = |key: &str| s(&self.input, key).to_string();
+        let places: Vec<&str> = self
+            .locations
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|l| s(l, "path"))
+            .collect();
+        match (self.kind.as_str(), &places[..]) {
+            ("execute", _) if !text("CommandLine").is_empty() => {
+                let command = text("CommandLine");
+                p.what = format!("Bash {command}");
+                p.rule = format!("Bash({command})");
+                p.tool = "Bash".into();
+                p.input["command"] = command.into();
+            }
+            ("execute", _) if !text("ToolName").is_empty() => {
+                p.tool = format!("mcp__{}__{}", text("ServerName"), text("ToolName"));
+                p.rule = p.tool.clone();
+                let given = self.input.get("Arguments").unwrap_or(&NULL);
+                p.what = bounded(&format!("{} {given}", p.tool));
+            }
+            ("edit", [path]) if Path::new(path).is_absolute() => {
+                p.tool = "Edit".into();
+                p.input["file_path"] = (*path).into();
+                let diff = self
+                    .content
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|c| s(c, "type") == "diff");
+                let rows = diff
+                    .map(|d| edit_rows(s(d, "oldText"), s(d, "newText")))
+                    .unwrap_or_default();
+                p.what = format!("Edit {path}{}", preview(&rows, 40));
+                // a yes for the session is for every file of the folder, and outside it for this one
+                let real = |path: &str| crate::resolved(Path::new(path));
+                p.rule = match real(path).starts_with(real(cwd)) {
+                    true => "Edit".into(),
+                    false => format!("Edit({path})"),
+                };
+            }
+            _ => {}
+        }
+        p
+    }
+}
+
+fn agy_tokens(usage: &Value) -> super::Tokens {
+    super::Tokens {
+        input: u(usage, "inputTokens"),
+        cache_read: u(usage, "cachedReadTokens"),
+        cache_write: u(usage, "cachedWriteTokens"),
+        output: u(usage, "outputTokens"),
     }
 }
 
@@ -295,8 +436,9 @@ impl Parser {
     }
 
     /// The permission request as the owner sees it. No rule stands for it, so each one is asked.
-    fn acp_permission(&self, id: &Value, params: &Value) -> Permission {
+    fn acp_permission(&mut self, id: &Value, params: &Value) -> Permission {
         let update = params.get("toolCall").unwrap_or(&NULL);
+        self.acp.asked.insert(s(update, "toolCallId").to_string());
         let known = self.acp.calls.get(s(update, "toolCallId"));
         let mut call = known.cloned().unwrap_or_default();
         call.take(update);
@@ -310,13 +452,18 @@ impl Parser {
         if once.is_null() {
             what.push_str("\n(it offers no yes for this once, so a yes only stops it)");
         }
-        Permission {
+        let input = json!({"allowOnce": once, "rejectOnce": option("reject_once"), "wants": call.wants()});
+        let p = Permission {
             id: id.to_string(),
             tool: "acp".into(),
-            input: json!({"allowOnce": once, "rejectOnce": option("reject_once"), "wants": call.wants()}),
+            input,
             what,
             rule: String::new(),
             ..Permission::default()
+        };
+        match self.acp.agy.is_some() && !once.is_null() {
+            true => call.of_agy(p, &self.acp.cwd),
+            false => p,
         }
     }
 
@@ -344,6 +491,11 @@ impl Parser {
                          the files and not what was said"
                     ))];
                 }
+            }
+            if self.acp.agy.is_some()
+                && let Some(limit) = crate::limits::agy_limit(&why, self.clock.unix)
+            {
+                return self.limit_hit(limit);
             }
             return self.fail(match must_sign_in || step == Step::Auth {
                 true => format!("not signed in ({why}): sign in with the agent's own command"),
@@ -414,24 +566,80 @@ impl Parser {
                 let Some(session) = new.or_else(|| self.acp.resume.clone()) else {
                     return self.fail("acp: the session answer names no session".into());
                 };
+                if let Some(agy) = &self.acp.agy
+                    && !agy.folder.join("log").is_dir()
+                {
+                    return self.fail(
+                        "this version of Antigravity did not take Ringo's rules, so it was not given the task: run \
+                         `agy update`"
+                            .into(),
+                    );
+                }
                 self.acp.session = session.clone();
-                self.acp.step = Step::Prompt;
-                let prompt = json!([{"type": "text", "text": self.acp.prompt}]);
-                let params = json!({"sessionId": session, "prompt": prompt});
-                self.writes.push(request(Step::Prompt, "session/prompt", params));
+                if let Some(agy) = &mut self.acp.agy {
+                    self.acp.setup = std::mem::take(&mut agy.setup);
+                }
+                if let Some(model) = self.acp.model.take() {
+                    match choose_model(result, &model) {
+                        Some(ask) => self.acp.setup.push_back(ask),
+                        None => return self.fail(format!("this agent does not offer the model {model}")),
+                    }
+                }
+                self.acp_go_on();
                 vec![Note::Session(session)]
+            }
+            Step::Setup => {
+                self.acp_go_on();
+                Vec::new()
             }
             Step::Prompt | Step::Over => {
                 self.acp.step = Step::Over;
                 self.completed = 1;
-                match s(result, "stopReason") {
+                let mut notes = Vec::new();
+                if self.acp.agy.is_some() {
+                    let usage = result.get("usage").unwrap_or(&NULL);
+                    notes.push(match u(usage, "totalTokens") {
+                        0 => Note::Uncounted,
+                        _ => Note::Tokens(agy_tokens(usage)),
+                    });
+                    notes.extend(usage.get("thoughtTokens").and_then(Value::as_u64).map(|tokens| {
+                        let scope = ReasoningScope::ResultTotal;
+                        Note::ReasoningReported { tokens, scope }
+                    }));
+                }
+                notes.extend(match s(result, "stopReason") {
                     "" => self.fail("acp: the turn ended with no stopReason".into()),
+                    // Antigravity stops at a no and says nothing
+                    "end_turn" if self.reply.trim().is_empty() && !self.acp.refused.is_empty() => {
+                        self.reply = format!("It stopped here, as this was not allowed: {}", self.acp.refused);
+                        vec![Note::Reply(self.reply.clone())]
+                    }
                     "end_turn" if self.reply.trim().is_empty() => self.fail("no final reply".into()),
                     "end_turn" => vec![Note::Reply(self.reply.clone())],
                     reason => self.fail(format!("the agent stopped early ({})", short(reason, 80))),
-                }
+                });
+                notes
             }
         }
+    }
+
+    /// The next request of an open session: what is set up first, then the prompt.
+    fn acp_go_on(&mut self) {
+        let session = self.acp.session.as_str();
+        let next = self.acp.setup.pop_front();
+        let (step, method, params) = match next {
+            Some((method, mut params)) => {
+                params["sessionId"] = session.into();
+                (Step::Setup, method, params)
+            }
+            None => {
+                let prompt = json!([{"type": "text", "text": self.acp.prompt}]);
+                let params = json!({"sessionId": session, "prompt": prompt});
+                (Step::Prompt, "session/prompt", params)
+            }
+        };
+        self.acp.step = step;
+        self.writes.push(request(step, method, params));
     }
 
     /// Asks for the turn's session: a new one, or the one it goes on with. Signing in comes only after the agent says
@@ -473,7 +681,11 @@ impl Parser {
             "usage_update" => {
                 let n = |key| update.get(key).and_then(Value::as_u64);
                 let (used, size) = (n("used").map(Note::Context), n("size").map(Note::Window));
-                used.into_iter().chain(size).collect()
+                // Antigravity adds what the turn has used so far, after each call of its model
+                let turn = update.pointer("/_meta/antigravity/turnUsage");
+                let turn = turn.filter(|_| self.acp.agy.is_some()).map(agy_tokens);
+                let live = turn.into_iter().flat_map(|t| [Note::Call, Note::Live(t)]);
+                used.into_iter().chain(size).chain(live).collect()
             }
             "user_message_chunk"
             | "plan"
@@ -489,10 +701,18 @@ impl Parser {
     fn acp_call(&mut self, update: &Value) -> Vec<Note> {
         let id = s(update, "toolCallId").to_string();
         let first = !self.acp.calls.contains_key(&id);
+        let was_asked = self.acp.asked.contains(&id);
+        let unasked = self.acp.tells_unasked && s(update, "status") == "completed" && !was_asked;
         let call = self.acp.calls.entry(id).or_default();
         call.take(update);
+        if self.acp.agy.is_some() {
+            call.named_as_agy_does();
+        }
         let (title, kind) = (short(&call.title, 200), call.kind.as_str());
         let shown = if title.is_empty() { "a tool" } else { title.as_str() };
+        if self.acp.agy.is_some() && was_asked && s(update, "status") == "failed" && call.was_denied() {
+            self.acp.refused = shown.to_string();
+        }
         let step = match s(update, "status") {
             "completed" => Some(shown.to_string()),
             "failed" => Some(format!("{FAILED}{shown}")),
@@ -506,6 +726,11 @@ impl Parser {
                 "read" => notes.push(Note::Read(path)),
                 _ => {}
             }
+        }
+        if unasked && kind == "execute" {
+            notes.push(Note::Log(format!(
+                "it ran this without asking, as its own settings let it: {shown}. Ringo cannot hold this agent back"
+            )));
         }
         notes.extend(step.map(Note::Step));
         notes

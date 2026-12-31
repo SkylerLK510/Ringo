@@ -3049,3 +3049,120 @@ fn what_a_command_printed_is_told_only_when_asked_for_and_without_secrets() {
         }
     }
 }
+
+#[test]
+fn an_acp_agent_is_put_on_the_chosen_model_before_the_prompt() {
+    let init = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#;
+    let listed = json!({"sessionId": "s1", "models": {"currentModelId": "a",
+        "availableModels": [{"modelId": "a", "name": "A"}, {"modelId": "b/2", "name": "B 2"}]}});
+    let choice = json!({"sessionId": "s1", "configOptions": [
+        {"id": "mode", "category": "mode", "currentValue": "ask", "options": [{"value": "ask", "name": "Ask"}]},
+        {"id": "llm", "category": "model", "currentValue": "a", "options": [
+            {"value": "a", "name": "A"}, {"group": "more", "name": "More", "options": [{"value": "b/2", "name": "B 2"}]}]}]});
+    for (session, wanted) in [
+        (listed, [r#""method":"session/set_model""#, r#""modelId":"b/2""#]),
+        (choice, [r#""configId":"llm""#, r#""value":"b/2""#]),
+    ] {
+        let all = [("a".into(), "A".into(), true), ("b/2".into(), "B 2".into(), false)];
+        assert_eq!(super::acp_models(&session), all);
+        let session = json!({"jsonrpc": "2.0", "id": 3, "result": session}).to_string();
+        let mut p = acp(None, json!([])).on_model(Some("b/2".into()));
+        acp_step(&mut p, init);
+        let (_, sent) = acp_step(&mut p, &session);
+        assert!(wanted.iter().all(|w| sent.contains(w)) && !p.acp_prompted(), "{sent}");
+        assert!(sent.contains(r#""sessionId":"s1""#));
+        let (_, sent) = acp_step(&mut p, r#"{"jsonrpc":"2.0","id":6,"result":{}}"#);
+        assert!(sent.contains("session/prompt"));
+        // no other model in its place
+        let mut p = acp(None, json!([])).on_model(Some("c".into()));
+        acp_step(&mut p, init);
+        let (notes, sent) = acp_step(&mut p, &session);
+        assert!(fails(&notes) && sent.is_empty());
+    }
+}
+
+#[test]
+fn antigravity_over_acp_is_set_up_then_asked_and_its_tokens_are_the_turns() {
+    let folder = std::env::temp_dir().join(format!("ringo-agy-{}", crate::task::request_id()));
+    let start = |folder: &std::path::Path| {
+        let setup = [("session/set_mode", json!({"modeId": "default"}))].into();
+        let folder = folder.to_path_buf();
+        acp(Some("old"), json!([])).with_agy(Some(Agy { folder, setup }))
+    };
+    let init = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,
+        "agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}"#
+        .replace('\n', "");
+
+    // one that did not take Ringo's folder has not got its rules either
+    let mut p = start(&folder);
+    assert!(acp_step(&mut p, &init).1.contains("session/resume"));
+    let (notes, sent) = acp_step(&mut p, ACP_SESSION);
+    assert!(fails(&notes) && !sent.contains("session/prompt"));
+
+    std::fs::create_dir_all(folder.join("log")).unwrap();
+    let mut p = start(&folder);
+    p.line(&init);
+    p.take_writes();
+    let (_, sent) = acp_step(&mut p, ACP_SESSION);
+    assert!(sent.contains("session/set_mode") && sent.contains(r#""sessionId":"s1""#) && !p.acp_prompted());
+    let (_, sent) = acp_step(&mut p, r#"{"jsonrpc":"2.0","id":6,"result":{}}"#);
+    assert!(sent.contains("session/prompt"));
+
+    let usage = r#"{"sessionUpdate":"usage_update","used":90,"size":1000,"_meta":{"antigravity":{"turnUsage":
+        {"inputTokens":40,"outputTokens":5,"cachedReadTokens":45,"totalTokens":90}}}}"#
+        .replace('\n', "");
+    let so_far = Tokens {
+        input: 40,
+        cache_read: 45,
+        cache_write: 0,
+        output: 5,
+    };
+    assert!(p.line(&acp_update(&usage)).contains(&Note::Live(so_far)));
+    p.line(&acp_says("done"));
+    let end = r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","usage":
+        {"inputTokens":40,"outputTokens":5,"cachedReadTokens":45,"totalTokens":90}}}"#
+        .replace('\n', "");
+    let notes = p.line(&end);
+    assert!(notes.contains(&Note::Tokens(so_far)) && p.finish().is_ok(), "{notes:?}");
+
+    // it ends its turn at a no, with nothing said
+    let mut p = start(&folder);
+    let failed =
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"c","kind":"execute","title":"git push","status":"failed",
+        "content":[{"type":"content","content":{"type":"text","text":"user denied permission to run command"}}]}"#
+            .replace('\n', "");
+    let asks = r#"{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"s1",
+        "toolCall":{"toolCallId":"c"},"options":[]}}"#
+        .replace('\n', "");
+    let set_up = r#"{"jsonrpc":"2.0","id":6,"result":{}}"#;
+    for line in [&init, ACP_SESSION, set_up, &asks, &acp_update(&failed), ACP_END] {
+        p.line(line);
+    }
+    assert!(p.finish().is_ok() && p.reply().contains("not allowed: git push"));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_command_an_acp_agent_ran_without_asking_is_said_where_that_matters() {
+    let call = |id: &str, status: &str| {
+        acp_update(&format!(
+            r#"{{"sessionUpdate":"tool_call","toolCallId":"{id}","kind":"execute","title":"git push","status":"{status}"}}"#
+        ))
+    };
+    let asks = r#"{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"s1",
+        "toolCall":{"toolCallId":"asked"},"options":[]}}"#
+        .replace('\n', "");
+    for tells in [true, false] {
+        let mut p = acp(None, json!([])).telling_unasked(tells);
+        for line in [ACP_INIT, ACP_SESSION, &call("asked", "pending"), &asks] {
+            p.line(line);
+        }
+        let said = |notes: Vec<Note>| {
+            notes
+                .iter()
+                .any(|n| matches!(n, Note::Log(l) if l.contains("without asking")))
+        };
+        assert!(!said(p.line(&call("asked", "completed"))));
+        assert_eq!(said(p.line(&call("quiet", "completed"))), tells);
+    }
+}

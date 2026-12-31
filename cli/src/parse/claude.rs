@@ -456,6 +456,13 @@ impl Parser {
                     Some(t) => format!("{name} {t}"),
                     None => format!("{name} {input}"),
                 };
+                // an edit is agreed to by what it changes, and not by the file's name alone
+                let rows = match tool.as_str() {
+                    "Edit" => super::edit_rows(s(input, "old_string"), s(input, "new_string")),
+                    "Write" => super::edit_rows("", s(input, "content")),
+                    _ => Vec::new(),
+                };
+                let what = what + &super::preview(&rows, 40);
                 let rule = r
                     .get("permission_suggestions")
                     .and_then(Value::as_array)

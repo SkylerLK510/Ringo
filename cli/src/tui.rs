@@ -8782,6 +8782,7 @@ pub fn run(start: Start) -> ExitCode {
         Ok(mut s) => {
             // this binary (native pipelines unless a release says otherwise), as its own version keeps it
             s.pipeline = Some(vec![crate::updates::own_binary(&exe).into()]);
+            s.hold_agents_to_the_mode();
             s
         }
         Err(e) => {

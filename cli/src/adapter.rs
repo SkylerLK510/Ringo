@@ -172,7 +172,7 @@ pub trait AdapterProtocol: Send + Sync {
             None => agent_name.to_string(),
         };
         Some(format!(
-            "{display} cannot request permission for tools in ask mode. Choose an ask-capable agent, or switch to /mode auto to run @{agent_name}! with tool approval."
+            "{display} has no way to ask before it acts, so it does not run in ask mode. Switch to auto mode for @{agent_name}!, or choose another agent."
         ))
     }
 }
