@@ -37,6 +37,15 @@ impl Session {
         if job.talk || source < self.start || job.peer_task != self.selected_task {
             return Err("cannot transfer a discussion or a superseded task".into());
         }
+        let Kind::Agent {
+            agent: source_agent, ..
+        } = job.kind
+        else {
+            return Err("cannot transfer a non-agent turn".into());
+        };
+        if source_agent.apart_from(target) {
+            return Err("cannot hand off across separate accounts".into());
+        }
         if !target
             .spec()
             .adapter
@@ -115,6 +124,9 @@ impl Session {
                     Some("task or conversation changed")
                 } else if !configured.contains(&target) {
                     Some("peer removed from setup")
+                } else if matches!(job.kind, Kind::Agent { agent: source_agent, .. } if source_agent.apart_from(target))
+                {
+                    Some("cannot hand off across separate accounts")
                 } else if billing::bills_key(&self.root, target) {
                     // /billing was turned on after the handoff was queued: only the owner starts such a turn
                     Some("handoff requires a peer with verifiable subscription sign-in")
@@ -232,5 +244,61 @@ mod tests {
         ] {
             assert_eq!((restrict(Mode::Full, other), restrict(other, Mode::Full)), (both, both));
         }
+    }
+
+    #[test]
+    fn queue_transfer_refuses_handoff_across_separate_accounts() {
+        let root = std::env::temp_dir().join(format!("ringo-handoff-apart-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let state = root.join("state");
+        let home = root.join("home");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let claude = Agent::from_name("claude").unwrap();
+        let codex = Agent::from_name("codex").unwrap();
+
+        let mut spec = claude.spec().clone();
+        spec.name = "claude-handoff-apart-test".into();
+        spec.custom = true;
+        spec.account = Some(PathBuf::from("/accounts/handoff-apart-test"));
+        let isolated = Agent::register(spec).unwrap();
+
+        let mut session = Session::with_state_home(&repo, &state, &home).unwrap();
+        let src = session
+            .new_job(
+                Kind::Agent {
+                    agent: claude,
+                    write: false,
+                },
+                "work",
+            )
+            .unwrap();
+        let err = session.queue_transfer(src, isolated, "take over", false).unwrap_err();
+        assert!(err.contains("separate accounts"), "{err}");
+        assert!(!session.has_transfers());
+
+        let src_isolated = session
+            .new_job(
+                Kind::Agent {
+                    agent: isolated,
+                    write: false,
+                },
+                "isolated work",
+            )
+            .unwrap();
+        let err = session
+            .queue_transfer(src_isolated, codex, "take over", false)
+            .unwrap_err();
+        assert!(err.contains("separate accounts"), "{err}");
+
+        // Same-account handoff (built-in Claude -> built-in Codex) still succeeds.
+        assert!(session.queue_transfer(src, codex, "take over", false).is_ok());
+        assert!(session.has_transfers());
+
+        Agent::unregister("claude-handoff-apart-test").unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 }

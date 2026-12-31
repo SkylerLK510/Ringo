@@ -255,6 +255,13 @@ impl AdapterProtocol for CodexAdapter {
     fn sign_in_status_args(&self) -> Option<&'static [&'static str]> {
         Some(&["login", "status"])
     }
+
+    fn map_effort(&self, effort: Option<&'static str>) -> Option<&'static str> {
+        match effort {
+            Some("max") => Some("xhigh"), // Claude's own word
+            other => other,
+        }
+    }
 }
 
 /// Protocol implementation for Anthropic Claude Code (`claude -p --output-format stream-json`).
@@ -725,5 +732,28 @@ mod tests {
                 proto.id()
             );
         }
+    }
+
+    #[test]
+    fn map_effort_translates_provider_specific_levels() {
+        assert_eq!(Adapter::Codex.protocol().map_effort(Some("max")), Some("xhigh"));
+        assert_eq!(Adapter::Codex.protocol().map_effort(Some("xhigh")), Some("xhigh"));
+        assert_eq!(Adapter::Codex.protocol().map_effort(Some("ultra")), Some("ultra"));
+        assert_eq!(
+            Adapter::Codex.protocol().map_effort(Some("persistent")),
+            Some("persistent")
+        );
+        assert_eq!(Adapter::Codex.protocol().map_effort(None), None);
+
+        assert_eq!(Adapter::Claude.protocol().map_effort(Some("ultra")), Some("max"));
+        assert_eq!(Adapter::Claude.protocol().map_effort(Some("persistent")), Some("max"));
+        assert_eq!(Adapter::Claude.protocol().map_effort(Some("max")), Some("max"));
+
+        assert_eq!(Adapter::Agy.protocol().map_effort(Some("max")), Some("high"));
+        assert_eq!(Adapter::Agy.protocol().map_effort(Some("xhigh")), Some("high"));
+        assert_eq!(Adapter::Agy.protocol().map_effort(Some("ultra")), Some("high"));
+
+        assert_eq!(Adapter::Acp.protocol().map_effort(Some("max")), None);
+        assert_eq!(Adapter::Plain.protocol().map_effort(Some("max")), None);
     }
 }
