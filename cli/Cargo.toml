@@ -64,6 +64,10 @@ name = "gate_turnrun"
 path = "tests/gate_turnrun.rs"
 required-features = ["turnrun"]
 
+[profile.test]
+# Keep file:line backtraces while reducing debuginfo size, link time, and CI cache footprint.
+debug = "line-tables-only"
+
 [profile.release]
 # Optimize most crates for size. Keep panic = "unwind"
 # so background update-thread catch_unwind recovery stays intact. Pin the hot

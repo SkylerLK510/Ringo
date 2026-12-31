@@ -311,5 +311,16 @@ class EvaluateAndTurnrunSabotageTest(unittest.TestCase):
         self.assertEqual(status_cmd[-1], 'src/turnrun.py')
 
 
+    def test_multiline_heading_regex_cannot_crash_findings_parse(self):
+        # Found by tests/test_fuzz_properties.py: \s* in pipelines.HEAD matched across newlines,
+        # causing findings.parse() to crash with AttributeError on the first line alone.
+        for text in ('##9\n\n.\n', '### 1\n\n(note)\n', '## 2\n: trailing\n'):
+            self.assertEqual(findings.parse(text), [])
+            _, found, _ = pipelines.findings('f', text)
+            self.assertEqual(found, {})
+        # but a no-break space, which models write, still makes a heading
+        self.assertEqual(len(findings.parse('##\u00a01\u202f. Title\nLocation: a.py:3\n')), 1)
+
+
 if __name__ == '__main__':
     unittest.main()
