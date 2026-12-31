@@ -8,7 +8,7 @@ usage:
 1. Consent and capability, zero calls. The brief is sent to a web search, so a brief that looks private (a file
    path, a code block, a credential, an email address or a marker such as CONFIDENTIAL) is refused unless
    --allow-private-search is given. The installed Codex CLI must offer live search (`codex --search`), `exec --json`
-   and every feature the codex-search preset turns off; otherwise research is unavailable. Nothing falls back to an
+   and the preset feature controls. A retired skill_search reported as off already meets its disable request. Nothing falls back to an
    API key, to the model's own knowledge or to an agent turn.
 2. Gather: one call on the codex-search preset (subscription login, read-only, no shell, web search the only tool).
    Its reply is JSON Lines, one source per line, parsed fail-closed. A turn that made no web search is refused: its
@@ -173,7 +173,7 @@ def _probe(argv, env, cwd):
 def search_unavailable(backend):
     """None when the installed CLI offers what the gather call needs, else why research is unavailable: live
     search (`--search`), `exec` with --json, --ephemeral, --ignore-user-config and a read-only sandbox, and every
-    feature the preset turns off (so the shell and other tools really are off). The probes run with a private,
+    feature control the preset needs (including confirmation that a retired skill_search is off). The probes run with a private,
     empty HOME and CODEX_HOME, so they read none of the owner's settings."""
     name = backend['argv'][0]
     exe = shutil.which(name)
@@ -202,8 +202,15 @@ def search_unavailable(backend):
         words = line.split()
         if words:
             listed[words[0]] = words[1:]
-    for feature in preset_features(backend['argv']):
-        if feature not in listed or 'removed' in listed[feature][:-1]:
+    argv = backend['argv']
+    for flag, feature in zip(argv, argv[1:]):
+        if flag not in ('--enable', '--disable'):
+            continue
+        state = listed.get(feature, [])
+        # Codex retired skill_search. Only an explicit off state satisfies a disable request.
+        if flag == '--disable' and feature == 'skill_search' and state == ['removed', 'false']:
+            continue
+        if len(state) < 2 or 'removed' in state or state[-1] not in ('true', 'false'):
             return (f'the installed {name} has no {feature} feature, so the search call could not be restricted '
                     'as the preset requires')
     return None

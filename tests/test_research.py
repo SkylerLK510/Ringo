@@ -49,7 +49,7 @@ if args == ['exec', '--help']:
     sys.exit(0)
 if args == ['features', 'list']:
     for name in json.loads(os.environ['FAKE_FEATURES']):
-        print(name.ljust(40), 'stable', 'false')
+        print(name.ljust(40), json.loads(os.environ.get('FAKE_STATES', '{}')).get(name, 'stable false'))
     sys.exit(0)
 if args[:2] == ['debug', 'models']:
     sys.exit(2)
@@ -834,6 +834,20 @@ class PipelineTest(Fixture):
         out = self.research(self.good(), self.answer(), env={'FAKE_FAIL_WRITE': '1'})
         self.assertEqual((out.code, out.summary['outcome'], out.summary['calls'], len(out.calls)), (1, 'write_failed', 2, 2))
         self.assertIn('## Verified evidence', out.report)
+
+    def test_only_removed_and_disabled_skill_search_satisfies_the_preset(self):
+        def run(feature, state):
+            return self.research(self.good(), self.answer(), env={'FAKE_STATES': json.dumps({feature: state})})
+
+        out = run('skill_search', 'removed false')
+        self.assertEqual((out.code, len(out.calls)), (0, 2), out.report)
+        for feature, state in [('skill_search', 'removed true'), ('skill_search', 'removed'),
+                               ('skill_search', 'removed unknown'), ('shell_tool', 'removed false'),
+                               ('skip_host_skill_discovery', 'removed false')]:
+            with self.subTest(feature=feature, state=state):
+                out = run(feature, state)
+                self.assertEqual((out.code, out.calls), (2, []))
+                self.assertIn(f'no {feature} feature', out.report)
 
     def test_unavailable_search_makes_no_call(self):
         cases = [({'FAKE_NO_SEARCH': '1'}, None, 'no --search option'),

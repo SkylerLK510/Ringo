@@ -18,7 +18,7 @@ prompts are `prompts/research-gather.md` and `prompts/research-write.md`; the te
 | Step | Calls | What happens |
 |---|---|---|
 | Consent | 0 | A brief that looks private is refused unless `--allow-private-search` is given (see Privacy). |
-| Capability | 0 | `codex --help` must list `--search`; `codex exec --help` must list `--json`, `--ephemeral`, `--ignore-user-config` and a read-only `--sandbox`; `codex features list` must list every feature the preset turns on or off, none of them removed. The probes run with an empty private `HOME` and `CODEX_HOME`. Otherwise: research unavailable. |
+| Capability | 0 | `codex --help` must list `--search`; `codex exec --help` must list `--json`, `--ephemeral`, `--ignore-user-config` and a read-only `--sandbox`; `codex features list` must list every feature the preset turns on or off. Only an explicit `removed false` for `--disable skill_search` satisfies a request for a retired feature. The probes run with an empty private `HOME` and `CODEX_HOME`. Otherwise: research unavailable. |
 | Gather | 1 | One call on `codex-search`. The turn must contain at least one `web_search` item and no other tool item. |
 | Verify | 0 | Code fetches and checks every source (below). |
 | Write | 1 | Only when verified evidence exists: one tool-free call on `--backend`. |
