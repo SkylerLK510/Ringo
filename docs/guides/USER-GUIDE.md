@@ -294,7 +294,7 @@ with its own conversation and Claude’s brief. Its changes use the ordinary rev
 
 To split the work, try `@claude implement the parser and use handoff_agent with parallel=true for Codex to write the tests`.
 Codex starts in a private Git worktree while Claude keeps editing. The copy includes uncommitted files at launch.
-Later changes stay separate. Review the result with `/diff N`, then use `/apply N` to bring it back or `/drop N`
+Later changes stay separate. Review the result with `/diff N` (or the GUI Changes panel, which reads the patch saved at turn end), then use `/apply N` to bring it back or `/drop N`
 to discard the copy. A conflicting patch stops for your attention.
 
 - Name a peer to enable the tools on a Claude or Codex turn. Start with `RINGO_TEAM=1 ringo` to make them

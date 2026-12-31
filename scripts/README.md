@@ -16,6 +16,8 @@ the remaining scripts are run from a repository checkout or CI workflow.
 | `harbenchmark.py` | HarBenchmark v0.1 public development cases and offline scorer ([reference](../docs/evaluation/HARBENCHMARK.md)) |
 | `install_local.sh` | Builds and installs a local `@release`-mode binary with managed runtime bundle and auto-update support |
 | `record_replay.py` | Replays recorded sessions through the handoff record and counts what a fresh agent would be missing. No model calls ([notes](../docs/research/SELECTED-RECORD.md#how-it-was-measured)) |
+| `run_python_tests.py` | Parallel stdlib-only Python `unittest` runner with per-worker `RINGO_RELEASE_HOME` isolation and CI timing summaries |
+| `run_tests.py` | Unified offline test runner (`quick`, `unit`, `regression`, `fuzz`, `ci`), using `cargo-nextest` when installed |
 | `vendor_canary.py` | Uncredentialed vendor CLI release canary run daily by `.github/workflows/vendor-canary.yml` |
 | `vendor_canary_local.py` | Local unscheduled credentialed vendor canary |
 | `ringo_coder/` | Local model Modelfile, trace export and LoRA weight-space merge utilities ([README](ringo_coder/README.md)) |

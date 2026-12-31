@@ -166,3 +166,15 @@ fn workflow_fenced_json_and_symlinked_ancestor_smoke() {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+#[test]
+fn multiline_heading_regex_cannot_panic_findings_parse() {
+    // Found by tests/test_fuzz_properties.py: matching `\s*` across newlines made `findings::parse` panic.
+    for text in ["##9\n\n.\n", "### 1\n\n(note)\n", "## 2\n: trailing\n"] {
+        assert!(ringo_cli::rt::findings::parse(text).unwrap().is_empty(), "{text:?}");
+        assert!(ringo_cli::rt::pipelines::findings("f", text).1.is_empty(), "{text:?}");
+    }
+    // but a no-break space, which models write, still makes a heading
+    let spaced = "##\u{a0}1\u{202f}. Title\nLocation: a.py:3\n";
+    assert_eq!(ringo_cli::rt::findings::parse(spaced).unwrap().len(), 1);
+}
