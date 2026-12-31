@@ -62,6 +62,7 @@ pub mod task_check;
 pub mod alerts;
 pub mod images;
 pub mod mentions;
+pub mod model_usage;
 pub mod snapshot;
 pub mod trace;
 mod trace_bridge;
@@ -1162,6 +1163,8 @@ pub struct Session {
     /// The effort the owner picked by the provider's own name (`low` to `max`, and Codex's `ultra` and `persistent`), in place of the
     /// tier's.
     pub effort: Option<&'static str>,
+    /// Claude account whose main turns may orchestrate workflows, independently of effort.
+    pub ultracode: Option<Agent>,
     /// Harness-level web/internet access toggle (`/connect web yes|no`), overriding underlying model configs.
     pub web_access: bool,
     /// Connector keywords paused by `/connect pause NAME` so Ringo withholds them from agent turns.
@@ -2207,6 +2210,7 @@ impl Session {
             mode: Mode::Ask,
             tier: Tier::Standard,
             effort: None,
+            ultracode: None,
             web_access: true,
             paused_connectors: Vec::new(),
             workspace: None,
@@ -6133,6 +6137,10 @@ impl Session {
             };
             record["surface"] = surface.into();
             record["billing"] = job.billed.map_or(billing, |_| "api").into();
+            // Additive: what the agent itself said the turn cost. On a plan it is not a bill.
+            if let Some(cost) = job.cost_usd {
+                record["cost_usd"] = cost.into();
+            }
             if job.calls > 0 {
                 record["calls"] = job.calls.into();
             }
@@ -13613,6 +13621,65 @@ sleep 10 & wait $!"#;
         assert!(add_account(&root, work, "third").is_err());
         assert!(remove_custom_agent(&root, &name).unwrap() && folder.is_dir());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ultracode_is_scoped_to_its_account_and_keeps_effort_and_permissions() {
+        let agent = Agent::from_name("claude").unwrap();
+        let mut s = record_session();
+        s.effort = Some("medium");
+        for (selected, mode, active) in [
+            (Some(agent), Mode::Ask, true),
+            (None, Mode::Ask, false),
+            (Agent::from_name("codex"), Mode::Auto, false),
+            (Some(agent), Mode::Read, false),
+            (Some(agent), Mode::Full, true),
+        ] {
+            s.mode = mode;
+            s.ultracode = selected;
+            for job in &mut s.jobs {
+                job.status = Status::Done;
+            }
+            let id = s.new_job(Kind::Agent { agent, write: false }, "fix bug").unwrap();
+            let (cwd, dir) = (s.repo.clone(), s.dir.clone());
+            let prepared = s
+                .prepare_agent_command(agent_command::CommandRequest {
+                    agent,
+                    id,
+                    write: false,
+                    edits: true,
+                    connectors: false,
+                    prompt: "fix bug",
+                    cwd: &cwd,
+                    dir: &dir,
+                    resume: None,
+                    chosen_model: Some("opus"),
+                    sent: "fix bug".into(),
+                    content: serde_json::json!("fix bug"),
+                    own: None,
+                    own_model: None,
+                    own_tools: None,
+                    ws_ctx: None,
+                    ws_in_prefix: false,
+                    raw_owner_turn: true,
+                    servers: &[],
+                    key: None,
+                })
+                .unwrap();
+            let args: Vec<_> = prepared.cmd.get_args().map(|a| a.to_string_lossy()).collect();
+            let has = |word: &str| args.iter().any(|a| a == word);
+            assert_eq!(has("Workflow"), !active);
+            assert!(has("CronCreate") && has("SendMessage") && has("RemoteTrigger"));
+            assert!(args.windows(2).any(|p| p[0] == "--effort" && p[1] == "medium"));
+            let settings = args
+                .windows(2)
+                .find(|p| p[0] == "--settings")
+                .map(|p| serde_json::from_str::<serde_json::Value>(&p[1]).unwrap());
+            assert_eq!(settings.is_some_and(|v| v["ultracode"] == true), active);
+            if mode == Mode::Ask {
+                assert!(has("acceptEdits") && has("--permission-prompt-tool"));
+            }
+        }
     }
 
     #[test]

@@ -72,7 +72,7 @@ fn own_rules(root: &Path, key: &str) -> Vec<String> {
     rules.filter_map(|r| r.as_str()).map(str::to_string).collect()
 }
 
-/// Claude Code tools that act outside the agent's turn, denied in every Claude turn Ringo starts.
+/// Claude Code tools that act outside the agent's turn, denied by default. Only Workflow can opt in through Ultracode.
 pub const OUT_OF_TURN_TOOLS: [&str; 16] = [
     "CronCreate",
     "CronDelete",
