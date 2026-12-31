@@ -3125,8 +3125,7 @@ fn antigravity_over_acp_is_set_up_then_asked_and_its_tokens_are_the_turns() {
     let notes = p.line(&end);
     assert!(notes.contains(&Note::Tokens(so_far)) && p.finish().is_ok(), "{notes:?}");
 
-    // it ends its turn at a no, with nothing said
-    let mut p = start(&folder);
+    // it ends its turn at a no, with nothing said, as the agent of Ringo's own and as one the owner added
     let failed =
         r#"{"sessionUpdate":"tool_call_update","toolCallId":"c","kind":"execute","title":"git push","status":"failed",
         "content":[{"type":"content","content":{"type":"text","text":"user denied permission to run command"}}]}"#
@@ -3135,10 +3134,15 @@ fn antigravity_over_acp_is_set_up_then_asked_and_its_tokens_are_the_turns() {
         "toolCall":{"toolCallId":"c"},"options":[]}}"#
         .replace('\n', "");
     let set_up = r#"{"jsonrpc":"2.0","id":6,"result":{}}"#;
-    for line in [&init, ACP_SESSION, set_up, &asks, &acp_update(&failed), ACP_END] {
-        p.line(line);
+    for (mut p, before) in [
+        (start(&folder), [&init, ACP_SESSION, set_up].as_slice()),
+        (acp(None, json!([])), &[ACP_INIT, ACP_SESSION]),
+    ] {
+        for line in before.iter().copied().chain([&*asks, &acp_update(&failed), ACP_END]) {
+            p.line(line);
+        }
+        assert!(p.finish().is_ok() && p.reply().contains("not allowed: git push"));
     }
-    assert!(p.finish().is_ok() && p.reply().contains("not allowed: git push"));
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

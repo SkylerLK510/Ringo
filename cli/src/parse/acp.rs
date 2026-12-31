@@ -609,7 +609,7 @@ impl Parser {
                 }
                 notes.extend(match s(result, "stopReason") {
                     "" => self.fail("acp: the turn ended with no stopReason".into()),
-                    // Antigravity stops at a no and says nothing
+                    // Antigravity stops at a no and says nothing, also where the owner added it as an agent of their own
                     "end_turn" if self.reply.trim().is_empty() && !self.acp.refused.is_empty() => {
                         self.reply = format!("It stopped here, as this was not allowed: {}", self.acp.refused);
                         vec![Note::Reply(self.reply.clone())]
@@ -710,7 +710,7 @@ impl Parser {
         }
         let (title, kind) = (short(&call.title, 200), call.kind.as_str());
         let shown = if title.is_empty() { "a tool" } else { title.as_str() };
-        if self.acp.agy.is_some() && was_asked && s(update, "status") == "failed" && call.was_denied() {
+        if was_asked && s(update, "status") == "failed" && call.was_denied() {
             self.acp.refused = shown.to_string();
         }
         let step = match s(update, "status") {
