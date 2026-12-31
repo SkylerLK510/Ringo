@@ -1232,6 +1232,9 @@ impl Session {
                     }
                     if ultracode {
                         settings["ultracode"] = true.into();
+                        // Without it a plan whose default is off has no Workflow tool at all, and says nothing of it
+                        // (Claude Code 2.1.358).
+                        settings["enableWorkflows"] = true.into();
                     }
                     cmd.arg("--settings").arg(settings.to_string());
                 } else if lean_asks {

@@ -13675,7 +13675,9 @@ sleep 10 & wait $!"#;
                 .windows(2)
                 .find(|p| p[0] == "--settings")
                 .map(|p| serde_json::from_str::<serde_json::Value>(&p[1]).unwrap());
-            assert_eq!(settings.is_some_and(|v| v["ultracode"] == true), active);
+            for key in ["ultracode", "enableWorkflows"] {
+                assert_eq!(settings.as_ref().is_some_and(|v| v[key] == true), active, "{key}");
+            }
             if mode == Mode::Ask {
                 assert!(has("acceptEdits") && has("--permission-prompt-tool"));
             }
