@@ -980,10 +980,21 @@ impl Session {
                     // Harness-level override: blocks Claude web search & fetch regardless of user Claude settings.
                     deny.extend(["WebSearch", "WebFetch"]);
                 }
+                // Opt in only the selected account's own work. Keep the read-only,
+                // strict tool allowlist, planning and delegated paths unchanged.
+                let job = &self.jobs[id - 1];
+                let ultracode = self.ultracode == Some(agent)
+                    && self.mode != Mode::Read
+                    && !strict
+                    && !job.planning
+                    && job.helper.is_none()
+                    && job.asked_by.is_none();
                 if (whole && !strict) || cli_tools {
                     // Its helpers are turns the owner sees, and other agents too. The two ways to start one took 5.8 KB
                     // of a 26 KB request (Claude Code 2.1.357, measured against a local capture server).
-                    deny.push("Agent");
+                    if !ultracode {
+                        deny.push("Agent");
+                    }
                     if cli_tools {
                         // Dead schemas in coding turns (0 uses across 48 benchmark runs); keeps Bash/Read/Edit/Write intact.
                         deny.extend(["NotebookEdit", "Monitor", "McpTaskCheck"]);
@@ -996,7 +1007,11 @@ impl Session {
                             .filter(|t| edits || !matches!(*t, "Edit" | "Write")),
                     );
                 }
-                deny.extend(OUT_OF_TURN_TOOLS);
+                deny.extend(
+                    OUT_OF_TURN_TOOLS
+                        .into_iter()
+                        .filter(|tool| !ultracode || *tool != "Workflow"),
+                );
                 if can_ask_user {
                     deny.extend(["EnterPlanMode", "ExitPlanMode"]);
                 } else if self.mode != Mode::Read {
@@ -1052,6 +1067,9 @@ impl Session {
                                 ));
                             }
                         }
+                    }
+                    if ultracode {
+                        settings["ultracode"] = true.into();
                     }
                     cmd.arg("--settings").arg(settings.to_string());
                 } else if lean_asks {
