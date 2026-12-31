@@ -588,6 +588,122 @@ pub fn handle(root: &Path, claude: &Path, words: &[String]) -> Result<String, St
     Ok(format!("{name} bills {billed}, up to {} a day", amount(name, max)))
 }
 
+/// Structured status of one billable account (`claude` or `codex`) for GUI/JSON consumers.
+/// Never contains raw API keys or secret values.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BillingAccountStatus {
+    pub account: String,
+    /// `"plan"` (default) or `"api"` (explicitly opted in).
+    pub mode: String,
+    /// `"usd"` for Claude, `"tokens"` for Codex.
+    pub unit: String,
+    /// Safe description of where the key comes from when on API billing (never the key itself).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+    /// Primary environment variable checked for this account.
+    pub env_var: String,
+    /// Whether an API key environment variable is currently set in this process.
+    pub env_var_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_limit: Option<f64>,
+    pub spent_today: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_today: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utilization_pct: Option<f64>,
+    pub open_unknown_turns: usize,
+    pub day: String,
+    pub limit_reached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Complete billing state snapshot for GUI and `--json` inspection.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BillingSnapshot {
+    pub day: String,
+    pub accounts: Vec<BillingAccountStatus>,
+    pub any_api_active: bool,
+}
+
+/// Returns a structured snapshot of current billing configuration and today's API spend.
+pub fn snapshot(root: &Path) -> Result<BillingSnapshot, String> {
+    let store = load(root)?;
+    let day = today();
+    let mut accounts = Vec::with_capacity(ACCOUNTS.len());
+    let mut any_api_active = false;
+    for name in ACCOUNTS {
+        let entry = store.agents.get(name).cloned().unwrap_or_default();
+        let env_var = vars(name)[0].to_string();
+        let env_var_present = from_environment(name).is_some();
+        let unit = if name == "claude" { "usd" } else { "tokens" }.to_string();
+        match entry.daily_limit {
+            None => {
+                accounts.push(BillingAccountStatus {
+                    account: name.to_string(),
+                    mode: "plan".to_string(),
+                    unit,
+                    source_label: None,
+                    env_var,
+                    env_var_present,
+                    daily_limit: None,
+                    spent_today: 0.0,
+                    remaining_today: None,
+                    utilization_pct: None,
+                    open_unknown_turns: 0,
+                    day: day.clone(),
+                    limit_reached: false,
+                    error: None,
+                });
+            }
+            Some(limit) => {
+                any_api_active = true;
+                let (spent, open) = of_today(&entry);
+                let remaining = (limit - spent).max(0.0);
+                let utilization_pct = if limit > 0.0 {
+                    Some(((spent / limit) * 1000.0).round() / 10.0)
+                } else {
+                    None
+                };
+                let (source_label, error) = match Source::of(name, entry.from.as_deref()) {
+                    Ok(Source::Environment) => (
+                        Some(format!("env:{}", vars(name)[0])),
+                        if env_var_present { None } else { Some(no_key(name)) },
+                    ),
+                    Ok(Source::Login) => (Some("login".to_string()), None),
+                    Ok(Source::Ref(r)) => (Some(r.display_ref()), None),
+                    Err(why) => (Some("unknown".to_string()), Some(why)),
+                };
+                accounts.push(BillingAccountStatus {
+                    account: name.to_string(),
+                    mode: "api".to_string(),
+                    unit,
+                    source_label,
+                    env_var,
+                    env_var_present,
+                    daily_limit: Some(limit),
+                    spent_today: spent,
+                    remaining_today: Some(remaining),
+                    utilization_pct,
+                    open_unknown_turns: open,
+                    day: if entry.day.is_empty() {
+                        day.clone()
+                    } else {
+                        entry.day.clone()
+                    },
+                    limit_reached: spent >= limit,
+                    error,
+                });
+            }
+        }
+    }
+    Ok(BillingSnapshot {
+        day,
+        accounts,
+        any_api_active,
+    })
+}
+
 /// Whether a message holds what looks like a model provider's key.
 pub fn typed_key(text: &str) -> bool {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
