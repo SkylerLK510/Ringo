@@ -73,6 +73,8 @@ pub mod worktree;
 #[cfg(test)]
 use snapshot::{fits_store, git_path_text, undo_store};
 use snapshot::{git, git_raw, run_git};
+#[cfg(test)]
+mod firm_access;
 mod wake;
 pub mod warm;
 pub mod workbench;
@@ -88,7 +90,7 @@ use parse::{Note, Parser, Permission, Style, Tokens};
 pub use permissions::{
     ALWAYS_ASK, Decision, FULL_NEEDS_TOOL, OUT_OF_TURN_TOOLS, always_asks, rewrites_remote, rule_covers,
 };
-use permissions::{ask_rules, free_rules};
+use permissions::{RINGOS_OWN, ask_rules, free_rules};
 #[cfg(test)]
 use registry::with_modelfile;
 pub use registry::{
@@ -1264,6 +1266,10 @@ pub struct Session {
     /// `RINGO_NATIVE_TOOLS=strict`: and nothing else for files and commands. Claude is started without its built-in
     /// tools and Codex without its shell and with a sandbox its own edits cannot leave a mark in.
     pub native_strict: bool,
+    /// The access chosen in Ringo is the only one that counts, whatever the owner saved or chose in Claude Code and Codex
+    /// themselves, and ask mode asks about each edit and each command. The desktop turns it on; the terminal's ask mode
+    /// lets edits in the folder through.
+    pub firm_access: bool,
     /// The question the owner is typing a secret for. It stays the pending one until it is answered or gone.
     pub held_ask: Option<(usize, String)>,
     /// True when this `Session` is running a closed-Ringo scheduled turn (`ringo schedule run`): bare env, no secrets.
@@ -2240,6 +2246,7 @@ impl Session {
             native_choice,
             held_ask: None,
             native_strict,
+            firm_access: false,
             native_cli,
             scheduled_closed: false,
             scheduled_path: None,
@@ -7087,6 +7094,9 @@ impl Session {
                         let root = workbench::tree::canonical(&root).unwrap_or(root);
                         let state = self.jobs[id - 1].leave.is_some().then(|| self.state_of(id)).flatten();
                         p = parse::work_permission(p.id, &p.input, &root, state.as_deref());
+                        if self.asks_each(id) {
+                            p.with_edits(&root, state.as_deref());
+                        }
                         if codex {
                             p.kind = parse::PermissionKind::CodexElicitation;
                         }
@@ -8075,13 +8085,18 @@ impl Session {
         match &job.leave {
             Some(leave) if leave.boxed => {
                 leave.edit
-                    && match claude {
+                    && match claude || self.firm_access {
                         true => self.mode_of(id).acts(),
                         false => self.mode_of(id) != Mode::Read,
                     }
             }
             _ => (job.launch_mode, self.mode_of(id)) == (Mode::Full, Mode::Full),
         }
+    }
+
+    /// Whether the owner is asked about each edit and each command of job `id`, those in the folder too.
+    fn asks_each(&self, id: usize) -> bool {
+        self.firm_access && self.mode_of(id) == Mode::Ask
     }
 
     /// The mode job `id` is held to now. A scheduled turn never gets more than it was started with, also when the owner
@@ -8205,12 +8220,23 @@ impl Session {
             // rule names is still put to the owner.
             let mut looks = p.clone();
             looks.wants.writes.clear();
+            looks.wants.edits.clear();
             return (!self.always_asks(&looks)).then_some("");
         }
         if self.always_asks(p) {
             return None;
         }
         if p.tool != parse::WORK {
+            if self.firm_access {
+                if RINGOS_OWN.contains(&p.tool.as_str()) {
+                    return Some("");
+                }
+                // Codex puts every call to a connected service to Ringo here, in full mode too
+                let full = (job.launch_mode, self.mode_of(id)) == (Mode::Full, Mode::Full);
+                if full && p.kind == parse::PermissionKind::CodexElicitation {
+                    return Some(FULL_ACCESS);
+                }
+            }
             return self.allowed.contains(&p.rule).then_some(ALLOWED);
         }
         if !self.has_full() && p.wants.is_empty() {
@@ -8231,6 +8257,7 @@ impl Session {
             && !private
             && p.wants.commands.iter().all(|c| !c.free)
             && p.wants.typing.iter().all(caged)
+            && p.wants.edits.is_empty()
             && p.wants.writes.iter().all(|w| cage::is_temporary(Path::new(w)));
         if by_cage {
             return Some("");
@@ -8260,7 +8287,8 @@ impl Session {
         let all = p.wants.commands.iter().all(runs)
             && p.wants.typing.iter().all(types)
             && (held && !private || p.wants.reads.iter().all(reads))
-            && p.wants.writes.iter().all(writes);
+            && p.wants.writes.iter().all(writes)
+            && p.wants.edits.iter().all(|e| gate::reaches(&rules, "Edit", e));
         all.then_some(ALLOWED)
     }
 
@@ -8283,7 +8311,7 @@ impl Session {
 
     /// Whether there is a tool of Ringo's that full access can be given to.
     pub fn has_full(&self) -> bool {
-        self.native_strict || self.native_choice
+        self.native_strict || self.native_choice || self.firm_access
     }
 
     /// Whether job `id` was started with full access. Not every turn in full mode is: an agent whose commands do not pass
@@ -8299,7 +8327,7 @@ impl Session {
         self.has_full()
             && matches!(adapter, Adapter::Claude | Adapter::Codex)
             && !(edits && self.mode == Mode::Full)
-            && !(edits && adapter == Adapter::Claude && !self.mode.acts())
+            && !(edits && (adapter == Adapter::Claude || self.firm_access) && !self.mode.acts())
             && workbench::cage::available()
     }
 

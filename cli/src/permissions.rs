@@ -92,6 +92,19 @@ pub const OUT_OF_TURN_TOOLS: [&str; 16] = [
     "SendMessage",
 ];
 
+/// The tools of Ringo's own servers beside its file tool: they look things up in Ringo's record or hand a task to a turn
+/// Ringo starts and holds to the same access.
+pub(crate) const RINGOS_OWN: [&str; 8] = [
+    "mcp__ringo__ask_agent",
+    "mcp__ringo__ask_agents",
+    "mcp__ringo__handoff_agent",
+    "mcp__ringo_ctx__ringo_hydrate",
+    "mcp__ringo_ctx__ringo_evidence_search",
+    "mcp__ringo_ctx__ringo_ledger_read",
+    "mcp__ringo_tools__select_read",
+    "mcp__ringo_tools__batch_read",
+];
+
 /// Full access is Ringo's own tool's: without it an agent would need its own shell unlocked, out of Ringo's hands.
 pub const FULL_NEEDS_TOOL: &str = "full mode gives commands to Ringo's own tool, so that tool has to be on: \
     start Ringo with RINGO_NATIVE_TOOLS=1, then /mode full";

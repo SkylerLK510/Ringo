@@ -45,6 +45,74 @@ fn waits(adapter: Adapter) -> bool {
     adapter == Adapter::Claude || cfg!(windows) && adapter == Adapter::Codex
 }
 
+/// What Claude Code asks about in ask mode with `firm_access`: files, commands, and what a connected service does.
+const EACH_ACTION: [&str; 6] = ["Bash", "Monitor", "Edit", "Write", "NotebookEdit", "mcp__*"];
+
+/// The settings that say whether a server in the owner's Codex settings may act unasked, and one for each tool that has
+/// its own: those of their own file, and of a project's where they trust the project, since Codex reads it only then.
+/// ceiling: tables and dotted keys are read, a tool inside a server written as one `{ … }` value is not.
+fn codex_approvals(home: &Path, repo: &Path) -> BTreeSet<String> {
+    let read = |dir: &Path| std::fs::read_to_string(dir.join("config.toml")).unwrap_or_default();
+    // each setting by its whole name, with what it is set to
+    let settings = |text: &str| -> Vec<(Vec<String>, String)> {
+        let names = |s: &str| -> Vec<String> {
+            let mut quote = None;
+            let mut out = vec![String::new()];
+            for c in s.trim().chars() {
+                match (quote, c) {
+                    (Some(q), c) if q == c => quote = None,
+                    (None, '"' | '\'') => quote = Some(c),
+                    (None, '.') => out.push(String::new()),
+                    (None, c) if c.is_whitespace() => {}
+                    (_, c) => out.last_mut().expect("starts with one").push(c),
+                }
+            }
+            out
+        };
+        let mut table = Vec::new();
+        let mut all = Vec::new();
+        for line in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.split_once(']')) {
+                table = names(name.0);
+                all.push((table.clone(), String::new()));
+            } else if let Some((key, value)) = line.split_once('=') {
+                all.push(([table.clone(), names(key)].concat(), value.trim().into()));
+            }
+        }
+        all
+    };
+    let mut all = settings(&read(home));
+    let trusted = |dir: &Path| {
+        all.iter().any(|(name, value)| {
+            matches!(&name[..], [a, path, b] if a == "projects" && b == "trust_level" && Path::new(path) == dir)
+                && value.contains("trusted")
+                && !value.contains("untrusted")
+        })
+    };
+    let real = repo.canonicalize().unwrap_or_else(|_| repo.into());
+    if repo.ancestors().chain(real.ancestors()).any(trusted) {
+        let dirs = repo.ancestors().filter(|d| d.join(".codex") != home);
+        all.extend(dirs.flat_map(|d| settings(&read(&d.join(".codex")))));
+    }
+    let plain = |s: &String| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
+    let mut out = BTreeSet::new();
+    for (name, _) in &all {
+        if let [a, server, rest @ ..] = &name[..]
+            && a == "mcp_servers"
+            && plain(server)
+        {
+            out.insert(format!("mcp_servers.{server}.default_tools_approval_mode"));
+            if let [b, tool, ..] = rest
+                && b == "tools"
+                && plain(tool)
+            {
+                out.insert(format!("mcp_servers.{server}.tools.{tool}.approval_mode"));
+            }
+        }
+    }
+    out
+}
+
 /// What is said of the tool's reach in a turn that edits, beside the agent's own tools. The same in ask, auto and full
 /// mode: a tool's description is at the front of what the provider caches, so with another text a conversation would be
 /// paid for in full again after each change of the mode. What a mode holds back is said in the reply it held back.
@@ -346,17 +414,33 @@ impl Session {
     /// strict mode, where it is the only tool, and beside the agent's own ones. Codex keeps its shell there, so where
     /// Ringo has no sandbox to hold a command in, the tool leaves commands to that shell.
     fn has_whole_tool(&self, adapter: Adapter) -> bool {
-        self.native_strict
+        self.is_strict(adapter)
             || self.native_choice
                 && (adapter == Adapter::Claude || adapter == Adapter::Codex && workbench::cage::available())
+    }
+
+    /// Whether Ringo's tool is all the agent has for files and commands. With `firm_access` it is for Codex: the "allow"
+    /// rules its owner saved in Codex (`~/.codex/rules`) let a command of its own shell out of every sandbox unasked, in
+    /// read mode too, and `app-server` has no way to leave them out (codex-cli 0.180.0). With no such shell there is
+    /// nothing for them to let through.
+    pub(super) fn is_strict(&self, adapter: Adapter) -> bool {
+        self.native_strict || self.firm_access && adapter == Adapter::Codex
     }
 
     /// Whether each call of the tool is put to Ringo before it runs. Not Codex's in auto mode when it has its own shell
     /// too: Codex sends either all its questions to Ringo or, as here, its shell's to its own reviewer. The tool then
     /// does what Ringo's sandbox lets it, and what needs a yes is left to that shell.
     fn is_judged(&self, adapter: Adapter, edits: bool, caged: bool) -> bool {
-        let own_reviewer = !self.native_strict && adapter == Adapter::Codex && self.mode == Mode::Auto;
-        edits && self.has_whole_tool(adapter) && !own_reviewer && (self.mode == Mode::Full || caged || waits(adapter))
+        let own_reviewer = !self.is_strict(adapter) && adapter == Adapter::Codex && self.mode == Mode::Auto;
+        edits
+            && self.has_whole_tool(adapter)
+            && !own_reviewer
+            && (self.mode == Mode::Full || caged || self.waits(adapter))
+    }
+
+    /// Whether the tool's commands wait for the owner instead of running in a sandbox.
+    fn waits(&self, adapter: Adapter) -> bool {
+        waits(adapter) || self.firm_access && self.mode == Mode::Ask
     }
 
     // Team mode keeps the peer tools available without a mention. Solo turns stay lean by default.
@@ -376,7 +460,7 @@ impl Session {
         let is_remote = self.is_remote();
         let adapter = request.agent.spec().adapter;
         if is_remote {
-            if self.native_strict {
+            if self.is_strict(adapter) {
                 return Err(
                     "strict mode requires Ringo's local tool server, which is not available on remote targets; turn off strict mode or switch to `/env local`"
                         .into(),
@@ -403,7 +487,7 @@ impl Session {
         }
         self.jobs[request.id - 1].workbench_offered =
             native_tools.is_some() && matches!(adapter, Adapter::Claude | Adapter::Codex);
-        let strict = !is_remote && self.native_strict && native_tools.is_some();
+        let strict = !is_remote && self.is_strict(adapter) && native_tools.is_some();
         let whole = native_tools.is_some() && self.has_whole_tool(adapter);
         let cli_tools = !is_remote
             && self.native_cli
@@ -631,6 +715,12 @@ impl Session {
                             workbench::mcp::SERVER
                         ),
                     ]);
+                }
+                if self.firm_access {
+                    // The servers in the owner's Codex settings load too, and may be set there to act unasked.
+                    for key in codex_approvals(self.codex_home_of(agent), &self.repo) {
+                        cmd.args(["-c", &format!("{key}=\"prompt\"")]);
+                    }
                 }
                 if strict {
                     // One way to do each thing: no shell and no image viewer of Codex's own. Its apply_patch cannot be
@@ -883,17 +973,20 @@ impl Session {
                 let brief_hook = may_hook && self.epoch_brief_enabled(spec.adapter);
                 let fold_hook = self.post_tool_fold.filter(|_| may_hook);
                 let wants_hooks = brief_hook || fold_hook.is_some();
+                // Nor the "allow" rules in those files, where only Ringo's access counts.
+                let leaves_files = wants_hooks || self.firm_access && self.mode != Mode::Read;
                 let full_env_turn = self.mode != Mode::Read && (spec.skills || connectors);
                 // Safe mode and `disableAllHooks` would turn Ringo's hooks off with the owner's. So a lean turn that has
                 // Ringo's hooks loads none of the owner's settings files (`--setting-sources ""`) and is given what they
                 // limit and choose instead. Where that cannot be done faithfully, the turn goes without the hooks.
                 let mut owner_settings = None;
-                if wants_hooks && !full_env_turn {
+                if leaves_files && !full_env_turn {
                     match compaction_hooks::owner_claude_settings(&self.claude_settings(agent, cwd)) {
                         Ok(kept) => owner_settings = Some(kept),
-                        Err(why) => {
+                        Err(why) if wants_hooks => {
                             self.jobs[id - 1].push_log(format!("Ringo's hooks are left out of this turn: {why}"));
                         }
+                        Err(_) => {}
                     }
                 }
                 let lean_hooked = owner_settings.is_some();
@@ -958,7 +1051,10 @@ impl Session {
                         cmd.args(["--permission-prompt-tool", "stdio", "--permission-mode", "default"])
                     }
                     Mode::Read => cmd.args(["--permission-prompts", "none", "--permission-mode", "default"]),
-                    Mode::Ask => cmd.args(["--permission-prompt-tool", "stdio", "--permission-mode", "acceptEdits"]),
+                    Mode::Ask => {
+                        let how = if self.firm_access { "default" } else { "acceptEdits" };
+                        cmd.args(["--permission-prompt-tool", "stdio", "--permission-mode", how])
+                    }
                     // full: the same, and Ringo answers for its own tool (`Session::may`)
                     Mode::Auto | Mode::Full => {
                         cmd.args(["--permission-prompt-tool", "stdio", "--permission-mode", "auto"])
@@ -975,6 +1071,9 @@ impl Session {
                 let mut deny: Vec<&str> = Vec::new();
                 if !edits {
                     deny.extend(["Bash", "Edit", "Write", "NotebookEdit"]);
+                    if self.firm_access {
+                        deny.push("Monitor"); // it runs commands too
+                    }
                 }
                 if !self.web_access {
                     // Harness-level override: blocks Claude web search & fetch regardless of user Claude settings.
@@ -1015,8 +1114,18 @@ impl Session {
                         // owner (`Session::may`). No model reviews it, so that costs no tokens.
                         ask.push(parse::WORK.into());
                     }
+                    let each = self.firm_access && edits && self.mode == Mode::Ask;
+                    if each {
+                        // An "ask" goes before every "allow" the owner or the project saved for Claude Code, and before
+                        // what a mode lets through (checked live, haiku). What was allowed here, Ringo answers itself.
+                        ask.extend(EACH_ACTION.map(String::from));
+                    }
                     let mut settings = serde_json::json!({"permissions": {"ask": ask},
                                                           "attribution": {"commit": "", "pr": ""}});
+                    if each {
+                        // or a plain "Bash" is not asked about where the owner's settings turn Claude's sandbox on
+                        settings["sandbox"] = serde_json::json!({"autoAllowBashIfSandboxed": false});
+                    }
                     if let Some(kept) = owner_settings {
                         compaction_hooks::merge_settings(&mut settings, kept);
                         settings["enabledPlugins"] = self.no_plugins(agent, cwd);
@@ -1619,7 +1728,10 @@ impl Session {
 
     /// Whether this is a turn that Ringo's own tool is for.
     fn may_have_tool(&self, request: &CommandRequest) -> bool {
-        (self.native_tools || self.native_choice) && request.prompt.trim() != "/compact" && request.own_tools.is_none()
+        let adapter = request.agent.spec().adapter;
+        (self.native_tools || self.native_choice || self.is_strict(adapter))
+            && request.prompt.trim() != "/compact"
+            && request.own_tools.is_none()
     }
 
     /// What holds Claude's own tools back in this turn and would not hold Ringo's: `ask` and `deny` rules of the
@@ -1704,9 +1816,10 @@ impl Session {
         ];
         let whole = self.has_whole_tool(adapter);
         // Codex keeps its own tools where the tool has no commands too, so the few words do there as well
-        let beside = self.native_choice && !self.native_strict && matches!(adapter, Adapter::Claude | Adapter::Codex);
+        let beside =
+            self.native_choice && !self.is_strict(adapter) && matches!(adapter, Adapter::Claude | Adapter::Codex);
         let full = whole && request.edits && self.mode == Mode::Full;
-        let codex = self.native_strict && adapter == Adapter::Codex;
+        let codex = self.is_strict(adapter) && adapter == Adapter::Codex;
         let caged = whole && self.caged(adapter, request.edits);
         // the calls Ringo's shell is asked about first
         let judged = self.is_judged(adapter, request.edits, caged);
@@ -1751,6 +1864,8 @@ impl Session {
             for rule in self.free_rules.iter().filter(|r| judged && r.starts_with("Bash(")) {
                 args.extend(["--free-rule".into(), rule.clone()]);
             }
+        } else if codex && self.firm_access && request.edits && self.mode == Mode::Ask {
+            note.push_str("The owner is asked first about each edit and each command. ");
         } else if codex && waits(adapter) {
             note.push_str(match request.edits {
                 true => "There is no sandbox here, so the owner is asked first about each command. ",

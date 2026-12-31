@@ -585,6 +585,23 @@ impl Permission {
         }
     }
 
+    /// Has the owner decide about what this call to Ringo's own tool changes in the folder it works in, `root`, too.
+    pub(crate) fn with_edits(&mut self, root: &std::path::Path, state: Option<&std::path::Path>) {
+        use crate::workbench::gate;
+        let besides = self.wants.said();
+        self.wants.edits = gate::edits(&self.input, root, state);
+        if self.wants.edits.is_empty() {
+            return;
+        }
+        // what changes is in the lines of the call
+        let steps = gate::steps_of(&self.input);
+        self.what = match besides.is_empty() {
+            true => steps,
+            false => format!("{besides}\n\n{steps}"),
+        };
+        self.rule = self.wants.rules().join(", ");
+    }
+
     pub(crate) fn waits_for(&self) -> String {
         format!("waiting for you: {}", short(&self.what, 60))
     }
