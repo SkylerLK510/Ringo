@@ -986,7 +986,11 @@ impl Session {
                         Err(why) if wants_hooks => {
                             self.jobs[id - 1].push_log(format!("Ringo's hooks are left out of this turn: {why}"));
                         }
-                        Err(_) => {}
+                        // ask mode asks all the same (`EACH_ACTION`)
+                        Err(_) if self.mode == Mode::Ask => {}
+                        Err(why) => self.jobs[id - 1].push_log(format!(
+                            "what your Claude Code settings allow is allowed in this turn too: {why}"
+                        )),
                     }
                 }
                 let lean_hooked = owner_settings.is_some();

@@ -229,7 +229,7 @@ fn codex_in_ask_mode_waits_for_each_edit_and_command_and_keeps_what_was_allowed(
 
     // looking in the folder needs no word
     assert_eq!(call(s, id, &answers, "show a.rs\nfind main"), ["accept"]);
-    // a command, an edit and an undo of one do, and a no is a no
+    // a command and an edit do, and a no is a no
     for steps in [
         "run git commit -m x",
         "write a.rs <<END\nfn main() {}\nEND",
