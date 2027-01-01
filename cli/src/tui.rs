@@ -12269,12 +12269,12 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
 read -r init
 echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
 read -r session
-echo '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s"}}'
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}'
 read -r prompt
 echo '{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c","title":"git push","kind":"execute"},"options":[{"optionId":"y","kind":"allow_once"}]}}'
 read -r answer
 echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pushed"}}}}'
-echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
 "#;
         std::fs::write(&fake, script).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
