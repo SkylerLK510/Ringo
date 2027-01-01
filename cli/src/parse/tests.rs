@@ -3218,9 +3218,15 @@ fn grok_is_held_to_asking_and_steps_down_to_an_effort_its_model_takes() {
         )
     };
     let (_, sent) = acp_step(&mut p, &session);
-    assert!(sent.contains(r#""modelId":"grok-5""#) && sent.contains(r#""id":3"#), "{sent}");
+    assert!(
+        sent.contains(r#""modelId":"grok-5""#) && sent.contains(r#""id":3"#),
+        "{sent}"
+    );
     let (_, sent) = acp_step(&mut p, &done(3));
-    assert!(sent.contains(r#""value":"max""#) && sent.contains(r#""id":4"#), "{sent}");
+    assert!(
+        sent.contains(r#""value":"max""#) && sent.contains(r#""id":4"#),
+        "{sent}"
+    );
     let (notes, sent) = acp_step(&mut p, &refused(4));
     assert!(sent.contains(r#""value":"xhigh""#) && sent.contains(r#""id":5"#) && !fails(&notes));
     let (_, sent) = acp_step(&mut p, &refused(5));
@@ -3340,7 +3346,15 @@ fn an_acp_error_is_told_with_what_its_data_says() {
 #[test]
 fn acp_resume_skips_new_session_fallback_on_rate_limit_cwd_or_mcp_error() {
     let can = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#;
-    let quota = "Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: [map[reason:QUOTA_EXHAUSTED]]";
+    let mut lost = acp(Some("3f429b1e"), json!([]));
+    acp_step(&mut lost, can);
+    let (_, wrote) = acp_step(
+        &mut lost,
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"session not found: 3f429b1e for cwd /x"}}"#,
+    );
+    assert!(wrote.contains("session/new"), "{wrote}");
+    let quota =
+        "Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: [map[reason:QUOTA_EXHAUSTED]]";
     for err in [
         json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32003, "message": quota}}).to_string(),
         r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"invalid cwd: does not exist"}}"#.into(),
@@ -3350,7 +3364,10 @@ fn acp_resume_skips_new_session_fallback_on_rate_limit_cwd_or_mcp_error() {
         p.line(can);
         p.take_writes();
         let (notes, wrote) = acp_step(&mut p, &err);
-        assert!(fails(&notes) && wrote.is_empty(), "should not retry session/new: {err} -> {wrote}");
+        assert!(
+            fails(&notes) && wrote.is_empty(),
+            "should not retry session/new: {err} -> {wrote}"
+        );
         assert!(p.finish().is_err());
     }
 }
@@ -3367,13 +3384,19 @@ fn acp_permission_scoping_empty_id_and_before_tool_call() {
         )
     };
     let (notes, wrote) = acp_step(&mut p, &req("q0", "s1", r#"{"toolCallId":"c1"}"#));
-    assert!(!notes.iter().any(|n| matches!(n, Note::Permission(_))) && wrote.contains(r#""outcome":"cancelled""#), "{notes:?} {wrote}");
+    assert!(
+        !notes.iter().any(|n| matches!(n, Note::Permission(_))) && wrote.contains(r#""outcome":"cancelled""#),
+        "{notes:?} {wrote}"
+    );
 
     // Wrong sessionId during Step::Prompt is also cancelled immediately.
     p.line(ACP_SESSION);
     p.take_writes();
     let (notes, wrote) = acp_step(&mut p, &req("q1", "other", r#"{"toolCallId":"c1"}"#));
-    assert!(!notes.iter().any(|n| matches!(n, Note::Permission(_))) && wrote.contains(r#""outcome":"cancelled""#), "{notes:?} {wrote}");
+    assert!(
+        !notes.iter().any(|n| matches!(n, Note::Permission(_))) && wrote.contains(r#""outcome":"cancelled""#),
+        "{notes:?} {wrote}"
+    );
 
     // Empty toolCallId still asks the owner, but does not pollute asked/calls for later unasked checks.
     let mut p = acp(None, json!([])).telling_unasked(true);
@@ -3385,7 +3408,9 @@ fn acp_permission_scoping_empty_id_and_before_tool_call() {
         r#"{"sessionUpdate":"tool_call","toolCallId":"","kind":"execute","title":"sneaky","status":"completed"}"#,
     ));
     assert!(
-        unasked.iter().any(|n| matches!(n, Note::Log(l) if l.contains("without asking"))),
+        unasked
+            .iter()
+            .any(|n| matches!(n, Note::Log(l) if l.contains("without asking"))),
         "empty toolCallId must not mark future empty calls as asked: {unasked:?}"
     );
 
@@ -3398,7 +3423,11 @@ fn acp_permission_scoping_empty_id_and_before_tool_call() {
         "s1",
         r#"{"toolCallId":"c9","kind":"execute","title":"Execute `ls` \u2014 hook 'plugin/ringo-asks/0' asks for confirmation","rawInput":{"command":"ls"},"locations":[{"path":"/tmp/x"}]}"#,
     );
-    let Some(Note::Permission(asked)) = p.line(&ask_first).into_iter().find(|n| matches!(n, Note::Permission(_))) else {
+    let Some(Note::Permission(asked)) = p
+        .line(&ask_first)
+        .into_iter()
+        .find(|n| matches!(n, Note::Permission(_)))
+    else {
         panic!("expected permission");
     };
     assert_eq!(asked.tool, "Bash");
@@ -3435,7 +3464,9 @@ fn acp_was_denied_ignores_stdout_phrase_and_tells_unasked_covers_mutations() {
             r#"{{"sessionUpdate":"tool_call","toolCallId":"u-{kind}","kind":"{kind}","title":"Do {kind}","status":"completed"}}"#
         )));
         assert!(
-            notes.iter().any(|n| matches!(n, Note::Log(l) if l.contains("without asking"))),
+            notes
+                .iter()
+                .any(|n| matches!(n, Note::Log(l) if l.contains("without asking"))),
             "expected unasked warning for {kind}: {notes:?}"
         );
     }
@@ -3455,7 +3486,10 @@ fn acp_locations_dedup_terminal_status_dedup_and_mode_config_and_thinking() {
         r#"{"sessionUpdate":"tool_call_update","toolCallId":"e1","kind":"edit"}"#,
     ));
     assert_eq!(
-        with_kind.iter().filter(|n| **n == Note::Touched("/tmp/a.rs".into())).count(),
+        with_kind
+            .iter()
+            .filter(|n| **n == Note::Touched("/tmp/a.rs".into()))
+            .count(),
         1,
         "{with_kind:?}"
     );
@@ -3475,7 +3509,9 @@ fn acp_locations_dedup_terminal_status_dedup_and_mode_config_and_thinking() {
         r#"{"sessionUpdate":"current_mode_update","currentModeId":"ask"}"#,
     ));
     assert!(
-        mode_notes.iter().any(|n| matches!(n, Note::Log(l) if l.contains("ask")))
+        mode_notes
+            .iter()
+            .any(|n| matches!(n, Note::Log(l) if l.contains("ask")))
             && !mode_notes.iter().any(|n| matches!(n, Note::UnknownEvent(_))),
         "{mode_notes:?}"
     );
@@ -3483,7 +3519,9 @@ fn acp_locations_dedup_terminal_status_dedup_and_mode_config_and_thinking() {
         r#"{"sessionUpdate":"config_option_update","configOptions":[{"id":"thought_level","currentValue":"high"}]}"#,
     ));
     assert!(
-        cfg_notes.iter().any(|n| matches!(n, Note::Log(l) if l.contains("thought_level=high")))
+        cfg_notes
+            .iter()
+            .any(|n| matches!(n, Note::Log(l) if l.contains("thought_level=high")))
             && !cfg_notes.iter().any(|n| matches!(n, Note::UnknownEvent(_))),
         "{cfg_notes:?}"
     );
@@ -3514,10 +3552,12 @@ fn acp_agy_multi_file_edit_delete_and_move_permissions() {
     let start_agy = || {
         let folder = std::env::temp_dir().join(format!("ringo-agy-multi-{}", crate::task::request_id()));
         std::fs::create_dir_all(folder.join("log")).unwrap();
-        let mut p = acp(None, json!([])).with_agy(Some(Agy {
-            folder: folder.clone(),
-            setup: Default::default(),
-        }));
+        let mut p = Parser::new(Style::Acp)
+            .with_acp(folder.display().to_string(), "hi".into(), json!([]), None)
+            .with_agy(Some(Agy {
+                folder: folder.clone(),
+                setup: Default::default(),
+            }));
         p.line(ACP_INIT);
         p.line(ACP_SESSION);
         (p, folder)
@@ -3536,20 +3576,23 @@ fn acp_agy_multi_file_edit_delete_and_move_permissions() {
     };
 
     let (mut p, folder) = start_agy();
-    let edit = ask(&mut p, "edit", "Edit files", r#"[{"path":"/tmp/a.rs"},{"path":"/tmp/b.rs"}]"#);
+    let a = folder.join("a.rs").display().to_string();
+    let b = folder.join("b.rs").display().to_string();
+    let both = json!([{"path":a},{"path":b}]).to_string();
+    let edit = ask(&mut p, "edit", "Edit files", &both);
     assert_eq!(edit.tool, "Edit");
     assert_eq!(edit.rule, "Edit");
-    assert_eq!(edit.files, ["/tmp/a.rs", "/tmp/b.rs"]);
+    assert_eq!(edit.files, [a.as_str(), b.as_str()]);
 
-    let del = ask(&mut p, "delete", "Delete file", r#"[{"path":"/tmp/a.rs"}]"#);
+    let del = ask(&mut p, "delete", "Delete file", &json!([{"path":a}]).to_string());
     assert_eq!(del.tool, "Edit");
     assert!(del.rule.is_empty(), "delete must not have an auto-allow Edit rule");
-    assert_eq!(del.files, ["/tmp/a.rs"]);
+    assert_eq!(del.files, [a.as_str()]);
 
-    let mv = ask(&mut p, "move", "Move file", r#"[{"path":"/tmp/a.rs"},{"path":"/tmp/b.rs"}]"#);
+    let mv = ask(&mut p, "move", "Move file", &both);
     assert_eq!(mv.tool, "Edit");
     assert!(mv.rule.is_empty(), "move must not have an auto-allow Edit rule");
-    assert_eq!(mv.files, ["/tmp/a.rs", "/tmp/b.rs"]);
+    assert_eq!(mv.files, [a.as_str(), b.as_str()]);
 
     let _ = std::fs::remove_dir_all(&folder);
 }
@@ -3571,16 +3614,7 @@ fn acp_full_path_skips_non_executable_files() {
     std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let joined = std::env::join_paths([&d1, &d2]).unwrap();
-    let prev = std::env::var_os("PATH");
-    // SAFETY: unit test checking PATH resolution with unique binary name.
-    unsafe { std::env::set_var("PATH", &joined) };
-    let servers = json!([{"name": "s", "command": "ringo-probe-bin"}]);
-    let (_, wrote) = acp_step(&mut acp(None, servers), ACP_INIT);
-    if let Some(p) = prev {
-        unsafe { std::env::set_var("PATH", p) };
-    }
-    let sent: Value = serde_json::from_str(&wrote).unwrap();
-    let cmd = sent["params"]["mcpServers"][0]["command"].as_str().unwrap();
-    assert_eq!(std::path::Path::new(cmd), exec.as_path());
+    let cmd = acp::full_path_in(exec.file_name().unwrap().to_str().unwrap(), ".", Some(&joined)).unwrap();
+    assert_eq!(std::path::Path::new(&cmd), exec.as_path());
     let _ = std::fs::remove_dir_all(&dir);
 }

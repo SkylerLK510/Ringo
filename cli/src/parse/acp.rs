@@ -581,10 +581,14 @@ fn is_executable_file(path: &Path) -> bool {
 
 /// Where a server's program is, as ACP wants its full path: a name is looked for on PATH, a path is from `cwd`.
 fn full_path(command: &str, cwd: &str) -> Option<String> {
+    full_path_in(command, cwd, std::env::var_os("PATH").as_deref())
+}
+
+pub(super) fn full_path_in(command: &str, cwd: &str, paths: Option<&std::ffi::OsStr>) -> Option<String> {
     let named = Path::new(command);
     let folders = match named.components().count() > 1 {
         true => vec![Path::new(cwd).to_path_buf()],
-        false => std::env::split_paths(&std::env::var_os("PATH")?)
+        false => std::env::split_paths(paths?)
             .map(|folder| Path::new(cwd).join(folder))
             .collect(),
     };
@@ -626,6 +630,17 @@ fn should_fallback_new_session(e: &Value, why: &str) -> bool {
         return false;
     }
     let lower = why.to_ascii_lowercase();
+    if [
+        "session not found",
+        "no session found",
+        "unknown session",
+        "no such session",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+    {
+        return true;
+    }
     let fatal = [
         "rate limit",
         "rate_limit",
@@ -735,7 +750,8 @@ impl Parser {
                 let session_id = s(params, "sessionId");
                 let wrong_session = !session_id.is_empty() && session_id != self.acp.session;
                 if self.acp.step != Step::Prompt || wrong_session {
-                    let cancelled = json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}});
+                    let cancelled =
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}});
                     self.writes.push(cancelled.to_string());
                     return vec![Note::Log("acp: cancelled out-of-turn permission request".into())];
                 }
@@ -827,7 +843,9 @@ impl Parser {
                     return vec![Note::Log(format!("acp: signing in with {SAVED_LOGIN}"))];
                 }
                 // the earlier conversation could not be had; asking for it again would fail every later turn too
-                if should_fallback_new_session(e, &why) && self.acp.goes_on.is_some() && self.acp.resume.take().is_some()
+                if should_fallback_new_session(e, &why)
+                    && self.acp.goes_on.is_some()
+                    && self.acp.resume.take().is_some()
                 {
                     self.acp_open();
                     return vec![Note::Log(format!(

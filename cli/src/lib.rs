@@ -5727,7 +5727,7 @@ impl Session {
                     {
                         gate.closed = true;
                         stdin_close_requested = close.send(None).is_ok();
-                        if style == Style::Acp && !parser.failed_explicitly() {
+                        if style == Style::Acp {
                             stop_later(watch.clone(), pid, stopped.clone());
                         }
                     }
@@ -8762,7 +8762,9 @@ impl Session {
             .ok_or(format!("#{id} is not running"))?;
         job.request_cancel();
         let execution_target = job.execution_target.clone();
-        if job.speaks_acp() && let Some(input) = &job.input {
+        if job.speaks_acp()
+            && let Some(input) = &job.input
+        {
             let retry = job.retry.clone();
             let sent_cancel = job
                 .task_thread
@@ -10130,7 +10132,7 @@ impl StdioRpcProbe {
                 }
             });
         }
-        let (tx, rx) = channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
         thread::spawn(move || {
             let mut frames = framing::FrameReader::new(BufReader::new(stdout), framing::MAX_FRAME);
             while let Some(frame) = frames.next_frame() {
@@ -10654,24 +10656,21 @@ fn acp_models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
         let deadline = Instant::now() + limit;
         // 1. Sequential initialize handshake (id: 1) + protocolVersion validation
         probe.send_line(&parse::acp_initialize())?;
-        let init = probe.recv_matching(|v| v.get("id").and_then(|id| id.as_u64()) == Some(1), deadline, limit)?;
+        let init = probe.recv_matching(
+            |v| v.get("method").is_none() && v.get("id").and_then(|id| id.as_u64()) == Some(1),
+            deadline,
+            limit,
+        )?;
         if let Some(e) = init.get("error") {
             return Err(rpc_error_message(e));
         }
         let version = &init["result"]["protocolVersion"];
         if version.as_u64() != Some(1) {
-            return Err(format!(
-                "acp: the agent speaks protocol version {version}, and Ringo 1"
-            ));
+            return Err(format!("acp: the agent speaks protocol version {version}, and Ringo 1"));
         }
-        let has_saved_login = init["result"]["authMethods"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|m| {
-                m["id"].as_str() == Some("cached_token")
-                    && matches!(m["type"].as_str().unwrap_or(""), "" | "agent")
-            });
+        let has_saved_login = init["result"]["authMethods"].as_array().into_iter().flatten().any(|m| {
+            m["id"].as_str() == Some("cached_token") && matches!(m["type"].as_str().unwrap_or(""), "" | "agent")
+        });
         // 2. session/new with monotonic integer id (2), handling -32000 cached_token authentication
         let mut next_id = 2u64;
         let mut tried_auth = false;
@@ -10686,7 +10685,7 @@ fn acp_models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
             });
             probe.send_json(&open)?;
             let resp = probe.recv_matching(
-                |v| v.get("id").and_then(|id| id.as_u64()) == Some(req_id),
+                |v| v.get("method").is_none() && v.get("id").and_then(|id| id.as_u64()) == Some(req_id),
                 deadline,
                 limit,
             )?;
@@ -10704,7 +10703,7 @@ fn acp_models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
                     });
                     probe.send_json(&auth)?;
                     let auth_resp = probe.recv_matching(
-                        |v| v.get("id").and_then(|id| id.as_u64()) == Some(auth_id),
+                        |v| v.get("method").is_none() && v.get("id").and_then(|id| id.as_u64()) == Some(auth_id),
                         deadline,
                         limit,
                     )?;
@@ -14132,8 +14131,9 @@ sleep 10 & wait $!"#;
 
     #[test]
     fn a_turn_signs_in_to_its_agents_account_and_agy_runs_the_chosen_model() {
+        let folder = std::env::temp_dir().join("accounts").join("turn-work");
         let entry = serde_json::json!({"name": "turn-work", "adapter": "claude", "program": "claude", "read": true,
-                                       "account": "/accounts/turn-work"});
+                                       "account": folder});
         let work = Agent::register(Spec::from_json(&entry, true).unwrap()).unwrap();
         let agy = Agent::from_name("agy").unwrap();
         for (agent, model) in [(work, None), (agy, Some("gemini-helium-high")), (agy, None)] {
@@ -14169,7 +14169,7 @@ sleep 10 & wait $!"#;
             let args: Vec<_> = prepared.cmd.get_args().map(|a| a.to_string_lossy()).collect();
             let has = |word: &str| args.iter().any(|a| a == word);
             assert_eq!(
-                account.is_some_and(|(_, v)| v == Some("/accounts/turn-work".as_ref())),
+                account.is_some_and(|(_, v)| v == Some(folder.as_os_str())),
                 agent == work
             );
             if agent == agy {
