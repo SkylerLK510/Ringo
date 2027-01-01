@@ -420,6 +420,11 @@ pub fn run_worker_with(
     let turn_uid = format!("e{}-#{}", cfg.epoch.max(1), cfg.turn_number.max(1));
     let threads_dir = cfg.session_dir.join("local_threads");
     fs::create_dir_all(&threads_dir).map_err(|e| format!("create local_threads: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&threads_dir, fs::Permissions::from_mode(0o700));
+    }
 
     // The owner's words go into the state ledger in the shell (`Session::handoff`), never here: what reaches the
     // worker on stdin also carries Ringo's brief and record, other agents' replies among them, and none of that may
@@ -871,7 +876,8 @@ pub fn run_worker_with(
         native: cfg.native_tools,
     };
     let path = threads_dir.join(format!("{thread_id}.json"));
-    let _ = fs::write(&path, serde_json::to_string(&state).unwrap_or_else(|_| "{}".into()));
+    let bytes = serde_json::to_vec(&state).unwrap_or_else(|_| b"{}".to_vec());
+    let _ = crate::state_file::replace(&path, &bytes);
 
     let _ = emit(
         out,
@@ -2272,7 +2278,8 @@ fn run_answer_only_route(
         native: false,
     };
     let path = threads_dir.join(format!("{thread_id}.json"));
-    let _ = fs::write(&path, serde_json::to_string(&state).unwrap_or_else(|_| "{}".into()));
+    let bytes = serde_json::to_vec(&state).unwrap_or_else(|_| b"{}".to_vec());
+    let _ = crate::state_file::replace(&path, &bytes);
 
     let _ = emit(
         out,
@@ -3120,9 +3127,75 @@ pub(crate) fn confine_path(cwd: &Path, rel: &str) -> Result<PathBuf, String> {
 
 /// Runs `sh -c cmd` in `cwd`, killing it and every process it started once `limit` passes.
 /// Returns the output and whether it was killed.
+fn is_scrubbed_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    if upper.starts_with("DYLD_") || upper.starts_with("LD_") {
+        return true;
+    }
+    if matches!(
+        upper.as_str(),
+        "BASH_ENV"
+            | "ENV"
+            | "ZDOTDIR"
+            | "NODE_OPTIONS"
+            | "PYTHONSTARTUP"
+            | "PYTHONPATH"
+            | "RUBYOPT"
+            | "PERL5OPT"
+            | "DATABASE_URL"
+    ) {
+        return true;
+    }
+    [
+        "_API_KEY",
+        "_SECRET",
+        "_TOKEN",
+        "_PASSWORD",
+        "_PASSWD",
+        "_PRIVATE_KEY",
+        "_ACCESS_KEY",
+        "_CREDENTIAL",
+    ]
+    .iter()
+    .any(|needle| upper.contains(needle))
+}
+
+fn scrub_command_env(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if let Some(name) = key.to_str()
+            && is_scrubbed_env_key(name)
+        {
+            command.env_remove(&key);
+        }
+    }
+    for var in [
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "BASH_ENV",
+        "ENV",
+        "ZDOTDIR",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "XAI_API_KEY",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+    ] {
+        command.env_remove(var);
+    }
+}
+
 fn run_with_timeout(cmd: &str, cwd: &Path, limit: Duration) -> io::Result<(std::process::Output, bool)> {
     use std::process::Stdio;
     let mut command = Command::new("/bin/sh");
+    scrub_command_env(&mut command);
     command
         .arg("-c")
         .arg(cmd)
@@ -3211,20 +3284,41 @@ impl Read for Until {
     }
 }
 
+const MAX_HTTP_HEADERS: usize = 128;
+
+fn allow_remote_local_endpoint() -> bool {
+    std::env::var("RINGO_LOCAL_ALLOW_REMOTE")
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
 fn connect(host_port: &str, deadline: Option<Instant>) -> io::Result<TcpStream> {
-    let Some(deadline) = deadline else {
-        return TcpStream::connect(host_port);
-    };
+    let allow_remote = allow_remote_local_endpoint();
     let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
     for address in std::net::ToSocketAddrs::to_socket_addrs(host_port)? {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if !allow_remote && !address.ip().is_loopback() {
             return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "no answer within the time limit",
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing plain HTTP to non-loopback address {} (set RINGO_LOCAL_ALLOW_REMOTE=1 to override)",
+                    address.ip()
+                ),
             ));
         }
-        match TcpStream::connect_timeout(&address, left) {
+        let attempt = match deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "no answer within the time limit",
+                    ));
+                }
+                TcpStream::connect_timeout(&address, left)
+            }
+            None => TcpStream::connect(address),
+        };
+        match attempt {
             Ok(stream) => return Ok(stream),
             Err(e) => last = e,
         }
@@ -3267,6 +3361,7 @@ fn post_json(endpoint: &LocalEndpoint, body: &Value, deadline: Option<Instant>) 
         .unwrap_or(0);
 
     let mut chunked = false;
+    let mut header_count = 0usize;
     loop {
         let mut header = String::new();
         let n = reader
@@ -3274,6 +3369,10 @@ fn post_json(endpoint: &LocalEndpoint, body: &Value, deadline: Option<Instant>) 
             .map_err(|e| format!("read HTTP header: {e}"))?;
         if n == 0 || header == "\r\n" || header == "\n" {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADERS {
+            return Err("local model HTTP response exceeded header limit".into());
         }
         let lower = header.to_ascii_lowercase();
         if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
@@ -5228,6 +5327,57 @@ mod tests {
         let events = String::from_utf8(out).unwrap();
         assert!(events.contains("\"type\":\"read\""), "{events}");
         assert!(events.contains("small.py"), "{events}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scrubbed_env_keys_cover_secrets_and_loader_injection() {
+        for secret in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "DATABASE_URL",
+            "DYLD_INSERT_LIBRARIES",
+            "LD_PRELOAD",
+            "BASH_ENV",
+            "NODE_OPTIONS",
+            "CUSTOM_APP_PASSWORD",
+        ] {
+            assert!(is_scrubbed_env_key(secret), "{secret}");
+        }
+        for benign in ["PATH", "HOME", "LANG", "TERM", "RUST_BACKTRACE"] {
+            assert!(!is_scrubbed_env_key(benign), "{benign}");
+        }
+    }
+
+    #[test]
+    fn connect_refuses_non_loopback_ip_by_default() {
+        if allow_remote_local_endpoint() {
+            return;
+        }
+        let err = connect("192.0.2.1:80", Some(Instant::now() + Duration::from_secs(1))).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_threads_are_stored_with_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_test_dir("private-threads");
+        let cfg = test_cfg(&dir, "hello", false, false);
+        let (res, _, events) = scripted(&cfg, &["hi"]);
+        res.unwrap();
+        let id = events[0]["id"].as_str().unwrap();
+        let threads_dir = cfg.session_dir.join("local_threads");
+        let dir_mode = fs::metadata(&threads_dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = fs::metadata(threads_dir.join(format!("{id}.json")))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
         let _ = fs::remove_dir_all(&dir);
     }
 }
