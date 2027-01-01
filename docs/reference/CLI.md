@@ -19,6 +19,7 @@ backends, accounting and evaluation tools. For interactive use, start with the
 | `release` | Manages approved, versioned releases of Ringo itself |
 | `tools` | Serves one read-only task/evidence JSON request on stdin (see [shared tasks and evidence](SHARED-TASK-TOOLS.md)) |
 | `do` | Looks at, changes and checks code by plain lines, for a model or a person (see [native tools](NATIVE-TOOLS.md)). Zero model calls |
+| `log` | Shows the conversations Claude Code and Codex saved on this computer (see [read a saved conversation](#read-a-saved-conversation)). `ringo` binary only. Zero model calls |
 | `orchestrate` | Loads an MO-3 graph, dispatches isolated worktrees, verifies workers, merges, and undoes. Zero model calls |
 | `doctor` | Inspects connected subscriptions, billing hygiene, Python/git readiness, and with `--compliance` reports factual vendor invocation, credential mechanisms, pooling checks, and policy links (see [Vendor access](VENDOR-ACCESS.md)) |
 | `ringo` (the shell) | A full-screen session for working with several agents and running Ringo's pipelines |
@@ -248,6 +249,28 @@ Things to know:
 
 The [research guide](RESEARCH-ROLE.md) has the formats, the fetcher's safety limits, the ranking rules, and
 the number of calls for each outcome.
+
+### Read a saved conversation
+
+Claude Code and Codex keep every conversation in a file on your computer. `ringo log` reads those files, whichever
+program the conversation ran in, so that a fresh agent can look something up without being sent the whole of it.
+
+```sh
+ringo log                          # those started in this folder, the newest first (--all: in every folder)
+ringo log last                     # what was said in the newest and which commands ran
+ringo log last --find "exit code"  # only what has this text in it, with the lines around it
+ringo log ID --outputs             # what the commands printed too; the start of an id is enough
+ringo log ID --usage               # the tokens it used
+```
+
+- `last` passes over the conversation of the agent that asks. At most 40,000 bytes of it are shown, the newest;
+  `--max BYTES` changes that, and `--agent claude|codex` keeps to one of the two.
+- To have a fresh agent go on from the last conversation, tell it: "This goes on from my last chat in this folder.
+  `ringo log last` shows what was said, and `ringo log last --find TEXT` what a command printed."
+- Lines that may hold a credential are left out. That goes by names and shapes and can miss one, so keep what is
+  shown private.
+- Nothing is sent anywhere by the command itself, and nothing is changed. What an agent reads with it goes to that
+  agent's provider, as anything it reads does. Agents that Ringo starts as workers cannot use it.
 
 ### The `ringo` shell
 

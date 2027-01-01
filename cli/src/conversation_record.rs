@@ -1208,7 +1208,9 @@ impl Session {
                 // a command known by its step alone (Ringo's own tools run some); a kept one's step is its first line
                 let kept = |step: &str| j.commands.iter().any(|c| c.starts_with(step.trim_end_matches('…')));
                 let known = ran.iter().map(|s| &s[2..]).filter(|s| !kept(s));
-                let known = known.map(record_select::without_secrets).filter(|c| !c.is_empty());
+                let known = known
+                    .map(ringo_safety::secrets::without_secrets)
+                    .filter(|c| !c.is_empty());
                 let told =
                     |steps: Vec<&String>| -> Vec<String> { steps.into_iter().map(|s| step_head(s, true)).collect() };
                 record_select::Turn {

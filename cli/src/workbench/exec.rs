@@ -335,10 +335,7 @@ fn last_pipe(command: &str) -> Vec<&str> {
 
 /// The text a person would be left looking at: no colour codes, and only the last state of a redrawn line.
 pub fn clean(raw: &str) -> String {
-    static ESCAPES: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])").expect("escape codes")
-    });
-    let text = ESCAPES.replace_all(raw, "").replace("\r\n", "\n");
+    let text = ringo_safety::escapes::strip(raw).replace("\r\n", "\n");
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
         let (body, end) = line.strip_suffix('\n').map_or((line, ""), |b| (b, "\n"));

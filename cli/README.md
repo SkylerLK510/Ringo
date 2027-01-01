@@ -86,7 +86,17 @@ All paths below are relative to `cli/src/`.
 | `interface_digest.rs` | Deterministic interface digest from unified diffs |
 | `state_file.rs` | Atomic state-file read/write helpers |
 | `record_select.rs` | Picks what a handoff record holds when not everything fits ([notes](../docs/research/SELECTED-RECORD.md)) |
+| `saved_logs.rs` | `ringo log`: the conversations Claude Code and Codex saved ([reference](../docs/reference/CLI.md#read-a-saved-conversation)) |
 | `state_ledger.rs` | Persistent state ledger and deterministic epoch brief renderer |
+
+### Libraries (`crates/`)
+
+Two small crates with no dependency on the rest, so that other Ringo programs can use them.
+
+| Path | Responsibility |
+| --- | --- |
+| `crates/ringo-safety/` | What must not be shown or sent: `places.rs` files that hold secrets, `secrets.rs` text that may hold a credential, `escapes.rs` terminal control codes |
+| `crates/ringo-logs/` | Reads saved conversations: `claude.rs` and `codex.rs` the two formats, `show.rs` them as text |
 
 ### Read-only gateway and MCP
 
