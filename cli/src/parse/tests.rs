@@ -2681,8 +2681,8 @@ fn fails(notes: &[Note]) -> bool {
 }
 
 const ACP_INIT: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#;
-const ACP_SESSION: &str = r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s1"}}"#;
-const ACP_END: &str = r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#;
+const ACP_SESSION: &str = r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#;
+const ACP_END: &str = r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#;
 
 fn acp_update(update: &str) -> String {
     format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s1","update":{update}}}}}"#)
@@ -2708,10 +2708,10 @@ fn an_acp_turn_opens_a_session_and_takes_its_reply() {
 #[test]
 fn an_acp_answer_out_of_turn_or_without_a_reason_fails() {
     let v2 = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2}}"#;
-    let no_reason = r#"{"jsonrpc":"2.0","id":4,"result":{}}"#;
-    let cut = r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"max_tokens"}}"#;
-    let refused = r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"broke"}}"#;
-    let signed_in = r#"{"jsonrpc":"2.0","id":2,"result":{}}"#;
+    let no_reason = r#"{"jsonrpc":"2.0","id":3,"result":{}}"#;
+    let cut = r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"max_tokens"}}"#;
+    let refused = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"broke"}}"#;
+    let signed_in = r#"{"jsonrpc":"2.0","id":99,"result":{}}"#;
     let says = &acp_says("hello");
     for lines in [
         &[v2][..],
@@ -2719,13 +2719,13 @@ fn an_acp_answer_out_of_turn_or_without_a_reason_fails() {
         &[ACP_INIT, signed_in],
         &[ACP_SESSION],
         &[ACP_INIT, ACP_END],
-        &[ACP_INIT, r#"{"jsonrpc":"2.0","id":3,"result":{}}"#],
+        &[ACP_INIT, r#"{"jsonrpc":"2.0","id":2,"result":{}}"#],
         &[ACP_INIT, ACP_SESSION, says, no_reason],
         &[ACP_INIT, ACP_SESSION, says, cut],
         &[ACP_INIT, ACP_SESSION, says, refused],
         &[ACP_INIT, ACP_SESSION, says, ACP_END, ACP_END],
         &[ACP_INIT, ACP_SESSION, ACP_END],
-        &[ACP_INIT, ACP_SESSION, r#"{"jsonrpc":"2.0","id":4,"result":{"stopRea"#],
+        &[ACP_INIT, ACP_SESSION, r#"{"jsonrpc":"2.0","id":3,"result":{"stopRea"#],
     ] {
         let mut p = acp(None, json!([]));
         let last = lines.iter().map(|l| p.line(l)).last().unwrap();
@@ -2862,23 +2862,28 @@ fn an_acp_message_that_is_no_request_and_no_answer_ends_the_turn() {
 #[test]
 fn an_acp_conversation_that_cannot_be_loaded_is_started_anew() {
     let can = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#;
-    let gone = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"no such session"}}"#;
+    let gone = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"no such session"}}"#;
+    let fresh = r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s1"}}"#;
+    let fresh_gone = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"still failed"}}"#;
     let mut p = acp(Some("old"), json!([]));
     p.line(can);
     p.take_writes();
     let (notes, wrote) = acp_step(&mut p, gone);
-    assert!(wrote.contains("session/new") && !wrote.contains("old"), "{wrote}");
+    assert!(
+        wrote.contains("session/new") && wrote.contains(r#""id":3"#) && !wrote.contains("old"),
+        "{wrote}"
+    );
     assert!(
         matches!(&notes[..], [Note::Log(why)] if why.contains("starts a new one") && why.contains("no such session")),
         "{notes:?}"
     );
-    let notes = p.line(ACP_SESSION);
+    let notes = p.line(fresh);
     assert_eq!(notes, [Note::Session("s1".into())]);
     // a new session that fails too is the turn's failure
     let mut p = acp(Some("old"), json!([]));
     p.line(can);
     p.line(gone);
-    assert!(fails(&p.line(gone)));
+    assert!(fails(&p.line(fresh_gone)));
 }
 
 #[test]
@@ -2926,8 +2931,9 @@ fn acp_steps_have_names_and_a_conversations_cost_is_no_turns() {
 fn acp_signs_in_with_what_is_there_and_never_with_a_key() {
     let init =
         |ids: &str| format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"authMethods":[{ids}]}}}}"#);
-    let must = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"auth required"}}"#;
-    let done = r#"{"jsonrpc":"2.0","id":2,"result":{}}"#;
+    let must = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"auth required"}}"#;
+    let done = r#"{"jsonrpc":"2.0","id":3,"result":{}}"#;
+    let must_again = r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32000,"message":"auth required"}}"#;
     // a session is asked for first, then the one way that takes a saved login, and that once
     let mut p = acp(None, json!([]));
     let ways = r#"{"id":"gemini-api-key"},{"id":"chatgpt"},{"id":"chat-gpt"},{"id":"cached_token"},
@@ -2939,11 +2945,12 @@ fn acp_signs_in_with_what_is_there_and_never_with_a_key() {
     );
     let (_, wrote) = acp_step(&mut p, must);
     assert!(
-        wrote.contains("authenticate") && wrote.contains("cached_token"),
+        wrote.contains("authenticate") && wrote.contains("cached_token") && wrote.contains(r#""id":3"#),
         "{wrote}"
     );
-    assert!(acp_step(&mut p, done).1.contains("session/new"));
-    let (notes, wrote) = acp_step(&mut p, must);
+    let (_, wrote) = acp_step(&mut p, done);
+    assert!(wrote.contains("session/new") && wrote.contains(r#""id":4"#), "{wrote}");
+    let (notes, wrote) = acp_step(&mut p, must_again);
     assert!(fails(&notes) && wrote.is_empty(), "no loop: {wrote}");
 
     // one that wants a key, or would open a browser, is never chosen, whatever it is called
@@ -2969,7 +2976,7 @@ fn an_acp_conversation_is_gone_on_with_only_where_the_agent_can() {
     let (_, wrote) = acp_step(&mut p, &can(r#"{"loadSession":true}"#));
     assert!(wrote.contains("session/load") && wrote.contains("s1"), "{wrote}");
     p.line(&acp_says("said before")); // what the agent tells again is not this turn's reply
-    p.line(r#"{"jsonrpc":"2.0","id":3,"result":{}}"#);
+    p.line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#);
     p.line(&acp_says("new"));
     p.line(ACP_END);
     assert_eq!((p.finish().is_ok(), p.reply()), (true, "new"));
@@ -3065,14 +3072,14 @@ fn an_acp_agent_is_put_on_the_chosen_model_before_the_prompt() {
     ] {
         let all = [("a".into(), "A".into(), true), ("b/2".into(), "B 2".into(), false)];
         assert_eq!(super::acp_models(&session), all);
-        let session = json!({"jsonrpc": "2.0", "id": 3, "result": session}).to_string();
+        let session = json!({"jsonrpc": "2.0", "id": 2, "result": session}).to_string();
         let mut p = acp(None, json!([])).on_model(Some("b/2".into()));
         acp_step(&mut p, init);
         let (_, sent) = acp_step(&mut p, &session);
         assert!(wanted.iter().all(|w| sent.contains(w)) && !p.acp_prompted(), "{sent}");
-        assert!(sent.contains(r#""sessionId":"s1""#));
-        let (_, sent) = acp_step(&mut p, r#"{"jsonrpc":"2.0","id":6,"result":{}}"#);
-        assert!(sent.contains("session/prompt"));
+        assert!(sent.contains(r#""sessionId":"s1""#) && sent.contains(r#""id":3"#));
+        let (_, sent) = acp_step(&mut p, r#"{"jsonrpc":"2.0","id":3,"result":{}}"#);
+        assert!(sent.contains("session/prompt") && sent.contains(r#""id":4"#));
         // no other model in its place
         let mut p = acp(None, json!([])).on_model(Some("c".into()));
         acp_step(&mut p, init);
@@ -3104,9 +3111,14 @@ fn antigravity_over_acp_is_set_up_then_asked_and_its_tokens_are_the_turns() {
     p.line(&init);
     p.take_writes();
     let (_, sent) = acp_step(&mut p, ACP_SESSION);
-    assert!(sent.contains("session/set_mode") && sent.contains(r#""sessionId":"s1""#) && !p.acp_prompted());
-    let (_, sent) = acp_step(&mut p, r#"{"jsonrpc":"2.0","id":6,"result":{}}"#);
-    assert!(sent.contains("session/prompt"));
+    assert!(
+        sent.contains("session/set_mode")
+            && sent.contains(r#""sessionId":"s1""#)
+            && sent.contains(r#""id":3"#)
+            && !p.acp_prompted()
+    );
+    let (_, sent) = acp_step(&mut p, r#"{"jsonrpc":"2.0","id":3,"result":{}}"#);
+    assert!(sent.contains("session/prompt") && sent.contains(r#""id":4"#));
 
     let usage = r#"{"sessionUpdate":"usage_update","used":90,"size":1000,"_meta":{"antigravity":{"turnUsage":
         {"inputTokens":40,"outputTokens":5,"cachedReadTokens":45,"totalTokens":90}}}}"#
@@ -3133,12 +3145,13 @@ fn antigravity_over_acp_is_set_up_then_asked_and_its_tokens_are_the_turns() {
     let asks = r#"{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"s1",
         "toolCall":{"toolCallId":"c"},"options":[]}}"#
         .replace('\n', "");
-    let set_up = r#"{"jsonrpc":"2.0","id":6,"result":{}}"#;
-    for (mut p, before) in [
-        (start(&folder), [&init, ACP_SESSION, set_up].as_slice()),
-        (acp(None, json!([])), &[ACP_INIT, ACP_SESSION]),
+    let set_up = r#"{"jsonrpc":"2.0","id":3,"result":{}}"#;
+    let end_4 = r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#;
+    for (mut p, before, end_line) in [
+        (start(&folder), [&init, ACP_SESSION, set_up].as_slice(), end_4),
+        (acp(None, json!([])), &[ACP_INIT, ACP_SESSION], ACP_END),
     ] {
-        for line in before.iter().copied().chain([&*asks, &acp_update(&failed), ACP_END]) {
+        for line in before.iter().copied().chain([&*asks, &acp_update(&failed), end_line]) {
             p.line(line);
         }
         assert!(p.finish().is_ok() && p.reply().contains("not allowed: git push"));
@@ -3191,30 +3204,39 @@ fn grok_is_held_to_asking_and_steps_down_to_an_effort_its_model_takes() {
     // an agent the owner added is told nothing of Grok's
     assert!(!acp_step(&mut acp(None, json!([])), init).1.contains("yoloMode"));
 
-    let session = r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s1","models":{"currentModelId":"grok-4",
+    let session = r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"currentModelId":"grok-4",
         "availableModels":[{"modelId":"grok-4","name":"Grok 4"},{"modelId":"grok-5","name":"Grok 5",
         "_meta":{"reasoningEfforts":[{"value":"low"},{"id":"high","value":"high"}]}}]}}}"#
         .replace('\n', "");
     let told: Value = serde_json::from_str(&session).unwrap();
     assert_eq!(acp_efforts(&told["result"], "grok-5"), ["low", "high"]);
     assert!(acp_efforts(&told["result"], "grok-4").is_empty());
-    let done = r#"{"jsonrpc":"2.0","id":6,"result":{}}"#;
-    let refused = r#"{"jsonrpc":"2.0","id":6,"error":{"code":-32602,"message":"Invalid params","data":"unknown reasoning_effort value"}}"#;
-    assert!(acp_step(&mut p, &session).1.contains(r#""modelId":"grok-5""#));
-    assert!(acp_step(&mut p, done).1.contains(r#""value":"max""#));
-    let (notes, sent) = acp_step(&mut p, refused);
-    assert!(sent.contains(r#""value":"xhigh""#) && !fails(&notes));
-    assert!(acp_step(&mut p, refused).1.contains(r#""value":"high""#));
-    let (notes, sent) = acp_step(&mut p, refused);
+    let done = |id: u64| format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#);
+    let refused = |id: u64| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32602,"message":"Invalid params","data":"unknown reasoning_effort value"}}}}"#
+        )
+    };
+    let (_, sent) = acp_step(&mut p, &session);
+    assert!(sent.contains(r#""modelId":"grok-5""#) && sent.contains(r#""id":3"#), "{sent}");
+    let (_, sent) = acp_step(&mut p, &done(3));
+    assert!(sent.contains(r#""value":"max""#) && sent.contains(r#""id":4"#), "{sent}");
+    let (notes, sent) = acp_step(&mut p, &refused(4));
+    assert!(sent.contains(r#""value":"xhigh""#) && sent.contains(r#""id":5"#) && !fails(&notes));
+    let (_, sent) = acp_step(&mut p, &refused(5));
+    assert!(sent.contains(r#""value":"high""#) && sent.contains(r#""id":6"#));
+    let (notes, sent) = acp_step(&mut p, &refused(6));
     assert!(
-        sent.contains("session/prompt") && matches!(&notes[..], [Note::Log(l)] if l.contains("on its own")),
+        sent.contains("session/prompt")
+            && sent.contains(r#""id":7"#)
+            && matches!(&notes[..], [Note::Log(l)] if l.contains("on its own")),
         "{notes:?}"
     );
     // a refusal of anything else still ends the turn
     let mut p = grok(None, None).on_model(Some("grok-5".into()));
     p.line(init);
     p.line(&session);
-    assert!(fails(&p.line(refused)));
+    assert!(fails(&p.line(&refused(3))));
 }
 
 #[test]
@@ -3259,7 +3281,7 @@ fn a_no_to_grok_takes_a_word_with_it_and_its_tokens_are_counted_once() {
             .replace('\n', "");
     p.line(&acp_says("I will build it."));
     p.line(&acp_update(&failed));
-    let end = r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled","_meta":{"cancellationCategory":
+    let end = r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled","_meta":{"cancellationCategory":
         "PermissionRejected","usage":{"inputTokens":100,"outputTokens":7,"cachedReadTokens":60,"cacheCreationTokens":10,
         "reasoningTokens":3}}}}"#
         .replace('\n', "");
@@ -3277,7 +3299,7 @@ fn a_no_to_grok_takes_a_word_with_it_and_its_tokens_are_counted_once() {
     // stopped for any other reason, it is no answer
     let mut p = start();
     assert!(fails(
-        &p.line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}"#)
+        &p.line(r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}"#)
     ));
     // a file it changed with no question is told of, as a command is
     let mut p = start();
@@ -3306,11 +3328,259 @@ fn an_acp_error_is_told_with_what_its_data_says() {
         p.line(ACP_INIT);
         p.line(ACP_SESSION);
         p.line(&format!(
-            r#"{{"jsonrpc":"2.0","id":4,"error":{{"code":-32003,"message":"Rate limited","data":{data}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":3,"error":{{"code":-32003,"message":"Rate limited","data":{data}}}}}"#
         ));
         let why = p.finish().unwrap_err();
         assert!(why.contains(wanted), "{why}");
         let usage = crate::limits::limit_in_words("grok", &why).unwrap().kind == crate::limits::LimitKind::Usage;
         assert_eq!(usage, data != "null");
     }
+}
+
+#[test]
+fn acp_resume_skips_new_session_fallback_on_rate_limit_cwd_or_mcp_error() {
+    let can = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#;
+    let quota = "Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: [map[reason:QUOTA_EXHAUSTED]]";
+    for err in [
+        json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32003, "message": quota}}).to_string(),
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"invalid cwd: does not exist"}}"#.into(),
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"failed to connect MCP server"}}"#.into(),
+    ] {
+        let mut p = acp(Some("old"), json!([]));
+        p.line(can);
+        p.take_writes();
+        let (notes, wrote) = acp_step(&mut p, &err);
+        assert!(fails(&notes) && wrote.is_empty(), "should not retry session/new: {err} -> {wrote}");
+        assert!(p.finish().is_err());
+    }
+}
+
+#[test]
+fn acp_permission_scoping_empty_id_and_before_tool_call() {
+    // Out-of-turn permission request (before Step::Prompt) is cancelled immediately.
+    let mut p = acp(None, json!([]));
+    p.line(ACP_INIT);
+    p.take_writes();
+    let req = |id: &str, sid: &str, tc: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":"{id}","method":"session/request_permission","params":{{"sessionId":"{sid}","toolCall":{tc},"options":[{{"optionId":"y","kind":"allow_once"}}]}}}}"#
+        )
+    };
+    let (notes, wrote) = acp_step(&mut p, &req("q0", "s1", r#"{"toolCallId":"c1"}"#));
+    assert!(!notes.iter().any(|n| matches!(n, Note::Permission(_))) && wrote.contains(r#""outcome":"cancelled""#), "{notes:?} {wrote}");
+
+    // Wrong sessionId during Step::Prompt is also cancelled immediately.
+    p.line(ACP_SESSION);
+    p.take_writes();
+    let (notes, wrote) = acp_step(&mut p, &req("q1", "other", r#"{"toolCallId":"c1"}"#));
+    assert!(!notes.iter().any(|n| matches!(n, Note::Permission(_))) && wrote.contains(r#""outcome":"cancelled""#), "{notes:?} {wrote}");
+
+    // Empty toolCallId still asks the owner, but does not pollute asked/calls for later unasked checks.
+    let mut p = acp(None, json!([])).telling_unasked(true);
+    p.line(ACP_INIT);
+    p.line(ACP_SESSION);
+    let (notes, _) = acp_step(&mut p, &req("q2", "s1", r#"{"toolCallId":"","title":"Mystery"}"#));
+    assert!(notes.iter().any(|n| matches!(n, Note::Permission(_))));
+    let unasked = p.line(&acp_update(
+        r#"{"sessionUpdate":"tool_call","toolCallId":"","kind":"execute","title":"sneaky","status":"completed"}"#,
+    ));
+    assert!(
+        unasked.iter().any(|n| matches!(n, Note::Log(l) if l.contains("without asking"))),
+        "empty toolCallId must not mark future empty calls as asked: {unasked:?}"
+    );
+
+    // Permission arriving before tool_call persists merged rawInput/locations and strips Grok hook suffix.
+    let mut p = grok(None, None);
+    p.line(ACP_INIT);
+    p.line(ACP_SESSION);
+    let ask_first = req(
+        "q3",
+        "s1",
+        r#"{"toolCallId":"c9","kind":"execute","title":"Execute `ls` \u2014 hook 'plugin/ringo-asks/0' asks for confirmation","rawInput":{"command":"ls"},"locations":[{"path":"/tmp/x"}]}"#,
+    );
+    let Some(Note::Permission(asked)) = p.line(&ask_first).into_iter().find(|n| matches!(n, Note::Permission(_))) else {
+        panic!("expected permission");
+    };
+    assert_eq!(asked.tool, "Bash");
+    assert_eq!(asked.what, "Bash ls");
+    // A subsequent tool_call_update with only status:"completed" still has the title/locations persisted.
+    let done = p.line(&acp_update(
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"c9","status":"completed"}"#,
+    ));
+    assert!(done.contains(&Note::Withdraw(asked.id.clone())), "{done:?}");
+    assert!(done.contains(&Note::Step("Execute `ls`".into())), "{done:?}");
+}
+
+#[test]
+fn acp_was_denied_ignores_stdout_phrase_and_tells_unasked_covers_mutations() {
+    // A failed command that prints "denied permission" mid-stdout is NOT an owner refusal.
+    let mut p = acp(None, json!([]));
+    p.line(ACP_INIT);
+    p.line(ACP_SESSION);
+    p.line(&acp_update(
+        r#"{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","title":"grep denied","status":"failed","content":[{"type":"content","content":{"type":"text","text":"src/acp.rs:12: // user denied permission check"}}]}"#,
+    ));
+    p.line(ACP_END);
+    assert!(
+        p.finish().is_err(),
+        "empty reply after non-refusal command failure must still fail"
+    );
+
+    // tells_unasked warns for edit, delete, move, and fetch (not only execute).
+    for kind in ["edit", "delete", "move", "fetch"] {
+        let mut p = acp(None, json!([])).telling_unasked(true);
+        p.line(ACP_INIT);
+        p.line(ACP_SESSION);
+        let notes = p.line(&acp_update(&format!(
+            r#"{{"sessionUpdate":"tool_call","toolCallId":"u-{kind}","kind":"{kind}","title":"Do {kind}","status":"completed"}}"#
+        )));
+        assert!(
+            notes.iter().any(|n| matches!(n, Note::Log(l) if l.contains("without asking"))),
+            "expected unasked warning for {kind}: {notes:?}"
+        );
+    }
+}
+
+#[test]
+fn acp_locations_dedup_terminal_status_dedup_and_mode_config_and_thinking() {
+    let mut p = acp(None, json!([]));
+    p.line(ACP_INIT);
+    p.line(ACP_SESSION);
+
+    // Locations arrive before kind; when kind:"edit" arrives later, merged locations are reported once.
+    p.line(&acp_update(
+        r#"{"sessionUpdate":"tool_call","toolCallId":"e1","title":"Patch","locations":[{"path":"/tmp/a.rs"}]}"#,
+    ));
+    let with_kind = p.line(&acp_update(
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"e1","kind":"edit"}"#,
+    ));
+    assert_eq!(
+        with_kind.iter().filter(|n| **n == Note::Touched("/tmp/a.rs".into())).count(),
+        1,
+        "{with_kind:?}"
+    );
+    // Repeated same location + repeated completed status are deduplicated.
+    let done1 = p.line(&acp_update(
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"e1","locations":[{"path":"/tmp/a.rs"}],"status":"completed"}"#,
+    ));
+    assert_eq!(done1.iter().filter(|n| matches!(n, Note::Touched(_))).count(), 0);
+    assert_eq!(done1.iter().filter(|n| matches!(n, Note::Step(_))).count(), 1);
+    let done2 = p.line(&acp_update(
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"e1","status":"completed"}"#,
+    ));
+    assert!(done2.is_empty(), "duplicate terminal status must be ignored: {done2:?}");
+
+    // current_mode_update and config_option_update are logged (not UnknownEvent).
+    let mode_notes = p.line(&acp_update(
+        r#"{"sessionUpdate":"current_mode_update","currentModeId":"ask"}"#,
+    ));
+    assert!(
+        mode_notes.iter().any(|n| matches!(n, Note::Log(l) if l.contains("ask")))
+            && !mode_notes.iter().any(|n| matches!(n, Note::UnknownEvent(_))),
+        "{mode_notes:?}"
+    );
+    let cfg_notes = p.line(&acp_update(
+        r#"{"sessionUpdate":"config_option_update","configOptions":[{"id":"thought_level","currentValue":"high"}]}"#,
+    ));
+    assert!(
+        cfg_notes.iter().any(|n| matches!(n, Note::Log(l) if l.contains("thought_level=high")))
+            && !cfg_notes.iter().any(|n| matches!(n, Note::UnknownEvent(_))),
+        "{cfg_notes:?}"
+    );
+
+    // Thinking closes on tool_call and on prompt completion.
+    p.line_at(
+        &acp_update(r#"{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"**Checking**"}}"#),
+        at(0),
+    );
+    let on_tool = p.line_at(
+        &acp_update(r#"{"sessionUpdate":"tool_call","toolCallId":"t2","kind":"read","title":"Read b.rs"}"#),
+        at(3),
+    );
+    assert!(on_tool.iter().any(|n| matches!(n, Note::Thought(_))), "{on_tool:?}");
+
+    p.line_at(&acp_says("done"), at(4));
+    p.line_at(
+        &acp_update(r#"{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"**Wrapping up**"}}"#),
+        at(5),
+    );
+    let on_end = p.line_at(ACP_END, at(6));
+    assert!(on_end.iter().any(|n| matches!(n, Note::Thought(_))), "{on_end:?}");
+    assert_eq!(p.finish(), Ok(()));
+}
+
+#[test]
+fn acp_agy_multi_file_edit_delete_and_move_permissions() {
+    let start_agy = || {
+        let folder = std::env::temp_dir().join(format!("ringo-agy-multi-{}", crate::task::request_id()));
+        std::fs::create_dir_all(folder.join("log")).unwrap();
+        let mut p = acp(None, json!([])).with_agy(Some(Agy {
+            folder: folder.clone(),
+            setup: Default::default(),
+        }));
+        p.line(ACP_INIT);
+        p.line(ACP_SESSION);
+        (p, folder)
+    };
+    let ask = |p: &mut Parser, kind: &str, title: &str, locs: &str| {
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":"q","method":"session/request_permission","params":{{"sessionId":"s1","toolCall":{{"toolCallId":"c","kind":"{kind}","title":"{title}","locations":{locs}}},"options":[{{"optionId":"y","kind":"allow_once"}}]}}}}"#
+        );
+        p.line(&line)
+            .into_iter()
+            .find_map(|n| match n {
+                Note::Permission(perm) => Some(perm),
+                _ => None,
+            })
+            .expect("permission")
+    };
+
+    let (mut p, folder) = start_agy();
+    let edit = ask(&mut p, "edit", "Edit files", r#"[{"path":"/tmp/a.rs"},{"path":"/tmp/b.rs"}]"#);
+    assert_eq!(edit.tool, "Edit");
+    assert_eq!(edit.rule, "Edit");
+    assert_eq!(edit.files, ["/tmp/a.rs", "/tmp/b.rs"]);
+
+    let del = ask(&mut p, "delete", "Delete file", r#"[{"path":"/tmp/a.rs"}]"#);
+    assert_eq!(del.tool, "Edit");
+    assert!(del.rule.is_empty(), "delete must not have an auto-allow Edit rule");
+    assert_eq!(del.files, ["/tmp/a.rs"]);
+
+    let mv = ask(&mut p, "move", "Move file", r#"[{"path":"/tmp/a.rs"},{"path":"/tmp/b.rs"}]"#);
+    assert_eq!(mv.tool, "Edit");
+    assert!(mv.rule.is_empty(), "move must not have an auto-allow Edit rule");
+    assert_eq!(mv.files, ["/tmp/a.rs", "/tmp/b.rs"]);
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[cfg(unix)]
+#[test]
+fn acp_full_path_skips_non_executable_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("ringo-acp-exec-{}", crate::task::request_id()));
+    let d1 = dir.join("d1");
+    let d2 = dir.join("d2");
+    std::fs::create_dir_all(&d1).unwrap();
+    std::fs::create_dir_all(&d2).unwrap();
+    let non_exec = d1.join("ringo-probe-bin");
+    let exec = d2.join("ringo-probe-bin");
+    std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+    std::fs::write(&exec, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let joined = std::env::join_paths([&d1, &d2]).unwrap();
+    let prev = std::env::var_os("PATH");
+    // SAFETY: unit test checking PATH resolution with unique binary name.
+    unsafe { std::env::set_var("PATH", &joined) };
+    let servers = json!([{"name": "s", "command": "ringo-probe-bin"}]);
+    let (_, wrote) = acp_step(&mut acp(None, servers), ACP_INIT);
+    if let Some(p) = prev {
+        unsafe { std::env::set_var("PATH", p) };
+    }
+    let sent: Value = serde_json::from_str(&wrote).unwrap();
+    let cmd = sent["params"]["mcpServers"][0]["command"].as_str().unwrap();
+    assert_eq!(std::path::Path::new(cmd), exec.as_path());
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -539,7 +539,9 @@ fn agy_asks(kind: &str, input: Value, path: Option<&Path>) -> Note {
         folder: PathBuf::new(),
         setup: Default::default(),
     };
-    let parser = parse::Parser::new(parse::Style::Acp).with_acp("/work".into(), "hi".into(), json!([]), None);
+    let mut parser = parse::Parser::new(parse::Style::Acp).with_acp("/work".into(), "hi".into(), json!([]), None);
+    parser.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    parser.line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#);
     parser
         .with_agy(Some(agy))
         .line(&line.to_string())
@@ -642,12 +644,16 @@ fn grok_asks(kind: &str, input: Value) -> Note {
         {"optionId": "no", "kind": "reject_once"}]);
     let line = json!({"jsonrpc": "2.0", "id": 5, "method": "session/request_permission",
         "params": {"sessionId": "s", "toolCall": call, "options": options}});
-    let parser = parse::Parser::new(parse::Style::Acp).with_acp("/work".into(), "hi".into(), json!([]), None);
     let grok = parse::Grok {
         asks: true,
         effort: None,
     };
-    let mut notes = parser.with_grok(Some(grok)).line(&line.to_string()).into_iter();
+    let mut parser = parse::Parser::new(parse::Style::Acp)
+        .with_acp("/work".into(), "hi".into(), json!([]), None)
+        .with_grok(Some(grok));
+    parser.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    parser.line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#);
+    let mut notes = parser.line(&line.to_string()).into_iter();
     notes.next_back().unwrap()
 }
 

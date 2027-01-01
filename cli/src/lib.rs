@@ -102,7 +102,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -5096,7 +5096,7 @@ impl Session {
                 )
                 .with_agy(agy)
                 .with_grok(grok)
-                .on_model(chosen_model.clone().filter(|_| spec.adapter != Adapter::Agy))
+                .on_model(chosen_model.clone())
                 .telling_unasked(self.firm_access && self.mode == Mode::Ask);
         }
         let parser = match turn {
@@ -5727,7 +5727,7 @@ impl Session {
                     {
                         gate.closed = true;
                         stdin_close_requested = close.send(None).is_ok();
-                        if style == Style::Acp {
+                        if style == Style::Acp && !parser.failed_explicitly() {
                             stop_later(watch.clone(), pid, stopped.clone());
                         }
                     }
@@ -8761,17 +8761,27 @@ impl Session {
             .filter(|_| job.running())
             .ok_or(format!("#{id} is not running"))?;
         job.request_cancel();
-        if job.speaks_acp()
-            && let (Some(session), Some(input)) = (&job.task_thread, &job.input)
-            && input.send(Some(parse::acp_cancel(session, job.asks.iter()))).is_ok()
-        {
-            // the agent gets a moment to act on the cancel before the signal; its questions are answered by it
-            stop_later(job.retry.clone(), pid, Default::default());
-            self.jobs[id - 1].asks.clear();
-            return Ok(());
+        let execution_target = job.execution_target.clone();
+        if job.speaks_acp() && let Some(input) = &job.input {
+            let retry = job.retry.clone();
+            let sent_cancel = job
+                .task_thread
+                .as_deref()
+                .is_some_and(|session| input.send(Some(parse::acp_cancel(session, job.asks.iter()))).is_ok());
+            if sent_cancel {
+                self.jobs[id - 1].asks.clear();
+                if remote_pgid.is_none() {
+                    // the agent gets a moment to act on the cancel before the signal; its questions are answered by it
+                    stop_later(retry, pid, Default::default());
+                    return Ok(());
+                }
+            } else {
+                // session not opened yet: close stdin cleanly before signalling
+                let _ = input.send(None);
+            }
         }
         if let Some(pgid) = remote_pgid
-            && let Some(target) = job.execution_target.clone()
+            && let Some(target) = execution_target
         {
             let runner = runner::Runner::new(target);
             match runner.kill_remote_pgid(pgid, Duration::from_secs(3)) {
@@ -10078,42 +10088,145 @@ pub fn iso_secs(text: &str) -> Option<u64> {
     u64::try_from(days * 86_400 + h * 3600 + mi * 60 + sec - offset * 60).ok()
 }
 
+/// Bounded stdio JSON-RPC probe client used for one-shot metadata queries (`models`, `plan`, `sign_in`).
+/// Uses `framing::FrameReader` so oversized or invalid UTF-8 lines fail closed, drains stderr (capped at 64 KiB)
+/// for diagnostics, and supports sequential multi-step handshakes without pipelining.
+struct StdioRpcProbe {
+    child: Child,
+    stdin: Option<std::process::ChildStdin>,
+    rx: Receiver<Result<serde_json::Value, String>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+}
+
+impl StdioRpcProbe {
+    fn spawn(mut cmd: Command) -> Result<Self, String> {
+        agent_env(&mut cmd);
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))?;
+        let stdin = child.stdin.take().ok_or("no stdin")?;
+        let stdout = child.stdout.take().ok_or("no stdout")?;
+        let stderr_pipe = child.stderr.take();
+        let stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
+        if let Some(mut err_reader) = stderr_pipe {
+            let sink = stderr.clone();
+            thread::spawn(move || {
+                const CAP: usize = 64 << 10;
+                let mut buf = [0u8; 4096];
+                loop {
+                    match err_reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                            let room = CAP.saturating_sub(guard.len());
+                            if room > 0 {
+                                guard.extend_from_slice(&buf[..n.min(room)]);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            let mut frames = framing::FrameReader::new(BufReader::new(stdout), framing::MAX_FRAME);
+            while let Some(frame) = frames.next_frame() {
+                match frame {
+                    framing::Frame::Line { text, .. } => {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+                            && tx.send(Ok(v)).is_err()
+                        {
+                            return;
+                        }
+                    }
+                    framing::Frame::Oversized { bytes } => {
+                        let _ = tx.send(Err(format!("oversized protocol frame ({bytes} bytes)")));
+                        return;
+                    }
+                    framing::Frame::InvalidUtf8 => {
+                        let _ = tx.send(Err("invalid UTF-8 in protocol stream".into()));
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            rx,
+            stderr,
+        })
+    }
+
+    fn send_line(&mut self, line: &str) -> Result<(), String> {
+        let stdin = self.stdin.as_mut().ok_or("stdin already closed")?;
+        writeln!(stdin, "{line}").map_err(|e| e.to_string())?;
+        stdin.flush().map_err(|e| e.to_string())
+    }
+
+    fn send_json(&mut self, value: &serde_json::Value) -> Result<(), String> {
+        self.send_line(&value.to_string())
+    }
+
+    fn recv_matching(
+        &self,
+        wanted: impl Fn(&serde_json::Value) -> bool,
+        deadline: Instant,
+        limit: Duration,
+    ) -> Result<serde_json::Value, String> {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(self.with_stderr(format!("no answer within {} s", limit.as_secs())));
+            }
+            match self.rx.recv_timeout(remaining) {
+                Ok(Ok(v)) if wanted(&v) => return Ok(v),
+                Ok(Ok(_)) => continue,
+                Ok(Err(why)) => return Err(why),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(self.with_stderr(format!("no answer within {} s", limit.as_secs())));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(self.with_stderr("ended before answering".into()));
+                }
+            }
+        }
+    }
+
+    fn with_stderr(&self, base: String) -> String {
+        let text = String::from_utf8_lossy(&self.stderr.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
+        match parse::stderr_gist(&text) {
+            Some(gist) => format!("{base}: {}", parse::short(&gist, 120)),
+            None => base,
+        }
+    }
+}
+
+impl Drop for StdioRpcProbe {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// Writes `requests` to the program's stdin, one a line, and returns the first stdout line `wanted` accepts; the
 /// program is stopped then, or after `limit`.
 fn ask_once(
-    mut cmd: Command,
+    cmd: Command,
     requests: &[serde_json::Value],
-    wanted: impl Fn(&serde_json::Value) -> bool + Send + 'static,
+    wanted: impl Fn(&serde_json::Value) -> bool,
     limit: Duration,
 ) -> Result<serde_json::Value, String> {
-    agent_env(&mut cmd);
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))?;
-    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let mut probe = StdioRpcProbe::spawn(cmd)?;
     for r in requests {
-        writeln!(stdin, "{r}").map_err(|e| e.to_string())?;
+        probe.send_json(r)?;
     }
-    let stdout = child.stdout.take().ok_or("no stdout")?;
-    let (tx, rx) = channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
-                && wanted(&v)
-            {
-                let _ = tx.send(v);
-                return;
-            }
-        }
-    });
-    let answer = rx.recv_timeout(limit);
-    drop(stdin); // both end when their input does
-    let _ = child.kill();
-    let _ = child.wait();
-    answer.map_err(|_| format!("no answer within {} s", limit.as_secs()))
+    let deadline = Instant::now() + limit;
+    probe.recv_matching(wanted, deadline, limit)
 }
 
 /// The owner's plan as an agent reports it, asked without a model call: Claude Code's `get_usage` control request (a
@@ -10503,6 +10616,22 @@ pub fn models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
     Ok(codex_models(&v["result"]))
 }
 
+fn rpc_error_message(e: &serde_json::Value) -> String {
+    let msg = e["message"].as_str().unwrap_or("").trim();
+    let more = e["data"]
+        .as_str()
+        .or(e["data"]["message"].as_str())
+        .unwrap_or("")
+        .trim();
+    match (msg, more) {
+        (_, "") if !msg.is_empty() => parse::short(msg, 120),
+        ("", m) if !m.is_empty() => parse::short(m, 120),
+        (m, more) if m.contains(more) => parse::short(m, 120),
+        (m, more) if !m.is_empty() => parse::short(&format!("{m}: {more}"), 120),
+        _ => "an error".into(),
+    }
+}
+
 fn acp_models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
     // in no project of the owner's: it is only asked what it has
     let folder = std::env::temp_dir().join(format!("ringo-models-{}", task::request_id()));
@@ -10519,20 +10648,86 @@ fn acp_models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
         }
     }
     cmd.current_dir(&cwd);
-    let hello = serde_json::from_str(&parse::acp_initialize()).map_err(|e| e.to_string())?;
-    let open = serde_json::json!({"jsonrpc": "2.0", "id": "models", "method": "session/new",
-                                  "params": {"cwd": cwd, "mcpServers": []}});
-    let told = ask_once(cmd, &[hello, open], |v| v["id"] == "models", Duration::from_secs(20));
+    let limit = Duration::from_secs(20);
+    let result = (|| -> Result<serde_json::Value, String> {
+        let mut probe = StdioRpcProbe::spawn(cmd)?;
+        let deadline = Instant::now() + limit;
+        // 1. Sequential initialize handshake (id: 1) + protocolVersion validation
+        probe.send_line(&parse::acp_initialize())?;
+        let init = probe.recv_matching(|v| v.get("id").and_then(|id| id.as_u64()) == Some(1), deadline, limit)?;
+        if let Some(e) = init.get("error") {
+            return Err(rpc_error_message(e));
+        }
+        let version = &init["result"]["protocolVersion"];
+        if version.as_u64() != Some(1) {
+            return Err(format!(
+                "acp: the agent speaks protocol version {version}, and Ringo 1"
+            ));
+        }
+        let has_saved_login = init["result"]["authMethods"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|m| {
+                m["id"].as_str() == Some("cached_token")
+                    && matches!(m["type"].as_str().unwrap_or(""), "" | "agent")
+            });
+        // 2. session/new with monotonic integer id (2), handling -32000 cached_token authentication
+        let mut next_id = 2u64;
+        let mut tried_auth = false;
+        loop {
+            let req_id = next_id;
+            next_id += 1;
+            let open = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/new",
+                "params": {"cwd": cwd, "mcpServers": []},
+            });
+            probe.send_json(&open)?;
+            let resp = probe.recv_matching(
+                |v| v.get("id").and_then(|id| id.as_u64()) == Some(req_id),
+                deadline,
+                limit,
+            )?;
+            if let Some(e) = resp.get("error") {
+                let must_sign_in = e.get("code").and_then(|c| c.as_i64()) == Some(-32000);
+                if must_sign_in && has_saved_login && !tried_auth {
+                    tried_auth = true;
+                    let auth_id = next_id;
+                    next_id += 1;
+                    let auth = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": auth_id,
+                        "method": "authenticate",
+                        "params": {"methodId": "cached_token"},
+                    });
+                    probe.send_json(&auth)?;
+                    let auth_resp = probe.recv_matching(
+                        |v| v.get("id").and_then(|id| id.as_u64()) == Some(auth_id),
+                        deadline,
+                        limit,
+                    )?;
+                    if let Some(ae) = auth_resp.get("error") {
+                        return Err(format!("not signed in ({})", rpc_error_message(ae)));
+                    }
+                    continue;
+                }
+                if must_sign_in {
+                    return Err(format!("not signed in ({})", rpc_error_message(e)));
+                }
+                return Err(rpc_error_message(e));
+            }
+            return Ok(resp["result"].clone());
+        }
+    })();
     let _ = fs::remove_dir_all(&folder);
-    let told = told?;
-    if let Some(e) = told.get("error") {
-        return Err(parse::short(e["message"].as_str().unwrap_or("an error"), 120));
-    }
-    let all = parse::acp_models(&told["result"]).into_iter();
+    let session = result?;
+    let all = parse::acp_models(&session).into_iter();
     let named = all
         .filter(|(id, ..)| valid_model(id))
         .map(|(name, what, default)| Model {
-            efforts: parse::acp_efforts(&told["result"], &name),
+            efforts: parse::acp_efforts(&session, &name),
             name,
             what,
             default,

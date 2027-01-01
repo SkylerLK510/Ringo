@@ -1806,7 +1806,7 @@ impl Session {
         spec.use_account(&mut cmd);
         // for the servers alone, and named in their entries: but the agent's own commands can read them too. An ACP agent
         // is sent them in the protocol, so it needs none of them itself.
-        if !matches!(spec.adapter, Adapter::Acp | Adapter::Grok) {
+        if style != Style::Acp {
             for (var, value) in mcp_list::variables(servers) {
                 cmd.env(var, value);
             }
@@ -1864,7 +1864,8 @@ impl Session {
         let theirs: serde_json::Value = match fs::read(&theirs) {
             Ok(text) => serde_json::from_slice(&text)
                 .map_err(|e| format!("Ringo cannot read what {} forbids: {e}", theirs.display()))?,
-            Err(_) => serde_json::Value::Null,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
+            Err(e) => return Err(format!("Ringo cannot read what {} forbids: {e}", theirs.display())),
         };
         let list = |key: &str| theirs["permissions"][key].as_array().cloned().unwrap_or_default();
         let every = [
@@ -1888,9 +1889,9 @@ impl Session {
         let mut setup = std::collections::VecDeque::new();
         // a conversation keeps the mode it had, which may not ask
         setup.push_back(("session/set_mode", serde_json::json!({"modeId": "default"})));
-        if let Some(model) = chosen_model {
-            setup.push_back(("session/set_model", serde_json::json!({"modelId": model})));
-        } else if let Some(effort) = self.effort_for(Adapter::Agy) {
+        if chosen_model.is_none()
+            && let Some(effort) = self.effort_for(Adapter::Agy)
+        {
             let choice = serde_json::json!({"configId": "thought_level", "value": effort});
             setup.push_back(("session/set_config_option", choice));
         }
