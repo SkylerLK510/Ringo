@@ -549,7 +549,12 @@ impl Parser {
                     .join(", ");
                 if method == "item/started" {
                     notes.push(activity(format!("editing {names}")));
-                    notes.extend(changes.iter().map(|c| Note::Touched(s(c, "path").to_string())));
+                    for change in &changes {
+                        notes.push(Note::Touched(s(change, "path").to_string()));
+                        // a move writes a second file
+                        let to = change.pointer("/kind/move_path").and_then(Value::as_str);
+                        notes.extend(to.map(str::trim).filter(|to| !to.is_empty()).map(|to| Note::Touched(to.into())));
+                    }
                 } else if matches!(s(item, "status"), "failed" | "declined") || changes.is_empty() {
                     let mark = if matches!(s(item, "status"), "failed" | "declined") {
                         FAILED

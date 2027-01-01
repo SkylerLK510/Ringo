@@ -299,9 +299,11 @@ yes, or that you allowed for the session. What Claude and Codex do outside witho
 Before anything is put back, all of it is checked. If one of the files was changed since, nothing is undone, and the reply
 names it. The turn's last line and `/undo` list what changed outside.
 
-What you change yourself in such a project or folder while the turn runs counts as the turn's, as it does in this project,
-and `/undo` takes it back too. For individually tracked paths outside the project, Ringo removes new folders only
-when empty. Other files added there during the turn survive. A step that edits one file answers for that file alone.
+In such a project or folder, as in this one, `/undo` takes back the files the agent said it edited and names the
+others that changed while the turn ran; `/undo all` takes those back too, and what you changed there yourself with
+them. A file that one of Ringo's own `run` steps changed counts as one the agent edited. For individually tracked
+paths outside the project, Ringo removes new folders only when empty. Other files added there during the turn survive.
+A step that edits one file answers for that file alone.
 
 Not covered:
 

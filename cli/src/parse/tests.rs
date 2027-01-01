@@ -707,6 +707,18 @@ fn the_files_a_turn_read_are_noted() {
         [&Note::Read("/w/src/a.rs".into()), &Note::Read("/w/n.ipynb".into())]
     );
     assert!(claude.contains(&Note::Touched("/w/src/b.rs".into())));
+    let notebook = call("NotebookEdit", r#"{"notebook_path":"/w/n.ipynb","new_source":"1"}"#);
+    let claude = run(Style::Claude, &[notebook.as_str()]).1;
+    assert!(claude.contains(&Note::Touched("/w/n.ipynb".into())), "{claude:?}");
+}
+
+#[test]
+fn a_codex_move_names_both_files() {
+    let line = r#"{"method":"item/started","params":{"threadId":"01a1","turnId":"u1","item":{"type":"fileChange","id":"f1","changes":[{"path":"/w/a.rs","kind":{"type":"update","move_path":"/w/b.rs"},"diff":""},{"path":"/w/c.rs","kind":{"type":"update","move_path":null},"diff":""}],"status":"inProgress"}}}"#;
+    let notes = run(Style::Codex, &[line]).1;
+    let touched: Vec<&Note> = notes.iter().filter(|n| matches!(n, Note::Touched(_))).collect();
+    let named = ["/w/a.rs", "/w/b.rs", "/w/c.rs"].map(|path| Note::Touched(path.into()));
+    assert_eq!(touched, named.iter().collect::<Vec<_>>());
 }
 
 #[test]

@@ -413,6 +413,16 @@ fn few(files: &[String]) -> String {
     }
 }
 
+/// The files a turn changed with the command that takes them back; `rest` are those only `/undo all` does.
+fn undoable(changed: &[String], rest: &[String]) -> String {
+    let own: Vec<String> = changed.iter().filter(|f| !rest.contains(f)).cloned().collect();
+    match (own.is_empty(), rest.is_empty()) {
+        (_, true) => format!("{} (/undo takes it back)", few(&own)),
+        (true, _) => format!("{} (/undo all takes it back)", few(rest)),
+        _ => format!("{} (/undo takes it back), {} (/undo all)", few(&own), few(rest)),
+    }
+}
+
 fn fmt_age(d: Duration) -> String {
     let s = d.as_secs();
     if s < 3600 {
@@ -2744,14 +2754,12 @@ impl App {
         } else if job.worktree.is_some() && job.status == Status::Done {
             tail += &format!(" · change ready: /diff {0} shows it, /apply {0} keeps it", job.id);
         } else if !job.changed.is_empty() {
-            tail += &format!(" · changed {} (/undo takes it back)", few(&job.changed));
+            tail += &format!(" · changed {}", undoable(&job.changed, &job.unreported));
         }
         let outside = job.outside();
         if !outside.is_empty() {
-            tail += &format!(
-                " · changed outside the project: {} (/undo takes it back)",
-                few(&outside)
-            );
+            let rest = job.outside_unreported();
+            tail += &format!(" · changed outside the project: {}", undoable(&outside, &rest));
         }
         // the job's own header above names it
         let mut lines = vec![Line::from(vec![
@@ -5128,7 +5136,8 @@ impl App {
                 self.show_keys();
                 None
             }
-            Cmd::Undo => Some(format!("  {}", self.s.undo()?)),
+            Cmd::Undo { all: false } => Some(format!("  {}", self.s.undo()?)),
+            Cmd::Undo { all: true } => Some(format!("  {}", self.s.undo_all()?)),
             Cmd::Copy => {
                 let last = self.out.iter().rev().find_map(|o| match o {
                     Out::Reply(text) => Some(text.clone()),
@@ -7750,7 +7759,13 @@ impl App {
             if changed.len() > 4 {
                 out.push(Line::styled(format!("and {} more", changed.len() - 4), t.dim));
             }
-            out.push(Line::styled(fit("/undo takes it back"), t.dim));
+            let rest = job.unreported.len() + job.outside_unreported().len();
+            let how: &[&str] = match rest {
+                0 => &["/undo takes it back"],
+                n if n == changed.len() => &["/undo all takes it back"],
+                _ => &["/undo: what it edited", "/undo all: the rest too"],
+            };
+            out.extend(how.iter().map(|line| Line::styled(fit(line), t.dim)));
         }
         let copies: Vec<&ringo_cli::Job> = self
             .s
@@ -9488,8 +9503,11 @@ mod tests {
         assert_eq!(parse("?", Codex), Ok(Cmd::Keys));
         assert_eq!(
             (parse("/undo", Codex), parse("/copy", Codex), parse("/clear", Codex)),
-            (Ok(Cmd::Undo), Ok(Cmd::Copy), Ok(Cmd::Clear))
+            (Ok(Cmd::Undo { all: false }), Ok(Cmd::Copy), Ok(Cmd::Clear))
         );
+        assert_eq!(parse("/undo all", Codex), Ok(Cmd::Undo { all: true }));
+        assert!(parse("/undo now", Codex).unwrap_err().contains("/undo all"));
+        assert!(parse("/undo all of it", Codex).is_err());
         assert!(parse("   ", Codex).is_err());
         assert_eq!(parse("/update", Codex), Ok(Cmd::Update(None)));
         assert_eq!(parse("/update check", Codex), Ok(Cmd::UpdateCheck));
@@ -12522,7 +12540,7 @@ echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
         // what follows a command that takes nothing is refused, never dropped (the input splits off a switch's rest)
         for line in [
             "/separate @agy go",
-            "/undo now",
+            "/copy now",
             "/clear all of it",
             "/compact focus on x",
         ] {

@@ -33,10 +33,10 @@ pub(super) const COMMANDS: &[CommandHelp] = &[
     },
     CommandHelp {
         name: "undo",
-        usage: "/undo",
-        description: "take back the last change an agent made here",
+        usage: "/undo [all]",
+        description: "take back the last edits an agent made here; all: whatever changed while it worked",
         aliases: &[],
-        takes_args: false,
+        takes_args: true,
     },
     CommandHelp {
         name: "copy",
@@ -635,7 +635,10 @@ pub enum Cmd {
     Switch(Agent),
     /// `/ask TEXT`: one tool-free call.
     Ask(String),
-    Undo,
+    /// `/undo`: what the last turn said it edited; `/undo all`, everything that changed while it ran.
+    Undo {
+        all: bool,
+    },
     Copy,
     /// `/export [PATH]`: write the conversation transcript to a Markdown file (zero model calls).
     Export(Option<String>),
@@ -1079,7 +1082,11 @@ pub fn parse_in(line: &str, all: &[Agent], repo: &std::path::Path) -> Result<Cmd
                 _ => Err("/check, /check auto on|review|off, or /check last".into()),
             },
             "doctor" => Ok(Cmd::Doctor),
-            "undo" => Ok(Cmd::Undo),
+            "undo" => match (words.next(), words.next()) {
+                (None, _) => Ok(Cmd::Undo { all: false }),
+                (Some("all"), None) => Ok(Cmd::Undo { all: true }),
+                _ => Err("/undo takes back what the last turn said it edited; /undo all, whatever changed while it ran".into()),
+            },
             "copy" => Ok(Cmd::Copy),
             "export" => Ok(Cmd::Export((!tail.is_empty()).then(|| tail.to_string()))),
             "attach" => Ok(Cmd::Attach(tail.into())),

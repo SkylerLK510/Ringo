@@ -538,7 +538,9 @@ impl Parser {
             text: format!("{name} {}", short(target, 70)),
         }];
         if matches!(name, "Edit" | "Write" | "MultiEdit" | "NotebookEdit") {
-            notes.push(Note::Touched(s(input, "file_path").to_string()));
+            let path = ["file_path", "notebook_path"].map(|k| s(input, k));
+            let path = path.into_iter().find(|path| !path.is_empty());
+            notes.extend(path.map(|path| Note::Touched(path.to_string())));
         }
         if matches!(name, "Read" | "NotebookRead") {
             let path = if s(input, "file_path").is_empty() {
