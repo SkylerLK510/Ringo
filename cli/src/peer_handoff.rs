@@ -263,7 +263,7 @@ mod tests {
         let mut spec = claude.spec().clone();
         spec.name = "claude-handoff-apart-test".into();
         spec.custom = true;
-        spec.account = Some(PathBuf::from("/accounts/handoff-apart-test"));
+        spec.account = Some(root.join("handoff-apart-test"));
         let isolated = Agent::register(spec).unwrap();
 
         let mut session = Session::with_state_home(&repo, &state, &home).unwrap();

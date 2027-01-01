@@ -13643,8 +13643,9 @@ sleep 10 & wait $!"#;
 
     #[test]
     fn a_turn_signs_in_to_its_agents_account_and_agy_runs_the_chosen_model() {
+        let folder = std::env::temp_dir().join("accounts").join("turn-work");
         let entry = serde_json::json!({"name": "turn-work", "adapter": "claude", "program": "claude", "read": true,
-                                       "account": "/accounts/turn-work"});
+                                       "account": folder});
         let work = Agent::register(Spec::from_json(&entry, true).unwrap()).unwrap();
         let agy = Agent::from_name("agy").unwrap();
         for (agent, model) in [(work, None), (agy, Some("gemini-helium-high")), (agy, None)] {
@@ -13680,7 +13681,7 @@ sleep 10 & wait $!"#;
             let args: Vec<_> = prepared.cmd.get_args().map(|a| a.to_string_lossy()).collect();
             let has = |word: &str| args.iter().any(|a| a == word);
             assert_eq!(
-                account.is_some_and(|(_, v)| v == Some("/accounts/turn-work".as_ref())),
+                account.is_some_and(|(_, v)| v == Some(folder.as_os_str())),
                 agent == work
             );
             if agent == agy {
