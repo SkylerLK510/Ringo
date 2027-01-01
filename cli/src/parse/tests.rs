@@ -3618,3 +3618,57 @@ fn acp_full_path_skips_non_executable_files() {
     assert_eq!(std::path::Path::new(&cmd), exec.as_path());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn claude_empty_tool_id_does_not_collide_in_shown_commands() {
+    let call_a = json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "", "name": "Bash",
+        "input": {"command": "echo first"}}]}, "parent_tool_use_id": null});
+    let call_b = json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "", "name": "Bash",
+        "input": {"command": "echo second"}}]}, "parent_tool_use_id": null});
+    let result_a = json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "",
+        "content": "first\n", "is_error": false}]}, "parent_tool_use_id": null});
+    let mut parser = Parser::new(Style::Claude);
+    parser.show_output = true;
+    let notes: Vec<Note> = [call_a, call_b, result_a]
+        .iter()
+        .flat_map(|v| parser.line(&v.to_string()))
+        .collect();
+    assert!(
+        !notes.iter().any(|n| matches!(n, Note::Printed(_))),
+        "empty tool_use id must not collide in shown_commands: {notes:?}"
+    );
+}
+
+#[test]
+fn claude_powershell_is_tracked_like_bash() {
+    let call = json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "ps1", "name": "PowerShell",
+        "input": {"command": "Get-ChildItem"}}]}, "parent_tool_use_id": null});
+    let result = json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "ps1",
+        "content": "README.md\n", "is_error": false}]}, "parent_tool_use_id": null});
+    let mut parser = Parser::new(Style::Claude);
+    parser.show_output = true;
+    parser.capture_commands = true;
+    let notes: Vec<Note> = [call, result]
+        .iter()
+        .flat_map(|v| parser.line(&v.to_string()))
+        .collect();
+    assert!(notes.iter().any(|n| matches!(n, Note::Ran)), "{notes:?}");
+    assert!(
+        notes
+            .iter()
+            .any(|n| matches!(n, Note::Command(c) if c == "Get-ChildItem")),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| matches!(n, Note::Printed(t) if t.starts_with("$ Get-ChildItem\nREADME.md"))),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| matches!(n, Note::Step(s) if s.starts_with("$ Get-ChildItem"))),
+        "{notes:?}"
+    );
+}

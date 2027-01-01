@@ -287,6 +287,21 @@ impl Tier {
     }
 }
 
+/// Validates a persisted reasoning-effort level back to its canonical `&'static str`.
+fn canonical_effort(raw: &str) -> Option<&'static str> {
+    match raw {
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        "ultra" => Some("ultra"),
+        "persistent" => Some("persistent"),
+        _ => None,
+    }
+}
+
 /// Whether this Claude Code takes `--system-prompt-snapshot` (2.1.257 on), cached for real binaries (>4 KiB)
 /// per (canonical path, mtime, len) so resumed turns do not spawn a synchronous `claude --version` subprocess on
 /// every turn while tiny test wrapper scripts are always probed fresh.
@@ -2952,6 +2967,7 @@ impl Session {
         self.about = kept["about"].as_str().unwrap_or_default().to_string();
         self.name = kept["name"].as_str().unwrap_or_default().to_string();
         self.separate = kept["separate"].as_bool().unwrap_or(false);
+        self.effort = kept["effort"].as_str().and_then(canonical_effort);
         self.reached_before = list_names(&kept["reached"]).filter_map(Agent::from_name).collect();
         self.windows.clear();
         let windows: Vec<(String, u64)> = kept
@@ -3274,7 +3290,7 @@ impl Session {
                                       "copies": copies, "cost": cost,
                                       "fork_turns": fork_turns, "pending_fork": pending_fork,
                                       "fork_notice": fork_notice, "unknown_usage_fork": unknown_usage_fork,
-                                      "talk": self.kept_talk});
+                                      "talk": self.kept_talk, "effort": self.effort});
         let (path, part) = (self.dir.join(KEPT), self.dir.join(format!("{KEPT}.part")));
         // written whole, then renamed: a crash mid-write leaves the last one
         fs::write(&part, kept.to_string())
@@ -14620,6 +14636,28 @@ sleep 10 & wait $!"#;
         // it is dropped once old, as a shorter life makes sure no longer idle is ever resumed and seen to hit
         next.observed_cache_ttl.get_mut(&agent).unwrap().at -= context_policy::LEARN_TTL_LIFE_S;
         assert_eq!(next.effective_cache_ttl_s(agent), Some(default_s));
+    }
+
+    #[test]
+    fn keep_and_go_on_preserve_session_effort_and_ignore_unknown_values() {
+        let (mut s, _agent) = ctx_session("codex", 60_000);
+        s.effort = Some("ultra");
+        let kept = s.keep(None).unwrap();
+
+        let next_state = s.root.parent().unwrap().join("next-effort-state");
+        fs::create_dir_all(&next_state).unwrap();
+        let mut next = Session::with_state_home(&s.repo.clone(), &next_state, &s.home.clone()).unwrap();
+        assert!(next.go_on(&kept).is_some());
+        assert_eq!(next.effort, Some("ultra"));
+        assert_eq!(next.effort_for(Adapter::Codex), Some("ultra"));
+        assert_eq!(next.effort_for(Adapter::Claude), Some("max"));
+
+        // Unknown effort strings in resume.json are ignored rather than panicking or keeping stale state.
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&kept).unwrap()).unwrap();
+        raw["effort"] = serde_json::json!("not-a-real-effort");
+        fs::write(&kept, raw.to_string()).unwrap();
+        assert!(next.go_on(&kept).is_some());
+        assert_eq!(next.effort, None);
     }
 
     #[test]
