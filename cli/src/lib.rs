@@ -5548,7 +5548,7 @@ impl Session {
                     {
                         gate.closed = true;
                         stdin_close_requested = close.send(None).is_ok();
-                        if style == Style::Acp {
+                        if style == Style::Acp && !parser.failed_explicitly() {
                             stop_later(watch.clone(), pid, stopped.clone());
                         }
                     }
@@ -8361,17 +8361,29 @@ impl Session {
             .filter(|_| job.running())
             .ok_or(format!("#{id} is not running"))?;
         job.request_cancel();
-        if job.speaks_acp()
-            && let (Some(session), Some(input)) = (&job.task_thread, &job.input)
-            && input.send(Some(parse::acp_cancel(session, job.asks.iter()))).is_ok()
+        let speaks_acp = job.speaks_acp();
+        let acp_session = job.task_thread.clone().unwrap_or_default();
+        let acp_retry = job.retry.clone();
+        let acp_target = job.execution_target.clone();
+        let acp_sent = if speaks_acp
+            && let Some(input) = &job.input
+            && (!acp_session.is_empty() || !job.asks.is_empty())
         {
-            // the agent gets a moment to act on the cancel before the signal; its questions are answered by it
-            stop_later(job.retry.clone(), pid, Default::default());
+            let cancel = parse::acp_cancel(&acp_session, job.asks.iter());
+            !cancel.is_empty() && input.send(Some(cancel)).is_ok()
+        } else {
+            false
+        };
+        if acp_sent {
             self.jobs[id - 1].asks.clear();
-            return Ok(());
+            if remote_pgid.is_none() {
+                // the agent gets a moment to act on the cancel before the signal; its questions are answered by it
+                stop_later(acp_retry, pid, Default::default());
+                return Ok(());
+            }
         }
         if let Some(pgid) = remote_pgid
-            && let Some(target) = job.execution_target.clone()
+            && let Some(target) = acp_target
         {
             let runner = runner::Runner::new(target);
             match runner.kill_remote_pgid(pgid, Duration::from_secs(3)) {
@@ -9597,7 +9609,7 @@ pub fn iso_secs(text: &str) -> Option<u64> {
 }
 
 /// Writes `requests` to the program's stdin, one a line, and returns the first stdout line `wanted` accepts; the
-/// program is stopped then, or after `limit`.
+/// program is stopped then, or after `limit`. Uses bounded `framing::FrameReader` and captures stderr for diagnostics.
 fn ask_once(
     mut cmd: Command,
     requests: &[serde_json::Value],
@@ -9608,22 +9620,49 @@ fn ask_once(
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
     for r in requests {
         writeln!(stdin, "{r}").map_err(|e| e.to_string())?;
     }
+    let _ = stdin.flush();
     let stdout = child.stdout.take().ok_or("no stdout")?;
+    let stderr = child.stderr.take();
+    let stderr_handle = thread::spawn(move || -> String {
+        let Some(mut err) = stderr else {
+            return String::new();
+        };
+        let mut buf = Vec::new();
+        let _ = (&mut err).take(64 * 1024).read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
     let (tx, rx) = channel();
     thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
-                && wanted(&v)
-            {
-                let _ = tx.send(v);
-                return;
+        let mut frames = framing::FrameReader::new(BufReader::new(stdout), framing::MAX_FRAME);
+        loop {
+            match frames.next_frame() {
+                Some(framing::Frame::Line { text, .. }) => {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+                        && wanted(&v)
+                    {
+                        let _ = tx.send(Ok(v));
+                        return;
+                    }
+                }
+                Some(framing::Frame::Oversized { bytes }) => {
+                    let _ = tx.send(Err(format!("stdout line exceeded limit ({bytes} bytes)")));
+                    return;
+                }
+                Some(framing::Frame::InvalidUtf8) => {
+                    let _ = tx.send(Err("stdout line was not valid UTF-8".into()));
+                    return;
+                }
+                None => {
+                    let _ = tx.send(Err("closed stdout before answering".into()));
+                    return;
+                }
             }
         }
     });
@@ -9631,7 +9670,19 @@ fn ask_once(
     drop(stdin); // both end when their input does
     let _ = child.kill();
     let _ = child.wait();
-    answer.map_err(|_| format!("no answer within {} s", limit.as_secs()))
+    let err_text = stderr_handle.join().unwrap_or_default();
+    let gist = parse::stderr_gist(&err_text);
+    match answer {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(why)) => Err(match gist {
+            Some(g) => format!("{why} ({g})"),
+            None => why,
+        }),
+        Err(_) => Err(match gist {
+            Some(g) => format!("no answer within {} s ({g})", limit.as_secs()),
+            None => format!("no answer within {} s", limit.as_secs()),
+        }),
+    }
 }
 
 /// The owner's plan as an agent reports it, asked without a model call: Claude Code's `get_usage` control request (a

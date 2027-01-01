@@ -1530,7 +1530,7 @@ impl Session {
         agent_env(&mut cmd);
         // for the servers alone, and named in their entries: but the agent's own commands can read them too. An ACP agent
         // is sent them in the protocol, so it needs none of them itself.
-        if spec.adapter != Adapter::Acp {
+        if style != Style::Acp {
             for (var, value) in mcp_list::variables(servers) {
                 cmd.env(var, value);
             }
