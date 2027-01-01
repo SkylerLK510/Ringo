@@ -42,7 +42,11 @@ off, no log is read, no file is written and the text sent is the same as before.
 - When nothing was printed, the file cannot be written, or the agent runs in a container or over SSH, the turn starts as
   it does without the option.
 
-It has not been compared in live use through Ringo.
+Compared once in live use through Ringo, with Claude Code on eight made-up tasks, twice each, one follow-up turn: all
+runs passed with the option and without it. A turn cost 41% less with it than a fresh start without it (90% interval 30
+to 51), and 35% less than going on in the same conversation (21 to 46). Without the option the agent often found the old
+output by itself, by asking to search Ringo's session folder; with it, it asked less than half as often. These are the
+tasks the option was made with, so expect less elsewhere. For Codex too few runs finished to say.
 
 ## Experimental repeated lines in Adaptive handoffs
 

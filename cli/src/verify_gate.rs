@@ -17,6 +17,7 @@
 //! 4. When no project check is configured or detected, the verdict is `Unverified`, never `Passed`.
 
 use crate::{Agent, billing};
+use ringo_safety::escapes::plain;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -378,45 +379,9 @@ fn is_sensitive_env_key(key: &str) -> bool {
         || upper == "AWS_SECRET_ACCESS_KEY"
 }
 
-/// A text without terminal escape sequences and control characters other than newlines and tabs. A sequence never
-/// reaches past its line, and one left unfinished loses only its first characters: what a check printed after it is
-/// still there to be read.
+/// A text without terminal escape sequences and control characters other than newlines and tabs.
 pub fn strip_ansi_and_controls(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(c) = rest.chars().next() {
-        rest = &rest[c.len_utf8()..];
-        if c == '\x1b' {
-            rest = &rest[escape_len(rest)..];
-        } else if !c.is_control() || matches!(c, '\n' | '\t') {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// How much of `rest`, which follows an ESC, belongs to its sequence.
-fn escape_len(rest: &str) -> usize {
-    let bytes = rest.as_bytes();
-    let run = |from: usize, of: std::ops::RangeInclusive<u8>| {
-        from + bytes[from..].iter().take_while(|b| of.contains(b)).count()
-    };
-    let last =
-        |at: usize, of: std::ops::RangeInclusive<u8>| at + usize::from(bytes.get(at).is_some_and(|b| of.contains(b)));
-    match bytes.first() {
-        // CSI: parameters, then a final byte
-        Some(b'[') => last(run(1, 0x20..=0x3f), 0x40..=0x7e),
-        // OSC, DCS, SOS, PM and APC: a string up to BEL or ST
-        Some(b']' | b'P' | b'X' | b'^' | b'_') => match rest.find(['\x07', '\u{9c}', '\x1b', '\n']) {
-            Some(end) if rest[end..].starts_with('\x07') => end + 1,
-            Some(end) if rest[end..].starts_with("\x1b\\") || rest[end..].starts_with('\u{9c}') => end + 2,
-            _ => 1,
-        },
-        // a charset (`ESC ( B`) and the like: intermediates, then a final byte
-        Some(0x20..=0x2f) => last(run(0, 0x20..=0x2f), 0x30..=0x7e),
-        Some(0x30..=0x7e) => 1,
-        _ => 0,
-    }
+    plain(s)
 }
 
 /// The last `max` characters of `text`, cut at a line start when one is near.
@@ -610,7 +575,7 @@ fn run_ringo_check_as(inv: &CheckInvocation, key: Option<&billing::Key>) -> Resu
                 .stderr
                 .lines()
                 .rev()
-                .map(|l| strip_ansi_and_controls(l.trim()))
+                .map(|l| plain(l.trim()))
                 .find(|l| !l.is_empty())
                 .unwrap_or_else(|| "no output".into());
             format!(
@@ -809,7 +774,7 @@ pub fn run_remote_check(
             "exit_code": out.code,
             "passed": passed,
             "timed_out": out.code == Some(124),
-            "output_tail": tail_chars(&strip_ansi_and_controls(&format!("{}\n{}", out.stdout, out.stderr)), 4000),
+            "output_tail": tail_chars(&plain(&format!("{}\n{}", out.stdout, out.stderr)), 4000),
         }));
     }
 
@@ -1033,7 +998,7 @@ fn check_feedback(receipt: &Value) -> (String, Option<String>, Option<i32>) {
                 .and_then(Value::as_i64)
                 .map_or("failed".into(), |c| format!("exited {c}"))
         };
-        let tail = strip_ansi_and_controls(check.get("output_tail").and_then(Value::as_str).unwrap_or(""));
+        let tail = plain(check.get("output_tail").and_then(Value::as_str).unwrap_or(""));
         parts.push(format!(
             "`{run}` {how}. The end of its output:\n```\n{}\n```",
             tail_chars(tail.trim(), each)
@@ -1058,7 +1023,7 @@ fn review_feedback(receipt: &Value) -> String {
         .unwrap_or_default();
     let mut lines = vec!["The review found:".to_string()];
     for f in findings.iter().take(10) {
-        let title = strip_ansi_and_controls(f.get("title").and_then(Value::as_str).unwrap_or("a defect"));
+        let title = plain(f.get("title").and_then(Value::as_str).unwrap_or("a defect"));
         let at: Vec<&str> = f
             .get("locations")
             .and_then(Value::as_array)
@@ -1323,7 +1288,7 @@ impl VerificationGate {
 
     fn read_receipt(&mut self, req: &GateRequest<'_>, receipt: &Value) -> GateRecord {
         let blocks = self.blocks_by_root.get(&req.root_turn_id).copied().unwrap_or(0);
-        let reason = strip_ansi_and_controls(
+        let reason = plain(
             receipt
                 .get("reason")
                 .and_then(Value::as_str)
@@ -1411,26 +1376,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn stripping_escape_sequences_never_hides_what_was_printed_after_them() {
-        for (raw, left) in [
-            ("\x1b[1;31mred\x1b[0m\tx\r\ny", "red\tx\ny"),
-            ("\x1b(Ba\x1b7b\x1b=c\x1b#8d\x1b%Ge", "abcde"),
-            (
-                "\x1b]0;title\x07a\x1b]8;;https://x\x1b\\b\x1bPq\x1b\\c\x1b]0;t\u{9c}d",
-                "abcd",
-            ),
-            // unfinished: a check that ends one early must not take its failure with it
-            ("\x1b]0;ok\nFAILED one", "0;ok\nFAILED one"),
-            ("\x1bPq\x1b[31mFAILED\x1b[0m two", "qFAILED two"),
-            ("\x1b[31\nFAILED three", "\nFAILED three"),
-            ("\x1b\nFAILED four\x1b", "\nFAILED four"),
-            ("\x1b\u{e9}\x1b(\u{e9}\x1b\x1b[mz", "\u{e9}\u{e9}z"),
-        ] {
-            assert_eq!(strip_ansi_and_controls(raw), left, "{raw:?}");
-        }
-    }
-
     #[test]
     fn remote_checks_use_committed_run_commands_and_refuse_edits() {
         let repo = temp_dir("remote-checks");

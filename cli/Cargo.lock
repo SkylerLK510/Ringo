@@ -1179,10 +1179,27 @@ dependencies = [
  "pulldown-cmark",
  "ratatui",
  "regex",
+ "ringo-logs",
+ "ringo-safety",
  "serde",
  "serde_json",
  "sha2",
  "unicode-width",
+]
+
+[[package]]
+name = "ringo-logs"
+version = "0.1.0"
+dependencies = [
+ "ringo-safety",
+ "serde_json",
+]
+
+[[package]]
+name = "ringo-safety"
+version = "0.1.0"
+dependencies = [
+ "regex",
 ]
 
 [[package]]

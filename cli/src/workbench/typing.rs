@@ -153,7 +153,7 @@ impl Workbench {
         let unseen = match &screen {
             Some(_) => taken.as_ref().is_some_and(|t| t.unseen),
             // a pipe shows nothing of what goes into it, so what it asks for has to say
-            None => crate::looks_secret(&format!("{asked} {}", kept.spec.command), &typed.text()),
+            None => ringo_safety::secrets::looks_secret(&format!("{asked} {}", kept.spec.command), &typed.text()),
         };
         let did = did(typed, screen.as_deref(), unseen);
         let lost = taken.as_ref().is_some_and(|t| t.lost);

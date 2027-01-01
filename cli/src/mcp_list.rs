@@ -2,7 +2,8 @@
 //! names it. A project can suggest servers in `.mcp.json`: one starts only after the owner said yes to exactly that command
 //! in that project.
 
-use crate::{Agent, looks_secret, state_file, valid_name};
+use crate::{Agent, state_file, valid_name};
+use ringo_safety::secrets::{is_known_key, looks_secret};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -315,24 +316,6 @@ fn of_a_provider(var: &str) -> bool {
 
 /// Whether a value that looks like a secret is among these words: after an option named for one, or by its own look.
 fn has_secret(words: &[&str]) -> bool {
-    const KEYS: &[&str] = &[
-        "sk-",
-        "sk_live_",
-        "rk_live_",
-        "ghp_",
-        "gho_",
-        "ghs_",
-        "github_pat_",
-        "glpat-",
-        "xoxb-",
-        "xoxp-",
-        "xapp-",
-        "lin_api_",
-        "ntn_",
-        "AKIA",
-        "AIza",
-        "npm_",
-    ];
     let alnum = |w: &str| w.bytes().all(|b| b.is_ascii_alphanumeric());
     let digit = |w: &str| w.bytes().any(|b| b.is_ascii_digit());
     let upper = |w: &str| w.bytes().any(|b| b.is_ascii_uppercase());
@@ -350,17 +333,7 @@ fn has_secret(words: &[&str]) -> bool {
             || v.len() <= 12 && v.parse::<f64>().is_ok())
     };
     // a key, wherever in a word it is
-    let key = |piece: &str| {
-        KEYS.iter().any(|k| {
-            piece
-                .strip_prefix(k)
-                .is_some_and(|rest| rest.len() >= 12 && digit(rest))
-        }) || ["hf_", "gsk_"].iter().any(|k| {
-            piece
-                .strip_prefix(k)
-                .is_some_and(|rest| rest.len() >= 20 && alnum(rest))
-        }) || piece.starts_with("eyJ") && piece.len() >= 20
-    };
+    let key = |piece: &str| is_known_key(piece) || piece.starts_with("eyJ") && piece.len() >= 20;
     // a part of an address's path that nobody made up
     let random = |part: &str| {
         let hex = part.replace('-', "");

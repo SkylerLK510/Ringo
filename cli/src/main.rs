@@ -44,6 +44,8 @@ Pipelines:
   ringo check [--test CMD]  is the change done? run the project's checks, get another vendor's review, print one
                             JSON receipt (verdict, evidence, cost); --last prints the newest receipt
   ringo research ...        run Ringo's source-verified research pipeline (Python runtime)
+  ringo log [last|ID]       read what Claude Code and Codex saved of earlier conversations, in whichever program they
+                            ran (--find TEXT, --outputs, --usage; no model call)
   ringo wait|release ...    wait on a traced run, or stage/activate/rollback local releases
   ringo tools [--repo PATH] [--state DIR]
                             one read-only task/evidence JSON request on stdin (no model call or mutation)
@@ -274,6 +276,20 @@ fn main() -> ExitCode {
                 commit => println!("ringo {} ({commit})", env!("CARGO_PKG_VERSION")),
             }
             ExitCode::SUCCESS
+        }
+        Some("log") => {
+            let rest: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            match ringo_cli::saved_logs::run(&rest) {
+                Ok(text) => {
+                    // a reader that stops early (`| head`) is no error
+                    let _ = std::io::Write::write_all(&mut std::io::stdout(), text.as_bytes());
+                    ExitCode::SUCCESS
+                }
+                Err(why) => {
+                    eprintln!("ringo log: {why}");
+                    ExitCode::from(2)
+                }
+            }
         }
         Some("wait") => {
             let rest: Vec<String> = args[1..].iter().map(|a| a.to_string_lossy().into_owned()).collect();
