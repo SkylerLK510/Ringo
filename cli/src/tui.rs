@@ -6914,7 +6914,7 @@ impl App {
                 .take_while(|c| !matches!(c, ' ' | '\n'))
                 .collect();
             let word: String = word.chars().rev().collect();
-            let whole = entries.iter().any(|(to, ..)| *to == word);
+            let whole = word == "/undo" || entries.iter().any(|(to, ..)| *to == word);
             // a file's or folder's whole name is typed: Enter sends the line, unless another row was chosen
             let named = pick == 0
                 && Agent::from_name(word.trim_start_matches('@')).is_none()
@@ -7750,9 +7750,13 @@ impl App {
             .iter()
             .rev()
             .find(|j| !j.running() && (j.after.is_some() && !j.changed.is_empty() || !j.outside().is_empty()))
-            .filter(|j| !j.undone)
+            .filter(|j| !j.undone || !j.left.is_empty())
         {
-            let changed: Vec<String> = job.changed.iter().cloned().chain(job.outside()).collect();
+            let changed: Vec<String> = if job.undone {
+                job.left.clone()
+            } else {
+                job.changed.iter().cloned().chain(job.outside()).collect()
+            };
             out.push(Line::default());
             out.push(head("CHANGED"));
             out.extend(changed.iter().take(4).map(|f| Line::raw(fit(f))));
@@ -11097,7 +11101,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         )
         .unwrap();
         a.run(Cmd::Agent(None), "").unwrap();
-        let rows = screen(&mut a, 100, 16).join("\n");
+        let rows = screen(&mut a, 180, 16).join("\n");
         assert!(
             rows.contains("none yet. A specialist is a file of instructions")
                 && rows.contains("/agent add shop-billing"),

@@ -48,6 +48,7 @@ enum Kept {
         unreported: Vec<String>,
     },
     File {
+        reported: bool,
         before: Image,
         after: Image,
         /// Its text before, when there was a file.
@@ -196,7 +197,7 @@ fn put_back(path: &Path, was: &Image, copy: &Path, new: &[PathBuf]) -> std::io::
 /// Which of the files that changed while a turn ran are to go back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Part {
-    /// Those the turn said it edited, and the single files outside it was let at.
+    /// Those the turn said it edited.
     Reported,
     /// The others.
     Rest,
@@ -225,9 +226,38 @@ pub(super) fn entry(path: &Path) -> PathBuf {
 }
 
 /// Those of `changed`, files in `folder`, that are not among `reported`.
-pub(super) fn unreported(folder: &Path, changed: &[String], reported: &HashSet<PathBuf>) -> Vec<String> {
+pub(super) fn unreported(
+    folder: &Path,
+    changed: &[String],
+    reported: &HashSet<PathBuf>,
+    store: &dyn SnapshotStore,
+    before: &str,
+    after: &str,
+) -> Vec<String> {
     let theirs = |f: &&String| !reported.contains(&entry(&folder.join(f)));
     let rest: Vec<&String> = changed.iter().filter(theirs).collect();
+    if rest.is_empty() || rest.len() == changed.len() {
+        return rest.into_iter().cloned().collect();
+    }
+    // A command can move a file before the agent edits its destination. Never
+    // remove the only copy when the source deletion would be left in place.
+    let Ok(raw) = store.run_git_raw(&["diff", "--no-renames", "--name-status", "-z", before, after]) else {
+        return changed.to_vec();
+    };
+    let mut added = HashSet::new();
+    let mut missing = false;
+    for pair in raw.split(|b| *b == 0).collect::<Vec<_>>().chunks_exact(2) {
+        let name = String::from_utf8_lossy(pair[1]).into_owned();
+        match pair[0] {
+            b"D" if !reported.contains(&entry(&folder.join(&name))) => missing = true,
+            b"A" => {
+                added.insert(name);
+            }
+            _ => {}
+        }
+    }
+    let theirs = |f: &&String| theirs(f) || (missing && added.contains(*f));
+    let rest: Vec<_> = changed.iter().filter(theirs).collect();
     // A file now where a folder was, or the other way round: neither goes back without the other.
     let within = |a: &str, b: &str| Path::new(a).starts_with(b) || Path::new(b).starts_with(a);
     let theirs = |f: &&String| theirs(f) || rest.iter().any(|r| within(f, r));
@@ -307,7 +337,7 @@ impl Elsewhere {
             Kept::Folder {
                 changed, unreported, ..
             } => !part.of(changed, unreported).is_empty(),
-            Kept::File { .. } => part != Part::Rest,
+            Kept::File { reported, .. } => part == Part::All || *reported == (part == Part::Reported),
         }
     }
 
@@ -320,7 +350,7 @@ impl Elsewhere {
                 let files = part.of(changed, unreported);
                 files.iter().map(|f| short(&self.path.join(f))).collect()
             }
-            Kept::File { .. } if part == Part::Rest => Vec::new(),
+            Kept::File { .. } if !self.has(part) => Vec::new(),
             Kept::File { .. } => vec![short(&self.path)],
         }
     }
@@ -362,10 +392,16 @@ impl Elsewhere {
                 *changed = differing(store.as_ref(), before, after);
                 let path = &self.path;
                 changed.retain(|f| !alone.iter().any(|a| path.join(f).starts_with(a)));
-                *unreported = self::unreported(path, changed, reported);
+                *unreported = self::unreported(path, changed, reported, store.as_ref(), before, after);
                 Ok(!changed.is_empty())
             }
-            Kept::File { before, after, .. } => {
+            Kept::File {
+                before,
+                after,
+                reported: edited,
+                ..
+            } => {
+                *edited |= reported.contains(&entry(&self.path));
                 *after = image(&self.path, None).map_err(|e| e.to_string())?;
                 if *after == Image::Other {
                     return Err("what is there now is too much to look at".into());
@@ -380,6 +416,17 @@ impl Elsewhere {
         match &self.kept {
             Kept::Folder { changed, .. } => changed.iter().map(|f| self.path.join(f)).collect(),
             Kept::File { .. } => vec![self.path.clone()],
+        }
+    }
+
+    pub(super) fn recovery(&self, patch: &Path) -> Option<PathBuf> {
+        match &self.kept {
+            Kept::Folder { .. } => Some(patch.to_owned()),
+            Kept::File {
+                after: Image::File { .. },
+                ..
+            } => Some(patch.with_extension("contents")),
+            Kept::File { .. } => None,
         }
     }
 
@@ -404,7 +451,11 @@ impl Elsewhere {
                 ));
             }
         }
-        match self.is_as_left() {
+        // Save the bytes of a command-only file before restoring it, as a
+        // folder patch does for its files. Verify the very bytes we saved.
+        let backup = self.recovery(patch).filter(|_| self.has(Part::Rest));
+        let current = image(&self.path, backup.as_deref()).map_err(|e| e.to_string())?;
+        match matches!(&self.kept, Kept::File {after, ..} if *after == current) {
             true => Ok(()),
             false => Err(format!(
                 "{} changed after #{id}, so nothing was undone",
@@ -759,7 +810,7 @@ impl Session {
         let n = self.jobs[id - 1].elsewhere.all.len();
         if sure && !path.is_dir() {
             // a step changes this file and no other, so what the owner does beside it is not the turn's
-            return look_at_file(path, dir.join(format!("{n}.before")));
+            return look_at_file(path, dir.join(format!("{n}.before")), sure);
         }
         let there = path.ancestors().find(|p| p.is_dir());
         let project = there.and_then(|d| git(d, &["rev-parse", "--show-toplevel"]).ok());
@@ -801,7 +852,7 @@ impl Session {
         if path.is_dir() {
             return Err(why);
         }
-        look_at_file(path, dir.join(format!("{n}.before")))
+        look_at_file(path, dir.join(format!("{n}.before")), sure)
     }
 
     /// At a turn's end: which of the places kept for it are others now. A place where another turn was let in at the
@@ -851,7 +902,7 @@ impl Session {
 }
 
 /// A file, or a path where there is nothing yet, kept by itself.
-fn look_at_file(path: &Path, copy: PathBuf) -> Result<Elsewhere, String> {
+fn look_at_file(path: &Path, copy: PathBuf, reported: bool) -> Result<Elsewhere, String> {
     let before = image(path, Some(&copy)).map_err(|e| e.to_string())?;
     if before == Image::Other {
         return Err(format!("only files up to {} MB are", FILE >> 20));
@@ -860,6 +911,7 @@ fn look_at_file(path: &Path, copy: PathBuf) -> Result<Elsewhere, String> {
     let mut new: Vec<PathBuf> = new.map(Path::to_path_buf).collect();
     new.reverse();
     let kept = Kept::File {
+        reported,
         after: before.clone(),
         before,
         copy,
@@ -975,6 +1027,38 @@ mod tests {
     }
 
     #[test]
+    fn undo_all_can_return_to_an_earlier_partial_undo() {
+        let mut p = Place::new("partial-stack");
+        let first = p.turn(Mode::Full);
+        p.put("project/a", "changed");
+        p.1.jobs[first - 1].touched.insert("a".into());
+        p.end(first);
+        let second = p.turn(Mode::Full);
+        p.put("project/mine", "owner");
+        p.end(second);
+        assert!(p.1.undo().unwrap().contains("/undo all"));
+        p.1.undo().unwrap();
+        assert_eq!(p.text("project/a"), "a");
+        assert_eq!(p.text("project/mine"), "owner");
+        p.1.undo_all().unwrap();
+        assert!(!p.0.join("project/mine").exists());
+    }
+
+    #[test]
+    fn undo_preserves_a_move_when_only_the_destination_was_reported() {
+        let mut p = Place::new("move-then-edit");
+        let id = p.turn(Mode::Full);
+        fs::rename(p.0.join("project/a"), p.0.join("project/new")).unwrap();
+        p.put("project/new", "edited");
+        p.1.jobs[id - 1].touched.insert("new".into());
+        p.end(id);
+        assert!(p.1.undo().unwrap().contains("/undo all"));
+        assert_eq!(p.text("project/new"), "edited");
+        p.1.undo_all().unwrap();
+        assert_eq!(p.text("project/a"), "a");
+    }
+
+    #[test]
     fn undo_tracks_a_plain_command_let_out_by_an_owner_rule() {
         let mut p = Place::new("allow-rule");
         p.1.free_rules = vec!["Bash(cp:*)".into()];
@@ -982,8 +1066,13 @@ mod tests {
         p.call(id, &format!("run cp a {}/e", tree::spelled(&p.0)));
         p.put("e", "A");
         p.end(id);
-        p.1.undo().unwrap();
+        assert!(p.1.undo().unwrap().contains("/undo all"));
+        assert_eq!(p.text("e"), "A");
+        let said = p.1.undo_all().unwrap();
         assert_eq!(p.text("e"), "e");
+        let saved = p.1.jobs[id - 1].dir.join("undo-rest-0.contents");
+        assert!(said.contains(&saved.display().to_string()));
+        assert_eq!(fs::read_to_string(saved).unwrap(), "A");
     }
 
     #[test]
@@ -995,7 +1084,7 @@ mod tests {
         p.put("made/a/f", "A");
         p.put("made/a/mine", "owner");
         p.end(id);
-        let said = p.1.undo().unwrap();
+        let said = p.1.undo_all().unwrap();
         assert!(
             said.contains("kept nonempty folder") && said.contains("/made/a"),
             "{said}"
@@ -1057,7 +1146,7 @@ mod tests {
         assert_eq!((p.text("project/a"), p.text("other/b")), ("A".into(), "B".into()));
         p.put("e", "E");
         p.put("made/a/mine", "x");
-        assert!(p.1.undo().unwrap_err().contains("/made/a changed after #1"));
+        assert!(p.1.undo_all().unwrap_err().contains("/made/a changed after #1"));
         assert_eq!((p.text("project/a"), p.text("made/a/f")), ("A".into(), "A".into()));
         fs::remove_file(p.0.join("made/a/mine")).unwrap();
         let said = p.1.undo_all().unwrap();
@@ -1155,6 +1244,8 @@ mod tests {
         p.end(id);
         assert_eq!(p.1.jobs[id - 1].outside().len(), 2);
         p.1.undo().unwrap();
+        assert!(!p.0.join("plain/c").exists());
+        p.1.undo_all().unwrap();
         // what was refused was not the turn's to change
         assert_eq!(
             (p.text("other/b"), p.text("plain/c"), p.text("e")),

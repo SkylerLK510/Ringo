@@ -343,9 +343,6 @@ fn missing_job_commands_do_not_crash() {
             "/copy",
         ] {
             send_line(terminal, all, cmd);
-            if cmd == "/undo" {
-                send_enter(terminal, all);
-            }
             assert!(alive(shell), "died on {cmd}: {}", screen(all));
         }
         let text = screen(all);
@@ -422,7 +419,6 @@ fn edit_turn_diff_and_undo_stay_consistent() {
             "prefix path must not match made.txt: {shown}"
         );
         send_line(terminal, all, "/undo");
-        send_enter(terminal, all);
         assert!(!dir.join("project/made.txt").is_file(), "{}", screen(all));
         send_line(terminal, all, "/diff 1");
         let after = screen(all);

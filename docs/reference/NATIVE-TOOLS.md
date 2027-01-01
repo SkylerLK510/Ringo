@@ -301,7 +301,7 @@ names it. The turn's last line and `/undo` list what changed outside.
 
 In such a project or folder, as in this one, `/undo` takes back the files the agent said it edited and names the
 others that changed while the turn ran; `/undo all` takes those back too, and what you changed there yourself with
-them. A file that one of Ringo's own `run` steps changed counts as one the agent edited. For individually tracked
+them. A command naming a file alone does not count as a reported edit. For individually tracked
 paths outside the project, Ringo removes new folders only when empty. Other files added there during the turn survive.
 A step that edits one file answers for that file alone.
 
