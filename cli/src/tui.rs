@@ -8350,7 +8350,7 @@ impl App {
             "use a secret once".to_string()
         } else {
             match p.tool.as_str() {
-                "Bash" => "run a command".to_string(),
+                "Bash" | "PowerShell" => "run a command".to_string(),
                 "WebFetch" => "open a web page".into(),
                 "WebSearch" => "search the web".into(),
                 "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => "change a file".into(),
