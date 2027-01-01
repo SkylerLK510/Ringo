@@ -1036,8 +1036,8 @@ pub struct Session {
     snapshot_store: Box<dyn snapshot::SnapshotStore>,
     /// Why /undo is off here, when it is.
     pub no_undo: Option<String>,
-    /// The turn that the last `/undo` took back in part, and how many jobs there were then.
-    part_undone: Option<(usize, usize)>,
+    /// Partially undone turns and the job count at each undo. A newer turn ends eligibility.
+    part_undone: Vec<(usize, usize)>,
     /// Whether the session opened in the owner's home folder (or above it), where no one project is meant.
     pub at_home: bool,
     /// Codex's own folder ($CODEX_HOME, else ~/.codex), whose AGENTS.md Codex reads into every turn.
@@ -2127,7 +2127,7 @@ impl Session {
             branch,
             snapshot_store,
             no_undo,
-            part_undone: None,
+            part_undone: Vec::new(),
             at_home,
             codex_home,
             home: home.clone(),
@@ -4010,11 +4010,14 @@ impl Session {
             .find(|j| j.execution_target == target && j.can_be_undone());
         // Right after an `/undo` that left some, with no turn at work here since, `all` means the rest of that turn.
         if part == Part::All
-            && let Some((id, jobs)) = self.part_undone
-            && self.jobs[id - 1].execution_target == target
+            && let Some(&(id, jobs)) = self
+                .part_undone
+                .iter()
+                .rev()
+                .find(|(id, _)| self.jobs[*id - 1].execution_target == target)
             && !self.jobs[jobs..]
                 .iter()
-                .any(|j| j.execution_target == target && j.before.is_some())
+                .any(|j| j.execution_target == target && (j.before.is_some() || !j.outside().is_empty()))
         {
             (job, part) = (Some(&self.jobs[id - 1]), Part::Rest);
         }
@@ -4081,8 +4084,12 @@ impl Session {
         // `/undo all` may take back the owner's own work with the rest, so it says where that is kept
         if part != Part::Reported {
             let inside = (here.is_some() && !job.unreported.is_empty()).then_some(&patch);
-            let outside = places.iter().filter(|(p, _)| p.has(Part::Rest)).map(|(_, f)| f);
+            let outside = places
+                .iter()
+                .filter(|(p, _)| p.has(Part::Rest))
+                .filter_map(|(p, f)| p.recovery(f));
             let kept: Vec<String> = inside
+                .cloned()
                 .into_iter()
                 .chain(outside)
                 .map(|f| f.display().to_string())
@@ -4093,9 +4100,14 @@ impl Session {
         }
         let job = &mut self.jobs[id - 1];
         job.undone = true;
-        turn_patch::update_flags(&job.dir, Some(true), None, None);
         job.left = left.iter().cloned().chain(stayed).collect();
-        self.part_undone = (!left.is_empty()).then_some((id, self.jobs.len()));
+        turn_patch::update_flags(&job.dir, Some(job.left.is_empty()), None, None);
+        if part == Part::Rest {
+            self.part_undone.retain(|&(turn, _)| turn != id);
+        }
+        if !left.is_empty() {
+            self.part_undone.push((id, self.jobs.len()));
+        }
         if !failed.is_empty() {
             // what was put back stays so: a second try would find it changed
             return Err(format!(
@@ -6350,13 +6362,22 @@ impl Session {
                         }
                         changed = mine;
                     }
+                    let reported = self.reported(id);
+                    let unreported = outside::unreported(
+                        &self.repo,
+                        &changed,
+                        &reported,
+                        self.snapshot_store.as_ref(),
+                        &before,
+                        &after,
+                    );
                     let protected_note = if !changed.is_empty() {
                         match guardrails::Guardrails::load(&self.repo) {
                             Ok(Some(g)) => {
                                 let hits = g.protected_hits(&changed);
                                 (!hits.is_empty()).then(|| format!(
-                                    "⚠ guardrail: #{id} modified protected path(s): {} — inspect with /diff {id} or revert with /undo",
-                                    hits.join(", ")
+                                    "⚠ guardrail: #{id} modified protected path(s): {} — inspect with /diff {id} or revert with /undo{}",
+                                    hits.join(", "), if hits.iter().any(|f| unreported.contains(f)) { " all (includes other changes during the turn)" } else { "" }
                                 ))
                             }
                             Err(why) => Some(format!("⚠ guardrail: {why}")),
@@ -6365,9 +6386,8 @@ impl Session {
                     } else {
                         None
                     };
-                    let reported = self.reported(id);
                     let job = &mut self.jobs[id - 1];
-                    job.unreported = outside::unreported(&self.repo, &changed, &reported);
+                    job.unreported = unreported;
                     job.changed = changed;
                     job.after = Some(after);
                     if let Some(note) = protected_note {
@@ -8606,7 +8626,7 @@ impl Session {
             capture: "git".into(),
             reason: None,
             patch_sha256: None,
-            undone: job.undone,
+            undone: job.undone && job.left.is_empty(),
             applied: false,
             dropped: false,
         };
@@ -8651,7 +8671,7 @@ impl Session {
             capture: "unavailable".into(),
             reason: Some(reason),
             patch_sha256: None,
-            undone: job.undone,
+            undone: job.undone && job.left.is_empty(),
             applied: false,
             dropped: false,
         };
