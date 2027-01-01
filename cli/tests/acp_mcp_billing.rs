@@ -136,16 +136,16 @@ const ACP: &str = r#"
 read -r init
 echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
 read -r session; printf '%s\n' "$session" >> "$0.session"
-echo '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s-acp"}}'
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-acp"}}'
 read -r prompt
 case "$prompt" in
 *ASK*) echo '{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"s-acp","toolCall":{"toolCallId":"c","title":"git push"},"options":[{"optionId":"yes","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]}}'
   read -r answer; printf '%s\n' "$answer" >> "$0.answers" ;;
-*HALF*) printf '{"jsonrpc":"2.0","id":4,"result":{"stopRea'; exit 0 ;;
+*HALF*) printf '{"jsonrpc":"2.0","id":3,"result":{"stopRea'; exit 0 ;;
 *HANG*) echo ready > "$0.hangs"; while read -r line; do sleep 0.3; printf '%s\n' "$line" >> "$0.after"; done; exit 0 ;;
 esac
 echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-acp","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello from acp"}}}}'
-echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
 case "$prompt" in
 *STAYS*) exec sleep 30 ;;
 *MUTE*) exec sleep 30 >&- ;;

@@ -102,7 +102,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -642,6 +642,8 @@ pub struct Job {
     pub codex_asks: bool,
     /// A Claude that began in auto or full mode was told to ask (`Session::hold_claude`).
     held_to_ask: bool,
+    /// Its agent, which has a way of its own to talk too, was started to speak ACP.
+    over_acp: bool,
     /// Whether this turn consumed a pending `FORK_FILES_NOTICE` (restored if launch rolls back).
     had_fork_notice: bool,
     /// Whether this turn exposes the structured question tool (`AskUserQuestion` / `requestUserInput`).
@@ -822,7 +824,9 @@ impl Job {
     }
 
     fn speaks_acp(&self) -> bool {
-        matches!(self.kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Acp)
+        self.over_acp
+            || matches!(self.kind, Kind::Agent { agent, .. }
+                if matches!(agent.spec().adapter, Adapter::Acp | Adapter::Grok))
     }
 
     pub fn running(&self) -> bool {
@@ -1286,10 +1290,12 @@ pub struct Session {
     /// `RINGO_NATIVE_TOOLS=strict`: and nothing else for files and commands. Claude is started without its built-in
     /// tools and Codex without its shell and with a sandbox its own edits cannot leave a mark in.
     pub native_strict: bool,
-    /// The access chosen in Ringo is the only one that counts, whatever the owner saved or chose in Claude Code and Codex
-    /// themselves, and ask mode asks about each edit and each command. The desktop turns it on; the terminal's ask mode
-    /// lets edits in the folder through.
+    /// The access chosen in Ringo is the only one that counts, whatever the owner saved or chose in an agent's own app.
+    /// On wherever the owner works; off for the bare engine.
     pub firm_access: bool,
+    /// Ask mode lets edits in the folder through (`/undo` takes them back), as the terminal's does. Off, it asks about
+    /// each, as the desktop's does. Counts with `firm_access` alone.
+    pub folder_edits_go: bool,
     /// The question the owner is typing a secret for. It stays the pending one until it is answered or gone.
     pub held_ask: Option<(usize, String)>,
     /// True when this `Session` is running a closed-Ringo scheduled turn (`ringo schedule run`): bare env, no secrets.
@@ -1977,6 +1983,16 @@ pub(crate) fn resolved(path: &Path) -> PathBuf {
     out
 }
 
+/// The tools that change one file they name.
+const EDITS: [&str; 3] = ["Edit", "Write", "NotebookEdit"];
+
+fn named_file(p: &Permission) -> Option<&str> {
+    let named = ["file_path", "notebook_path"]
+        .iter()
+        .find_map(|k| p.input.get(k)?.as_str());
+    named.filter(|n| !n.is_empty())
+}
+
 /// The agent child's environment: no API keys or endpoint overrides (subscription logins only), and RINGO_CHILD
 /// so an agent cannot start another shell; bounded reviews/designs remain available.
 pub fn agent_env(cmd: &mut Command) {
@@ -2268,6 +2284,7 @@ impl Session {
             held_ask: None,
             native_strict,
             firm_access: false,
+            folder_edits_go: false,
             native_cli,
             scheduled_closed: false,
             scheduled_path: None,
@@ -4290,6 +4307,7 @@ impl Session {
             planning: false,
             codex_asks: false,
             held_to_ask: false,
+            over_acp: false,
             had_fork_notice: false,
             questions_enabled: false,
             unknown_fork_turn: false,
@@ -4527,10 +4545,11 @@ impl Session {
             }
         }
         let (name, spec) = (agent.name(), agent.spec());
-        // Only a built-in agent that cannot ask (grok, which runs with --always-approve) is refused here: an agent the
-        // owner added runs with the arguments they gave it, as it did before the adapter protocol.
+        // Only a built-in agent that cannot ask is refused here: an agent the owner added runs with the arguments they
+        // gave it, as it did before the adapter protocol.
+        // Nor where the mode chosen here is the only one that counts.
         if self.mode == Mode::Ask
-            && !spec.custom
+            && (self.firm_access || !spec.custom)
             && let Some(err) = spec.adapter.protocol().ask_mode_error(name)
         {
             return Err(err);
@@ -4596,7 +4615,7 @@ impl Session {
         // Peer questions and generated prompts can also use By::Owner. Only
         // text captured at the owner's input may open a path for this session.
         if owners
-            && self.has_full()
+            && self.judges()
             && let Some(words) = owner_words.as_deref()
         {
             self.named.extend(workbench::sight::named_in(words));
@@ -4747,7 +4766,10 @@ impl Session {
                 None => Vec::new(),
             }
         };
-        if !matches!(spec.adapter, Adapter::Claude | Adapter::Codex | Adapter::Acp) {
+        if !matches!(
+            spec.adapter,
+            Adapter::Claude | Adapter::Codex | Adapter::Acp | Adapter::Grok
+        ) {
             for (server, _) in servers.drain(..) {
                 self.jobs[id - 1].push_log(format!(
                     "@{name} takes no MCP server from Ringo: it goes without {server}"
@@ -5029,13 +5051,16 @@ impl Session {
                 );
             }
         }
-        let acp_prompt = (spec.adapter == Adapter::Acp).then(|| sent.clone());
+        let acp_prompt = matches!(spec.adapter, Adapter::Acp | Adapter::Agy | Adapter::Grok).then(|| sent.clone());
         let agent_command::PreparedCommand {
             cmd,
             style,
             input,
             turn,
             warm_payload,
+            agy,
+            grok,
+            asks,
         } = match self.prepare_agent_command(agent_command::CommandRequest {
             agent,
             id,
@@ -5076,13 +5101,19 @@ impl Session {
         let mut parser = Parser::new(style).billing_key(key.as_ref().map(billing::Key::claude_source));
         parser.capture_commands = self.select_record;
         parser.show_output = self.show_output;
-        if let Some(prompt) = acp_prompt {
-            parser = parser.with_acp(
-                cwd.to_string_lossy().into_owned(),
-                prompt,
-                mcp_list::acp_servers(&servers),
-                resume.clone(),
-            );
+        parser.asks = asks;
+        if let Some(prompt) = acp_prompt.filter(|_| style == Style::Acp) {
+            parser = parser
+                .with_acp(
+                    cwd.to_string_lossy().into_owned(),
+                    prompt,
+                    mcp_list::acp_servers(&servers),
+                    resume.clone(),
+                )
+                .with_agy(agy)
+                .with_grok(grok)
+                .on_model(chosen_model.clone())
+                .telling_unasked(self.firm_access && self.mode == Mode::Ask);
         }
         let parser = match turn {
             Some(turn) => parser.with_turn(turn),
@@ -5575,6 +5606,10 @@ impl Session {
         trace: Option<PathBuf>,
     ) -> Result<(), String> {
         let style = parser.style();
+        let whose = match self.jobs[id - 1].kind {
+            Kind::Agent { agent, .. } if matches!(style, Style::Plain | Style::Acp) => Some(agent.name()),
+            _ => None,
+        };
         let dir = self.jobs[id - 1].dir.clone();
         // A setup failure must not leave the job Running: no child exists to end it, so a later turn would be
         // refused as busy and /kill would have no process to stop. Mark it failed here, as the spawn path below does.
@@ -5628,7 +5663,7 @@ impl Session {
         // The stdin text, then until the turn's result Claude's answers from the owner and Codex's turn request;
         // None closes the pipe.
         let (lines, queued) = channel::<Option<String>>();
-        let keep_open = matches!(style, Style::Claude | Style::Codex | Style::Acp);
+        let keep_open = parser.asks || matches!(style, Style::Claude | Style::Codex | Style::Acp);
         let mut closer = None;
         if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
             let _ = lines.send(Some(text));
@@ -5890,6 +5925,21 @@ impl Session {
                     Err(e) => Status::Failed(e.to_string()),
                 }
             };
+            // A program with no protocol for its limits says one in what it failed with. A plain one may print that where
+            // its reply goes, as its last line, and says that it failed by its exit alone.
+            if let (Some(agent), Status::Failed(why)) = (whose, &status) {
+                let failed = style == Style::Plain && exit.as_ref().is_ok_and(|code| !code.success());
+                let last = parser.reply().trim_end().lines().last().filter(|_| failed);
+                let gist = parse::stderr_gist(&stderr_tail(&dir.join("stderr.txt")));
+                let said = [Some(why.as_str()), gist.as_deref(), last];
+                let limit = said
+                    .into_iter()
+                    .flatten()
+                    .find_map(|s| limits::limit_in_words(agent, s));
+                if let Some(limit) = limit {
+                    let _ = tx.send(Event::Note(id, Note::Limit(limit)));
+                }
+            }
             if let Some(code) = sigterm_exit {
                 // A numeric 143 and an OS-reported signal carry different evidence. Neither identifies a sender.
                 let diagnostic = serde_json::json!({
@@ -7122,12 +7172,20 @@ impl Session {
                         let root = workbench::tree::canonical(&root).unwrap_or(root);
                         let state = self.jobs[id - 1].leave.is_some().then(|| self.state_of(id)).flatten();
                         p = parse::work_permission(p.id, &p.input, &root, state.as_deref());
-                        if self.asks_each(id) {
+                        let later = self.changes_what_runs_later(id, &p, &root);
+                        if self.asks_each(id) || later {
                             p.with_edits(&root, state.as_deref());
+                        }
+                        if later {
+                            p.rule.clear(); // a rule here is for a whole folder
                         }
                         if codex {
                             p.kind = parse::PermissionKind::CodexElicitation;
                         }
+                    } else if self.firm_access && EDITS.contains(&p.tool.as_str()) && !self.is_plain_file_here(id, &p) {
+                        // a yes for the session is for this file, and one for edits is not for it
+                        let file = named_file(&p).map(|f| resolved(&root.join(f)));
+                        p.rule = file.map_or(String::new(), |f| format!("Edit({})", f.display()));
                     }
                     if p.is_question() {
                         if !job.questions_enabled
@@ -7152,7 +7210,10 @@ impl Session {
                             false,
                             "refused (a /plan turn is read-only and may only ask questions)",
                         );
-                    } else if codex && p.kind == parse::PermissionKind::CodexElicitation && !job.judged {
+                    } else if codex
+                        && p.kind == parse::PermissionKind::CodexElicitation
+                        && !(job.judged || self.firm_access && job.codex_asks)
+                    {
                         self.answer(
                             id,
                             &p,
@@ -7185,7 +7246,7 @@ impl Session {
                             Some("refused: helpers and peer turns cannot ask for secrets".into())
                         } else if job.scheduled || self.scheduled_closed {
                             Some("refused: scheduled runs cannot ask for secrets".into())
-                        } else if !(self.native_tools || self.has_full()) {
+                        } else if !(self.native_tools || self.judges()) {
                             Some("refused: `run --secret` requires RINGO_NATIVE_TOOLS".into())
                         } else {
                             #[cfg(unix)]
@@ -7237,13 +7298,16 @@ impl Session {
                         }
                     } else if self.firm_access
                         && self.mode_of(id) == Mode::Read
-                        && p.tool != parse::WORK
-                        && !RINGOS_OWN.contains(&p.tool.as_str())
+                        && match p.tool == parse::WORK {
+                            // a local model's does not
+                            true => self.is_local(id) && !self.only_looks(id, &p),
+                            false => !RINGOS_OWN.contains(&p.tool.as_str()),
+                        }
                     {
                         // a turn that began with more; Ringo's own tool looks at the mode itself
                         self.send_said(id, &p, false, "The owner has this turn only read from here on.");
                         self.note_answer(id, &p, false, "refused (read mode)");
-                    } else if self.has_full() && p.tool == parse::WORK && p.wants.is_empty() {
+                    } else if self.judges() && p.tool == parse::WORK && p.wants.is_empty() {
                         // looking, and edits the tool holds to the workspace: nothing to ask, and its steps are logged
                         self.send_answer(id, &p, true);
                     } else if let Some(said) = self.may(id, &p) {
@@ -8132,7 +8196,17 @@ impl Session {
 
     /// Whether the owner is asked about each edit and each command of job `id`, those in the folder too.
     fn asks_each(&self, id: usize) -> bool {
-        self.firm_access && self.mode_of(id) == Mode::Ask
+        self.asks_edits() && self.mode_of(id) == Mode::Ask
+    }
+
+    /// The mode chosen here counts and nothing else, as `/mode` tells it: ask mode lets edits in the folder through.
+    pub fn hold_agents_to_the_mode(&mut self) {
+        (self.firm_access, self.folder_edits_go) = (true, true);
+    }
+
+    /// Whether ask mode asks about an edit in the folder too.
+    fn asks_edits(&self) -> bool {
+        self.firm_access && !self.folder_edits_go
     }
 
     /// The mode job `id` is held to now. A scheduled turn never gets more than it was started with, also when the owner
@@ -8269,13 +8343,16 @@ impl Session {
                 }
                 // Codex puts every call to a connected service to Ringo here, in full mode too
                 let full = (job.launch_mode, self.mode_of(id)) == (Mode::Full, Mode::Full);
+                if self.is_routine(id, p) {
+                    return Some("");
+                }
                 if full && p.kind == parse::PermissionKind::CodexElicitation {
                     return Some(FULL_ACCESS);
                 }
             }
             return self.allowed.contains(&p.rule).then_some(ALLOWED);
         }
-        if !self.has_full() && p.wants.is_empty() {
+        if !self.judges() && p.wants.is_empty() {
             return None;
         }
         use workbench::{cage, gate};
@@ -8324,8 +8401,104 @@ impl Session {
             && p.wants.typing.iter().all(types)
             && (held && !private || p.wants.reads.iter().all(reads))
             && p.wants.writes.iter().all(writes)
-            && p.wants.edits.iter().all(|e| gate::reaches(&rules, "Edit", e));
+            && p.wants.edits.iter().all(|e| {
+                gate::reaches(&self.free_rules, "Edit", e)
+                    || gate::reaches(&rules, "Edit", e) && self.is_plain_file_here(id, &gate::file("Edit", e))
+            });
         all.then_some(ALLOWED)
+    }
+
+    /// Whether an action an agent put to Ringo goes ahead by the mode alone: an edit in the folder where ask mode lets
+    /// those through, and in auto mode what an agent with no judge of its own would do. Ringo has no sandbox for what
+    /// these run, so a local model's commands count only where its owner turned them on.
+    fn is_routine(&self, id: usize, p: &Permission) -> bool {
+        let job = &self.jobs[id - 1];
+        let Kind::Agent { agent, .. } = job.kind else {
+            return false;
+        };
+        let adapter = agent.spec().adapter;
+        let mode = self.mode_of(id);
+        let judged_here = matches!(adapter, Adapter::Agy | Adapter::Grok | Adapter::Local);
+        let acts = mode.acts() && judged_here;
+        match p.tool.as_str() {
+            tool if EDITS.contains(&tool) => {
+                (acts || mode == Mode::Ask && self.folder_edits_go) && self.is_plain_file_here(id, p)
+            }
+            "Bash" if adapter == Adapter::Local => {
+                acts && (p.input["turnedOn"] == true || (job.launch_mode, mode) == (Mode::Full, Mode::Full))
+            }
+            "Bash" => acts,
+            // each thing its helper then does is asked about by itself
+            "Task" if adapter == Adapter::Grok => mode != Mode::Read,
+            "WebFetch" if adapter == Adapter::Grok => acts,
+            // a tool of Grok's own that Ringo does not know: only where everything goes
+            "acp" if adapter == Adapter::Grok => (job.launch_mode, mode) == (Mode::Full, Mode::Full),
+            tool => acts && tool.starts_with("mcp__"),
+        }
+    }
+
+    fn is_local(&self, id: usize) -> bool {
+        matches!(self.jobs[id - 1].kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Local)
+    }
+
+    /// Whether a call of Ringo's tool neither changes nor runs anything.
+    fn only_looks(&self, id: usize, p: &Permission) -> bool {
+        let root = self.copy_of(id).unwrap_or_else(|| self.repo.clone());
+        let mut all = p.clone();
+        all.with_edits(&workbench::tree::canonical(&root).unwrap_or(root), None);
+        let w = &all.wants;
+        // `undo` names no file here
+        w.edits.is_empty()
+            && w.writes.is_empty()
+            && w.commands.is_empty()
+            && w.typing.is_empty()
+            && !workbench::script::parse(&workbench::gate::steps_of(&p.input))
+                .iter()
+                .any(|step| matches!(step, workbench::script::Step::Undo))
+    }
+
+    /// Whether a call of Ringo's tool changes a file in the folder that is no plain one, where the mode lets edits go.
+    fn changes_what_runs_later(&self, id: usize, p: &Permission, root: &Path) -> bool {
+        self.firm_access
+            && matches!(self.mode_of(id), Mode::Ask | Mode::Auto)
+            && !workbench::gate::edits(&p.input, root, None)
+                .iter()
+                .all(|file| self.is_plain_file_here(id, &workbench::gate::file("Edit", file)))
+    }
+
+    /// Whether the file is in the folder the turn works in, and no settings of git's, an editor's or an agent's: those
+    /// decide what runs later.
+    fn is_plain_file_here(&self, id: usize, p: &Permission) -> bool {
+        let Some(named) = named_file(p) else {
+            return false;
+        };
+        let root = resolved(&self.copy_of(id).unwrap_or_else(|| self.repo.clone()));
+        let file = resolved(&root.join(named));
+        let Ok(inside) = file.strip_prefix(&root) else {
+            return false;
+        };
+        // what is still a link leads to nothing yet, and a write would make it wherever that is
+        if file.ancestors().any(Path::is_symlink) {
+            return false;
+        }
+        const KEPT: [&str; 12] = [
+            ".git",
+            ".claude",
+            ".codex",
+            ".gemini",
+            ".grok",
+            ".cursor",
+            ".agents",
+            ".vscode",
+            ".idea",
+            ".husky",
+            ".mcp.json",
+            ".ringo",
+        ];
+        !inside.components().any(|c| {
+            let name = c.as_os_str().to_string_lossy();
+            KEPT.iter().any(|kept| name.eq_ignore_ascii_case(kept))
+        })
     }
 
     /// The rules that let something go ahead: the owner's own, and those allowed for this session.
@@ -8347,7 +8520,12 @@ impl Session {
 
     /// Whether there is a tool of Ringo's that full access can be given to.
     pub fn has_full(&self) -> bool {
-        self.native_strict || self.native_choice || self.firm_access
+        self.native_strict || self.native_choice || self.asks_edits()
+    }
+
+    /// Whether the calls of Ringo's tool are Ringo's to answer.
+    fn judges(&self) -> bool {
+        self.has_full() || self.firm_access
     }
 
     /// Whether job `id` was started with full access. Not every turn in full mode is: an agent whose commands do not pass
@@ -8360,7 +8538,7 @@ impl Session {
     /// Whether a turn's commands run in Ringo's own sandbox: with the whole tool, where there is one, unless the owner sees
     /// each command (Claude in ask mode) or gave full access.
     fn caged(&self, adapter: Adapter, edits: bool) -> bool {
-        self.has_full()
+        self.judges()
             && matches!(adapter, Adapter::Claude | Adapter::Codex)
             && !(edits && self.mode == Mode::Full)
             && !(edits && (adapter == Adapter::Claude || self.firm_access) && !self.mode.acts())
@@ -8456,7 +8634,7 @@ impl Session {
 
     /// The same, with what an agent whose protocol has room for it (Claude's) is told of a no.
     fn send_said(&self, id: usize, p: &Permission, allow: bool, why_not: &str) {
-        if matches!(self.jobs[id - 1].kind, Kind::Agent { agent, .. } if agent.spec().adapter == Adapter::Acp) {
+        if self.jobs[id - 1].speaks_acp() {
             if let Some(input) = &self.jobs[id - 1].input {
                 let _ = input.send(Some(format!("{}\n", parse::acp_permission_answer(p, allow))));
             }
@@ -8599,17 +8777,29 @@ impl Session {
             .filter(|_| job.running())
             .ok_or(format!("#{id} is not running"))?;
         job.request_cancel();
+        let execution_target = job.execution_target.clone();
         if job.speaks_acp()
-            && let (Some(session), Some(input)) = (&job.task_thread, &job.input)
-            && input.send(Some(parse::acp_cancel(session, job.asks.iter()))).is_ok()
+            && let Some(input) = &job.input
         {
-            // the agent gets a moment to act on the cancel before the signal; its questions are answered by it
-            stop_later(job.retry.clone(), pid, Default::default());
-            self.jobs[id - 1].asks.clear();
-            return Ok(());
+            let retry = job.retry.clone();
+            let sent_cancel = job
+                .task_thread
+                .as_deref()
+                .is_some_and(|session| input.send(Some(parse::acp_cancel(session, job.asks.iter()))).is_ok());
+            if sent_cancel {
+                self.jobs[id - 1].asks.clear();
+                if remote_pgid.is_none() {
+                    // the agent gets a moment to act on the cancel before the signal; its questions are answered by it
+                    stop_later(retry, pid, Default::default());
+                    return Ok(());
+                }
+            } else {
+                // session not opened yet: close stdin cleanly before signalling
+                let _ = input.send(None);
+            }
         }
         if let Some(pgid) = remote_pgid
-            && let Some(target) = job.execution_target.clone()
+            && let Some(target) = execution_target
         {
             let runner = runner::Runner::new(target);
             match runner.kill_remote_pgid(pgid, Duration::from_secs(3)) {
@@ -9736,6 +9926,9 @@ pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
     if adapter == Adapter::Local {
         return SignIn::Yes("local".into());
     }
+    if adapter == Adapter::Grok {
+        return grok_sign_in(agent, program);
+    }
     let console = match billing::signed_in(&state_root(), agent) {
         Some(Err(why)) => return SignIn::No(why),
         Some(Ok(billing::SignedIn::Key(which))) => return SignIn::Yes(which),
@@ -9784,6 +9977,33 @@ pub fn sign_in(agent: Agent, program: &Path) -> SignIn {
             }
         }
         _ => SignIn::No(parse::short(&text, 120)),
+    }
+}
+
+/// Grok has no command that tells: it names the ways to sign in where it is greeted, a saved login among them only when
+/// it has one (xai-org/grok-build at 2bdd1d6, `auth_method.rs`). That a key of its owner's may do instead is not a no.
+fn grok_sign_in(agent: Agent, program: &Path) -> SignIn {
+    let mut cmd = Command::new(program);
+    agent.spec().use_account(&mut cmd);
+    let folder = std::env::temp_dir();
+    agent_command::grok_command(&mut cmd, agent.spec(), &folder);
+    cmd.arg("stdio").current_dir(&folder);
+    let Ok(hello) = serde_json::from_str(&parse::acp_initialize()) else {
+        return SignIn::Unknown;
+    };
+    let told = ask_once(cmd, &[hello], |v| v["id"] == 1, Duration::from_secs(5)).unwrap_or_default();
+    let ways: Vec<&str> = told["result"]["authMethods"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|way| way["id"].as_str())
+        .collect();
+    if ways.contains(&"cached_token") {
+        SignIn::Yes("your Grok login".into())
+    } else if ways.is_empty() || ways.contains(&"xai.api_key") {
+        SignIn::Unknown
+    } else {
+        SignIn::No("not signed in".into())
     }
 }
 
@@ -9886,42 +10106,145 @@ pub fn iso_secs(text: &str) -> Option<u64> {
     u64::try_from(days * 86_400 + h * 3600 + mi * 60 + sec - offset * 60).ok()
 }
 
+/// Bounded stdio JSON-RPC probe client used for one-shot metadata queries (`models`, `plan`, `sign_in`).
+/// Uses `framing::FrameReader` so oversized or invalid UTF-8 lines fail closed, drains stderr (capped at 64 KiB)
+/// for diagnostics, and supports sequential multi-step handshakes without pipelining.
+struct StdioRpcProbe {
+    child: Child,
+    stdin: Option<std::process::ChildStdin>,
+    rx: Receiver<Result<serde_json::Value, String>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+}
+
+impl StdioRpcProbe {
+    fn spawn(mut cmd: Command) -> Result<Self, String> {
+        agent_env(&mut cmd);
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))?;
+        let stdin = child.stdin.take().ok_or("no stdin")?;
+        let stdout = child.stdout.take().ok_or("no stdout")?;
+        let stderr_pipe = child.stderr.take();
+        let stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
+        if let Some(mut err_reader) = stderr_pipe {
+            let sink = stderr.clone();
+            thread::spawn(move || {
+                const CAP: usize = 64 << 10;
+                let mut buf = [0u8; 4096];
+                loop {
+                    match err_reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                            let room = CAP.saturating_sub(guard.len());
+                            if room > 0 {
+                                guard.extend_from_slice(&buf[..n.min(room)]);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        thread::spawn(move || {
+            let mut frames = framing::FrameReader::new(BufReader::new(stdout), framing::MAX_FRAME);
+            while let Some(frame) = frames.next_frame() {
+                match frame {
+                    framing::Frame::Line { text, .. } => {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+                            && tx.send(Ok(v)).is_err()
+                        {
+                            return;
+                        }
+                    }
+                    framing::Frame::Oversized { bytes } => {
+                        let _ = tx.send(Err(format!("oversized protocol frame ({bytes} bytes)")));
+                        return;
+                    }
+                    framing::Frame::InvalidUtf8 => {
+                        let _ = tx.send(Err("invalid UTF-8 in protocol stream".into()));
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            rx,
+            stderr,
+        })
+    }
+
+    fn send_line(&mut self, line: &str) -> Result<(), String> {
+        let stdin = self.stdin.as_mut().ok_or("stdin already closed")?;
+        writeln!(stdin, "{line}").map_err(|e| e.to_string())?;
+        stdin.flush().map_err(|e| e.to_string())
+    }
+
+    fn send_json(&mut self, value: &serde_json::Value) -> Result<(), String> {
+        self.send_line(&value.to_string())
+    }
+
+    fn recv_matching(
+        &self,
+        wanted: impl Fn(&serde_json::Value) -> bool,
+        deadline: Instant,
+        limit: Duration,
+    ) -> Result<serde_json::Value, String> {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(self.with_stderr(format!("no answer within {} s", limit.as_secs())));
+            }
+            match self.rx.recv_timeout(remaining) {
+                Ok(Ok(v)) if wanted(&v) => return Ok(v),
+                Ok(Ok(_)) => continue,
+                Ok(Err(why)) => return Err(why),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(self.with_stderr(format!("no answer within {} s", limit.as_secs())));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(self.with_stderr("ended before answering".into()));
+                }
+            }
+        }
+    }
+
+    fn with_stderr(&self, base: String) -> String {
+        let text = String::from_utf8_lossy(&self.stderr.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
+        match parse::stderr_gist(&text) {
+            Some(gist) => format!("{base}: {}", parse::short(&gist, 120)),
+            None => base,
+        }
+    }
+}
+
+impl Drop for StdioRpcProbe {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// Writes `requests` to the program's stdin, one a line, and returns the first stdout line `wanted` accepts; the
 /// program is stopped then, or after `limit`.
 fn ask_once(
-    mut cmd: Command,
+    cmd: Command,
     requests: &[serde_json::Value],
-    wanted: impl Fn(&serde_json::Value) -> bool + Send + 'static,
+    wanted: impl Fn(&serde_json::Value) -> bool,
     limit: Duration,
 ) -> Result<serde_json::Value, String> {
-    agent_env(&mut cmd);
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))?;
-    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let mut probe = StdioRpcProbe::spawn(cmd)?;
     for r in requests {
-        writeln!(stdin, "{r}").map_err(|e| e.to_string())?;
+        probe.send_json(r)?;
     }
-    let stdout = child.stdout.take().ok_or("no stdout")?;
-    let (tx, rx) = channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
-                && wanted(&v)
-            {
-                let _ = tx.send(v);
-                return;
-            }
-        }
-    });
-    let answer = rx.recv_timeout(limit);
-    drop(stdin); // both end when their input does
-    let _ = child.kill();
-    let _ = child.wait();
-    answer.map_err(|_| format!("no answer within {} s", limit.as_secs()))
+    let deadline = Instant::now() + limit;
+    probe.recv_matching(wanted, deadline, limit)
 }
 
 /// The owner's plan as an agent reports it, asked without a model call: Claude Code's `get_usage` control request (a
@@ -9988,7 +10311,9 @@ pub fn plan(agent: Agent, program: &Path) -> Result<Plan, String> {
             }
             Ok(codex_plan(&v["result"]))
         }
-        Adapter::Agy | Adapter::Local | Adapter::Plain | Adapter::Acp => Err("reports no plan usage".into()),
+        Adapter::Agy | Adapter::Local | Adapter::Plain | Adapter::Acp | Adapter::Grok => {
+            Err("reports no plan usage".into())
+        }
     }
 }
 
@@ -10251,10 +10576,11 @@ pub struct Model {
     pub efforts: Vec<String>,
 }
 
-/// Whether an agent's turns can be given a model (`Session::models`): Claude Code, Codex and agy take one; a plain
-/// agent and one that speaks ACP choose their own.
+/// Whether an agent's turns can be given a model (`Session::models`): Claude Code, Codex and agy take one, and so does
+/// one that speaks ACP where it lists its models; a plain agent chooses its own.
 pub fn takes_model(agent: Agent) -> bool {
-    matches!(agent.spec().adapter, Adapter::Claude | Adapter::Codex | Adapter::Agy)
+    use Adapter::{Acp, Agy, Claude, Codex, Grok};
+    matches!(agent.spec().adapter, Claude | Codex | Agy | Acp | Grok)
 }
 
 /// A model's name as it can go to an agent's program: one word of letters, digits and `. _ - : / [ ]`.
@@ -10267,7 +10593,7 @@ pub fn valid_model(name: &str) -> bool {
 
 /// The models an agent's plan offers, asked of the agent with no model call. Codex's app-server lists them
 /// (`model/list`, about 0.3 s), agy has a command for it (`agy models`); Claude Code has no such list, so its models are
-/// named by alias or full name.
+/// named by alias or full name. An ACP agent tells them of a session, which is opened for that and given nothing to do.
 pub fn models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
     if agent.spec().adapter == Adapter::Agy {
         let (ok, text) = output_of(agent, program, &["models"], Duration::from_secs(15))?;
@@ -10275,6 +10601,9 @@ pub fn models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
             true => Ok(agy_models(&text)),
             false => Err(parse::short(text.trim(), 120)),
         };
+    }
+    if matches!(agent.spec().adapter, Adapter::Acp | Adapter::Grok) {
+        return acp_models(agent, program);
     }
     if agent.spec().adapter != Adapter::Codex {
         return Err("has no list of its models to read".into());
@@ -10303,6 +10632,122 @@ pub fn models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
         return Err(parse::short(e["message"].as_str().unwrap_or("an error"), 120));
     }
     Ok(codex_models(&v["result"]))
+}
+
+fn rpc_error_message(e: &serde_json::Value) -> String {
+    let msg = e["message"].as_str().unwrap_or("").trim();
+    let more = e["data"]
+        .as_str()
+        .or(e["data"]["message"].as_str())
+        .unwrap_or("")
+        .trim();
+    match (msg, more) {
+        (_, "") if !msg.is_empty() => parse::short(msg, 120),
+        ("", m) if !m.is_empty() => parse::short(m, 120),
+        (m, more) if m.contains(more) => parse::short(m, 120),
+        (m, more) if !m.is_empty() => parse::short(&format!("{m}: {more}"), 120),
+        _ => "an error".into(),
+    }
+}
+
+fn acp_models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
+    // in no project of the owner's: it is only asked what it has
+    let folder = std::env::temp_dir().join(format!("ringo-models-{}", task::request_id()));
+    fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let cwd = resolved(&folder);
+    let mut cmd = Command::new(program);
+    agent.spec().use_account(&mut cmd);
+    if agent.spec().adapter == Adapter::Grok {
+        agent_command::grok_command(&mut cmd, agent.spec(), &cwd);
+        cmd.arg("stdio");
+    } else {
+        for arg in &agent.spec().args {
+            cmd.arg(arg.replace("{cwd}", &cwd.to_string_lossy()));
+        }
+    }
+    cmd.current_dir(&cwd);
+    let limit = Duration::from_secs(20);
+    let result = (|| -> Result<serde_json::Value, String> {
+        let mut probe = StdioRpcProbe::spawn(cmd)?;
+        let deadline = Instant::now() + limit;
+        // 1. Sequential initialize handshake (id: 1) + protocolVersion validation
+        probe.send_line(&parse::acp_initialize())?;
+        let init = probe.recv_matching(
+            |v| v.get("method").is_none() && v.get("id").and_then(|id| id.as_u64()) == Some(1),
+            deadline,
+            limit,
+        )?;
+        if let Some(e) = init.get("error") {
+            return Err(rpc_error_message(e));
+        }
+        let version = &init["result"]["protocolVersion"];
+        if version.as_u64() != Some(1) {
+            return Err(format!("acp: the agent speaks protocol version {version}, and Ringo 1"));
+        }
+        let has_saved_login = init["result"]["authMethods"].as_array().into_iter().flatten().any(|m| {
+            m["id"].as_str() == Some("cached_token") && matches!(m["type"].as_str().unwrap_or(""), "" | "agent")
+        });
+        // 2. session/new with monotonic integer id (2), handling -32000 cached_token authentication
+        let mut next_id = 2u64;
+        let mut tried_auth = false;
+        loop {
+            let req_id = next_id;
+            next_id += 1;
+            let open = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/new",
+                "params": {"cwd": cwd, "mcpServers": []},
+            });
+            probe.send_json(&open)?;
+            let resp = probe.recv_matching(
+                |v| v.get("method").is_none() && v.get("id").and_then(|id| id.as_u64()) == Some(req_id),
+                deadline,
+                limit,
+            )?;
+            if let Some(e) = resp.get("error") {
+                let must_sign_in = e.get("code").and_then(|c| c.as_i64()) == Some(-32000);
+                if must_sign_in && has_saved_login && !tried_auth {
+                    tried_auth = true;
+                    let auth_id = next_id;
+                    next_id += 1;
+                    let auth = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": auth_id,
+                        "method": "authenticate",
+                        "params": {"methodId": "cached_token"},
+                    });
+                    probe.send_json(&auth)?;
+                    let auth_resp = probe.recv_matching(
+                        |v| v.get("method").is_none() && v.get("id").and_then(|id| id.as_u64()) == Some(auth_id),
+                        deadline,
+                        limit,
+                    )?;
+                    if let Some(ae) = auth_resp.get("error") {
+                        return Err(format!("not signed in ({})", rpc_error_message(ae)));
+                    }
+                    continue;
+                }
+                if must_sign_in {
+                    return Err(format!("not signed in ({})", rpc_error_message(e)));
+                }
+                return Err(rpc_error_message(e));
+            }
+            return Ok(resp["result"].clone());
+        }
+    })();
+    let _ = fs::remove_dir_all(&folder);
+    let session = result?;
+    let all = parse::acp_models(&session).into_iter();
+    let named = all
+        .filter(|(id, ..)| valid_model(id))
+        .map(|(name, what, default)| Model {
+            efforts: parse::acp_efforts(&session, &name),
+            name,
+            what,
+            default,
+        });
+    Ok(named.collect())
 }
 
 /// Codex's `model/list` answer (codex-cli 0.167.0): the models it shows, the default first as it sends them.
@@ -13691,7 +14136,9 @@ sleep 10 & wait $!"#;
                 .windows(2)
                 .find(|p| p[0] == "--settings")
                 .map(|p| serde_json::from_str::<serde_json::Value>(&p[1]).unwrap());
-            assert_eq!(settings.is_some_and(|v| v["ultracode"] == true), active);
+            for key in ["ultracode", "enableWorkflows"] {
+                assert_eq!(settings.as_ref().is_some_and(|v| v[key] == true), active, "{key}");
+            }
             if mode == Mode::Ask {
                 assert!(has("acceptEdits") && has("--permission-prompt-tool"));
             }
@@ -15555,12 +16002,14 @@ sleep 10 & wait $!"#;
     }
 
     #[test]
-    fn grok_turn_is_refused_before_creating_an_ask_mode_job() {
-        let dir = std::env::temp_dir().join(format!("ringo-grok-ask-{}", std::process::id()));
+    fn a_turn_that_cannot_ask_is_refused_before_creating_an_ask_mode_job() {
+        let dir = std::env::temp_dir().join(format!("ringo-plain-ask-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let mut session = Session::new(&dir).unwrap();
         session.mode = Mode::Ask;
-        let agent = Agent::from_name("grok").unwrap();
+        session.firm_access = true;
+        let own = serde_json::json!({"name": "ask-plain", "adapter": "plain", "program": "true"});
+        let agent = Agent::register(Spec::from_json(&own, true).unwrap()).unwrap();
         assert!(
             session
                 .launch_agent(agent, false, "hello")

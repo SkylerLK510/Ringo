@@ -164,7 +164,7 @@ fn account_of(agent: Agent) -> Option<&'static str> {
     let account = match spec.adapter {
         Adapter::Claude => ACCOUNTS[0],
         Adapter::Codex => ACCOUNTS[1],
-        Adapter::Agy | Adapter::Local | Adapter::Plain | Adapter::Acp => return None,
+        Adapter::Agy | Adapter::Local | Adapter::Plain | Adapter::Acp | Adapter::Grok => return None,
     };
     // another program that only speaks the same protocol gets no key
     let program = Path::new(&spec.program).file_stem()?.to_str()?;

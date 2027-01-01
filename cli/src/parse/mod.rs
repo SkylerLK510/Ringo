@@ -24,6 +24,9 @@ pub use types::{
 
 use crate::limits::{self, Clock, Limit};
 use acp::AcpState;
+pub use acp::Agy;
+pub use acp::Grok;
+pub(crate) use acp::{acp_efforts, acp_models};
 use agy::AgyState;
 use claude::ClaudeState;
 use codex::CodexState;
@@ -265,6 +268,8 @@ pub struct Parser {
     pub(crate) capture_commands: bool,
     /// Tell each command in full with what it printed, before its step.
     pub(crate) show_output: bool,
+    /// The program waits for the owner's answers on its stdin, though its kind has no such way by itself.
+    pub(crate) asks: bool,
     style: Style,
     line_number: usize,
     pub(super) reply: String,
@@ -815,6 +820,7 @@ impl Parser {
         Parser {
             capture_commands: false,
             show_output: false,
+            asks: false,
             style,
             line_number: 0,
             reply: String::new(),
@@ -848,6 +854,30 @@ impl Parser {
         resume: Option<String>,
     ) -> Parser {
         self.acp = AcpState::start(cwd, prompt, mcp_servers, resume);
+        self
+    }
+
+    /// The same turn of Antigravity's.
+    pub fn with_agy(mut self, agy: Option<Agy>) -> Parser {
+        self.acp.agy = agy;
+        self
+    }
+
+    /// The same turn of Grok Build's.
+    pub fn with_grok(mut self, grok: Option<Grok>) -> Parser {
+        self.acp.grok = grok;
+        self
+    }
+
+    /// The same turn on the model the owner chose.
+    pub fn on_model(mut self, model: Option<String>) -> Parser {
+        self.acp.model = model;
+        self
+    }
+
+    /// Has a command that an ACP agent ran without a question said.
+    pub fn telling_unasked(mut self, tells: bool) -> Parser {
+        self.acp.tells_unasked = tells;
         self
     }
 

@@ -3,7 +3,7 @@
 //! Previously, adapter-specific behavior (cache TTL, pricing model, adaptive compaction eligibility,
 //! Ask-mode permission support, effort clamping, connector notes, warm-pool eligibility, tracing
 //! surface metadata, and login hints) was scattered across dozens of `match spec.adapter` switches
-//! and agent-name special cases (`name == "grok"`).
+//! and agent-name special cases.
 //!
 //! Centralizing these contracts behind [`AdapterProtocol`] and [`AdapterCapabilities`] makes every
 //! [`Adapter`] variant cleanly substitutable (LSP) and keeps call sites closed to modification when
@@ -172,7 +172,7 @@ pub trait AdapterProtocol: Send + Sync {
             None => agent_name.to_string(),
         };
         Some(format!(
-            "{display} cannot request permission for tools in ask mode. Choose an ask-capable agent, or switch to /mode auto to run @{agent_name}! with tool approval."
+            "{display} has no way to ask before it acts, so it does not run in ask mode. Switch to auto mode for @{agent_name}!, or choose another agent."
         ))
     }
 }
@@ -510,7 +510,56 @@ impl AdapterProtocol for AcpAdapter {
     }
 }
 
-/// Protocol implementation for plain subprocess agents (e.g. Grok Build or custom plain CLIs).
+/// Protocol implementation for Grok Build (`grok agent stdio`), which speaks the Agent Client Protocol.
+pub struct GrokAdapter;
+
+impl AdapterProtocol for GrokAdapter {
+    fn kind(&self) -> Adapter {
+        Adapter::Grok
+    }
+
+    fn id(&self) -> &'static str {
+        "grok"
+    }
+
+    fn display_kind(&self) -> &'static str {
+        "Grok Build"
+    }
+
+    fn capabilities(&self) -> AdapterCapabilities {
+        AdapterCapabilities {
+            set_up_by_default: true,
+            ..AcpAdapter.capabilities()
+        }
+    }
+
+    fn provider_family(&self) -> Option<&'static str> {
+        Some("xai")
+    }
+
+    fn surface_and_billing(&self) -> (&'static str, &'static str) {
+        ("cli:grok", "subscription")
+    }
+
+    fn observation_mode(&self) -> &'static str {
+        "live"
+    }
+
+    /// The most it has is `max`, and few of its models take that: a turn steps down to what the model does take
+    /// (`parse::Grok`).
+    fn map_effort(&self, effort: Option<&'static str>) -> Option<&'static str> {
+        match effort {
+            Some("ultra" | "persistent") => Some("max"),
+            other => other,
+        }
+    }
+
+    fn login_hint(&self) -> Option<&'static str> {
+        Some("grok login")
+    }
+}
+
+/// Protocol implementation for plain subprocess agents: a program of the owner's with a command line of its own.
 pub struct PlainAdapter;
 
 impl AdapterProtocol for PlainAdapter {
@@ -568,16 +617,18 @@ static AGY_ADAPTER: AgyAdapter = AgyAdapter;
 static LOCAL_ADAPTER: LocalAdapter = LocalAdapter;
 static PLAIN_ADAPTER: PlainAdapter = PlainAdapter;
 static ACP_ADAPTER: AcpAdapter = AcpAdapter;
+static GROK_ADAPTER: GrokAdapter = GrokAdapter;
 
 impl Adapter {
     /// All built-in adapter variants in canonical order.
-    pub const ALL: [Adapter; 6] = [
+    pub const ALL: [Adapter; 7] = [
         Adapter::Codex,
         Adapter::Claude,
         Adapter::Agy,
         Adapter::Local,
         Adapter::Plain,
         Adapter::Acp,
+        Adapter::Grok,
     ];
 
     /// Parses an adapter name from `agents.json`.
@@ -589,6 +640,7 @@ impl Adapter {
             "local" => Some(Adapter::Local),
             "plain" => Some(Adapter::Plain),
             "acp" => Some(Adapter::Acp),
+            "grok" => Some(Adapter::Grok),
             _ => None,
         }
     }
@@ -602,6 +654,7 @@ impl Adapter {
             Adapter::Local => &LOCAL_ADAPTER,
             Adapter::Plain => &PLAIN_ADAPTER,
             Adapter::Acp => &ACP_ADAPTER,
+            Adapter::Grok => &GROK_ADAPTER,
         }
     }
 
@@ -678,10 +731,10 @@ mod tests {
             // Capability-consistent Ask-mode gating.
             assert_eq!(proto.ask_mode_error("demo").is_none(), caps.supports_ask_mode);
             if !caps.supports_ask_mode {
-                let err = proto.ask_mode_error("grok").unwrap();
-                assert!(err.contains("Grok"));
+                let err = proto.ask_mode_error("tool").unwrap();
+                assert!(err.contains("Tool"));
                 assert!(err.contains("ask mode"));
-                assert!(err.contains("@grok!"));
+                assert!(err.contains("@tool!"));
             }
 
             // Connector note consistency: a note is present iff connectors are enabled for that mode.
@@ -709,7 +762,7 @@ mod tests {
 
     #[test]
     fn unmeasured_adapters_do_not_inherit_codex_ttl_or_price() {
-        for adapter in [Adapter::Agy, Adapter::Acp, Adapter::Plain] {
+        for adapter in [Adapter::Agy, Adapter::Acp, Adapter::Grok, Adapter::Plain] {
             let proto = adapter.protocol();
             assert_eq!(proto.cache_ttl_s(), None, "{} should not claim a cache TTL", proto.id());
             assert_eq!(

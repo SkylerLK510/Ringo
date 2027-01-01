@@ -1972,6 +1972,7 @@ pub fn run_due_closed(run: &ClosedRun<'_>) -> Result<String, String> {
                 // Enforce schedule mode (never `full`) and bare agent path snapshot.
                 session.mode = schedule.mode.to_session();
                 session.scheduled_closed = true;
+                session.hold_agents_to_the_mode();
                 session.web_access = run.web_access;
                 session.paused_connectors = run.paused_connectors.clone();
                 session.scheduled_path = schedule.saved_path.clone();

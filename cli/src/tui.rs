@@ -5367,6 +5367,9 @@ impl App {
                         (None, ringo_cli::Adapter::Agy) => {
                             ("its own default".into(), "takes a model `agy models` lists")
                         }
+                        (None, ringo_cli::Adapter::Acp | ringo_cli::Adapter::Grok) => {
+                            ("its own default".into(), "takes a model by the name it has there")
+                        }
                         (None, _) => ("its own".into(), "it takes no model from Ringo"),
                     };
                     self.out.push(Out::Line(
@@ -8782,6 +8785,7 @@ pub fn run(start: Start) -> ExitCode {
         Ok(mut s) => {
             // this binary (native pipelines unless a release says otherwise), as its own version keeps it
             s.pipeline = Some(vec![crate::updates::own_binary(&exe).into()]);
+            s.hold_agents_to_the_mode();
             s
         }
         Err(e) => {
@@ -11104,7 +11108,9 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         )
         .unwrap();
         a.run(Cmd::Agent(None), "").unwrap();
-        let rows = screen(&mut a, 100, 16).join("\n");
+        // Leave room for the absolute path so the suggested command stays on one line.
+        let width = u16::try_from(made.to_string_lossy().len() + 180).unwrap();
+        let rows = screen(&mut a, width, 16).join("\n");
         assert!(
             rows.contains("none yet. A specialist is a file of instructions")
                 && rows.contains("/agent add shop-billing"),
@@ -11207,7 +11213,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
             pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
         };
         // one agent takes a model: its models at once, the one it runs on marked
-        let mut a = app(&["claude", "grok"]);
+        let mut a = app(&["claude", "ollama"]);
         let claude = Agent::from_name("claude").unwrap();
         assert_eq!(
             listed_for(&mut a, "/model "),
@@ -11289,7 +11295,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         );
 
         // two agents take one: whose first, then which; a model's first letters find it under either
-        let mut a = app(&["codex", "claude", "grok"]);
+        let mut a = app(&["codex", "claude", "ollama"]);
         let codex = Agent::from_name("codex").unwrap();
         a.offered = vec![
             ringo_cli::Model {
@@ -11334,7 +11340,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         );
         assert_eq!(listed_for(&mut a, "/model o"), own(&[("opus", "claude")]));
         assert!(
-            listed_for(&mut a, "/model grok ").is_empty() && listed_for(&mut a, "/model codex gpt-big x").is_empty()
+            listed_for(&mut a, "/model ollama ").is_empty() && listed_for(&mut a, "/model codex gpt-big x").is_empty()
         );
         a.main = codex;
         assert_eq!(
@@ -11346,7 +11352,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
             (Ok(claude), Ok(codex), Ok(codex)),
             "a model goes to the agent it belongs to, whoever the owner talks to; default to the one they talk to"
         );
-        a.main = Agent::from_name("grok").unwrap();
+        a.main = Agent::from_name("ollama").unwrap();
         assert!(
             a.model_owner("some-new-model")
                 .unwrap_err()
@@ -11365,7 +11371,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         assert!(a.bg.listing_said(), "the read under way is the one shown");
         a.bg.clear_listing();
         a.s.programs.remove(&codex);
-        a.main = Agent::from_name("grok").unwrap();
+        a.main = Agent::from_name("ollama").unwrap();
         // the list is read for Codex once, unseen, when /model is being typed (here no codex is installed to ask)
         listed_for(&mut a, "/mode");
         a.want_models();
@@ -12277,12 +12283,12 @@ All 42 tests pass. Nothing else in the client changed, and `/undo` takes this ba
 read -r init
 echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
 read -r session
-echo '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s"}}'
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}'
 read -r prompt
 echo '{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c","title":"git push","kind":"execute"},"options":[{"optionId":"y","kind":"allow_once"}]}}'
 read -r answer
 echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pushed"}}}}'
-echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
 "#;
         std::fs::write(&fake, script).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();

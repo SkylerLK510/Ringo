@@ -369,3 +369,463 @@ fn an_always_ask_rule_holds_for_a_file_in_the_folder_after_a_yes_for_the_thread(
     assert_eq!(call(s, id, &answers, "write b.rs <<END\nx\nEND"), ["accept"]);
     assert!(call(s, id, &answers, "write deploy/prod.yaml <<END\nx\nEND").is_empty());
 }
+
+/// The terminal's: ask mode lets edits in the folder through, and nothing the owner saved elsewhere.
+fn terminal(mode: Mode) -> Place {
+    let mut p = place(mode);
+    p.s.hold_agents_to_the_mode();
+    p
+}
+
+/// What an agent's question does: true and false for an answer at once, none for one that waits for the owner.
+fn asks(s: &mut Session, id: usize, note: Note) -> Option<bool> {
+    let (to_agent, answers) = channel();
+    s.jobs[id - 1].input = Some(to_agent);
+    s.tx.send(Event::Note(id, note)).unwrap();
+    s.pump();
+    let line = answers.try_iter().flatten().next();
+    let request = s.pending().map(|(_, p)| p.id.clone());
+    assert_ne!(line.is_some(), request.is_some());
+    if let Some(request) = request {
+        s.decide(id, &request, Decision::Deny).unwrap();
+    }
+    let answer: Value = serde_json::from_str(&line?).unwrap();
+    let claude = answer["response"]["response"]["behavior"].as_str();
+    let acp = answer["result"]["outcome"]["optionId"].as_str();
+    Some(["allow", "yes"].contains(&claude.or(acp).unwrap()))
+}
+
+fn claude_asks(tool: &str, input: Value) -> Note {
+    let line = json!({"type": "control_request", "request_id": "r", "request": {"subtype": "can_use_tool",
+        "tool_name": tool, "input": input}});
+    let notes = parse::Parser::new(parse::Style::Claude).line(&line.to_string());
+    notes.into_iter().last().unwrap()
+}
+
+#[test]
+fn the_terminals_claude_edits_the_folder_and_asks_about_the_rest() {
+    let mut p = terminal(Mode::Ask);
+    let s = &mut p.s;
+    let (id, ask) = args(s, "claude", true);
+    assert_eq!(after(&ask, "--permission-mode"), "default");
+    assert_eq!(after(&ask, "--setting-sources"), "");
+    let here = |file: &str| json!({ "file_path": s.repo.join(file) });
+    let (new, deep, git, above) = (
+        here("a.rs"),
+        here("x/b.rs"),
+        here(".GIT/hooks/pre-push"),
+        here("../c.rs"),
+    );
+    assert_eq!(asks(s, id, claude_asks("Edit", new.clone())), Some(true));
+    assert_eq!(asks(s, id, claude_asks("Write", deep)), Some(true));
+    assert_eq!(asks(s, id, claude_asks("Write", git)), None);
+    assert_eq!(asks(s, id, claude_asks("Edit", above)), None);
+    let command = json!({"command": "git commit -m x"});
+    assert_eq!(asks(s, id, claude_asks("Bash", command)), None);
+    s.mode = Mode::Read;
+    assert_eq!(asks(s, id, claude_asks("Edit", new)), Some(false));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_the_folder_is_not_in_it() {
+    let mut p = terminal(Mode::Ask);
+    let s = &mut p.s;
+    std::os::unix::fs::symlink(&p.root, s.repo.join("out")).unwrap();
+    let (id, _) = args(s, "claude", true);
+    // and one that leads to nothing yet
+    std::os::unix::fs::symlink(p.root.join("new"), s.repo.join("dangling")).unwrap();
+    for file in ["out/x", "dangling"] {
+        let file = json!({ "file_path": s.repo.join(file) });
+        assert_eq!(asks(s, id, claude_asks("Write", file)), None);
+    }
+}
+
+#[test]
+fn the_terminals_codex_keeps_its_shell_unless_rules_were_saved_for_it() {
+    let mut p = terminal(Mode::Read);
+    let shell = |s: &mut Session| {
+        let (_, codex) = args(s, "codex", s.mode != Mode::Read);
+        !codex.iter().any(|a| a == "features.shell_tool=false")
+    };
+    let rules = p.s.codex_home.join("rules");
+    fs::create_dir_all(&rules).unwrap();
+    fs::write(rules.join("default.rules"), "# nothing here\n\n").unwrap();
+    assert!(shell(&mut p.s));
+    // no decision in a rule is an "allow"
+    fs::write(
+        rules.join("default.rules"),
+        "prefix_rule(pattern=[\"git\", \"commit\"])\n",
+    )
+    .unwrap();
+    for mode in [Mode::Read, Mode::Ask, Mode::Auto] {
+        p.s.mode = mode;
+        assert!(!shell(&mut p.s), "{mode:?}");
+    }
+    fs::remove_file(rules.join("default.rules")).unwrap();
+    let own = p.s.repo.join(".codex/rules");
+    fs::create_dir_all(&own).unwrap();
+    assert!(shell(&mut p.s));
+    fs::write(
+        own.join("team.rules"),
+        "prefix_rule(pattern=[\"make\"], decision=\"allow\")",
+    )
+    .unwrap();
+    assert!(!shell(&mut p.s));
+    // full access in the terminal is still the tool's own
+    assert!(!p.s.has_full());
+}
+
+#[test]
+fn the_terminals_codex_edits_the_folder_unasked_through_ringos_tool() {
+    let mut p = terminal(Mode::Ask);
+    let s = &mut p.s;
+    let rules = s.codex_home.join("rules");
+    fs::create_dir_all(&rules).unwrap();
+    fs::write(rules.join("default.rules"), "prefix_rule(pattern=[\"git\"])").unwrap();
+    let (id, _) = args(s, "codex", true);
+    let (to_agent, answers) = channel();
+    s.jobs[id - 1].input = Some(to_agent);
+    assert_eq!(call(s, id, &answers, "edit a.rs 1 ==> 2"), ["accept"]);
+    assert!(call(s, id, &answers, "run git commit -m x").is_empty());
+    let (_, git) = s.pending().unwrap();
+    let request = git.id.clone();
+    s.decide(id, &request, Decision::Deny).unwrap();
+    said(&answers);
+    // what decides what runs later is asked about, each time
+    for file in [".husky/pre-commit", ".claude/settings.json", ".mcp.json"] {
+        for _ in 0..2 {
+            assert!(
+                call(s, id, &answers, &format!("write {file} <<END\nx\nEND")).is_empty(),
+                "{file}"
+            );
+            let (_, asked) = s.pending().unwrap();
+            let request = asked.id.clone();
+            s.decide(id, &request, Decision::Session).unwrap();
+            said(&answers);
+        }
+    }
+}
+
+#[test]
+fn a_yes_for_the_session_to_one_file_elsewhere_is_for_that_file() {
+    let mut p = terminal(Mode::Ask);
+    let s = &mut p.s;
+    let (id, _) = args(s, "claude", true);
+    let write = |file: &str| claude_asks("Write", json!({ "file_path": file }));
+    let [above, hook] = ["../c.rs", ".git/hooks/pre-push"].map(|f| s.repo.join(f).display().to_string());
+    s.tx.send(Event::Note(id, write(&above))).unwrap();
+    s.pump();
+    let request = s.pending().unwrap().1.id.clone();
+    s.decide(id, &request, Decision::Session).unwrap();
+    assert_eq!(asks(s, id, write(&above)), Some(true));
+    assert_eq!(asks(s, id, write(&hook)), None);
+    // nor does a yes to edits reach it
+    s.allowed.extend(["Edit".to_string(), "Write".to_string()]);
+    assert_eq!(asks(s, id, write(&hook)), None);
+}
+
+/// A question of Antigravity's, as it is on the wire (agy 1.6.7).
+fn agy_asks(kind: &str, input: Value, path: Option<&Path>) -> Note {
+    let mut call = json!({"toolCallId": "c", "name": "t", "kind": kind, "title": "File x", "rawInput": input});
+    if let Some(path) = path {
+        call["locations"] = json!([{ "path": path }]);
+        call["content"] = json!([{"type": "diff", "path": path, "oldText": "one", "newText": "two"}]);
+    }
+    let options = json!([{"optionId": "yes", "kind": "allow_once"}, {"optionId": "no", "kind": "reject_once"}]);
+    let line = json!({"jsonrpc": "2.0", "id": 5, "method": "session/request_permission",
+        "params": {"sessionId": "s", "toolCall": call, "options": options}});
+    let agy = parse::Agy {
+        folder: PathBuf::new(),
+        setup: Default::default(),
+    };
+    let mut parser = parse::Parser::new(parse::Style::Acp).with_acp("/work".into(), "hi".into(), json!([]), None);
+    parser.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    parser.line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#);
+    parser
+        .with_agy(Some(agy))
+        .line(&line.to_string())
+        .into_iter()
+        .last()
+        .unwrap()
+}
+
+#[test]
+fn antigravity_is_started_with_ringos_rules_and_asks() {
+    for mut p in [place(Mode::Ask), terminal(Mode::Ask), terminal(Mode::Auto)] {
+        let own = p.s.home.join(".gemini/antigravity-cli");
+        fs::create_dir_all(&own).unwrap();
+        let theirs = r#"{"model": "m", "toolPermission": "x", "permissions": {"allow": ["command(git commit)"],
+            "deny": ["command(git push)"], "ask": ["read_file(k)"]}}"#;
+        fs::write(own.join("settings.json"), theirs).unwrap();
+        let (id, agy) = args(&mut p.s, "agy", true);
+        assert_eq!((agy[0].as_str(), p.s.jobs[id - 1].speaks_acp()), ("acp", true));
+        let own = Path::new(&std::env::var("HOME").unwrap()).join(".gemini/antigravity-cli");
+        let mut folder = own;
+        for part in Path::new(after(&agy, "--cli_dir_name")) {
+            if part == ".." {
+                folder.pop();
+            } else {
+                folder.push(part);
+            }
+        }
+        let rules: Value = serde_json::from_slice(&fs::read(folder.join("settings.json")).unwrap()).unwrap();
+        assert_eq!((&rules["model"], rules.as_object().unwrap().len()), (&json!("m"), 2));
+        let rules = &rules["permissions"];
+        let ask = rules["ask"].as_array().unwrap();
+        assert!(ask.contains(&json!("command(*)")) && ask.contains(&json!("read_file(k)")));
+        assert_eq!(rules["deny"], json!(["command(git push)"]));
+        assert_eq!(rules.as_object().unwrap().len(), 2, "nothing is allowed there");
+    }
+    // looking only is held by its deny rules, which go before what the owner allowed
+    let mut p = terminal(Mode::Read);
+    let (_, agy) = args(&mut p.s, "agy", false);
+    let rules: Value = serde_json::from_str(after(&agy, "--settings")).unwrap();
+    assert!(
+        rules["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("command(*)"))
+    );
+}
+
+#[test]
+fn what_antigravity_asks_is_answered_by_the_mode() {
+    let command = |c: &str| agy_asks("execute", json!({ "CommandLine": c }), None);
+    let service = || {
+        agy_asks(
+            "execute",
+            json!({"ServerName": "pet", "ToolName": "feed", "Arguments": {}}),
+            None,
+        )
+    };
+    let mut p = terminal(Mode::Ask);
+    let (inside, outside) = (p.s.repo.join("a.rs"), p.root.join("b.rs"));
+    let edit = |file: &Path| agy_asks("edit", json!({}), Some(file));
+    let s = &mut p.s;
+    for (mode, edits_go, wanted) in [
+        // a file here, a file elsewhere, a command, one of the always-ask list, a connected service
+        (Mode::Ask, true, [Some(true), None, None, None, None]),
+        (Mode::Ask, false, [None; 5]),
+        (Mode::Auto, true, [Some(true), None, Some(true), None, Some(true)]),
+        (Mode::Read, true, [Some(false); 5]),
+    ] {
+        (s.mode, s.folder_edits_go) = (mode, edits_go);
+        let (id, _) = args(s, "agy", mode != Mode::Read);
+        s.jobs[id - 1].over_acp = true;
+        let notes = [
+            edit(&inside),
+            edit(&outside),
+            command("make"),
+            command("sudo ls"),
+            service(),
+        ];
+        assert_eq!(notes.map(|n| asks(s, id, n)), wanted, "{mode:?}");
+    }
+    // a turn that began in auto mode is held as soon as the owner says so
+    s.mode = Mode::Auto;
+    let (id, _) = args(s, "agy", true);
+    s.mode = Mode::Ask;
+    assert_eq!(asks(s, id, command("make")), None);
+    let Note::Permission(shown) = command("git push") else {
+        panic!()
+    };
+    assert_eq!(
+        (shown.what.as_str(), shown.rule.as_str()),
+        ("Bash git push", "Bash(git push)")
+    );
+}
+
+/// A question of Grok's, as its published source has it (xai-org/grok-build at 2bdd1d6).
+fn grok_asks(kind: &str, input: Value) -> Note {
+    let call = json!({"toolCallId": "c", "kind": kind, "rawInput": input,
+        "title": "Do it \u{2014} hook 'plugin/ringo-asks/x' asks for confirmation"});
+    let options = json!([{"optionId": "always", "kind": "allow_always"}, {"optionId": "yes", "kind": "allow_once"},
+        {"optionId": "no", "kind": "reject_once"}]);
+    let line = json!({"jsonrpc": "2.0", "id": 5, "method": "session/request_permission",
+        "params": {"sessionId": "s", "toolCall": call, "options": options}});
+    let grok = parse::Grok {
+        asks: true,
+        effort: None,
+    };
+    let mut parser = parse::Parser::new(parse::Style::Acp)
+        .with_acp("/work".into(), "hi".into(), json!([]), None)
+        .with_grok(Some(grok));
+    parser.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    parser.line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#);
+    let mut notes = parser.line(&line.to_string()).into_iter();
+    notes.next_back().unwrap()
+}
+
+#[test]
+fn grok_is_started_with_ringos_own_hook_wherever_the_mode_is_ringos_to_hold() {
+    let hook = |grok: &[String]| {
+        let folder = Path::new(after(grok, "--plugin-dir")).to_path_buf();
+        assert!(folder.join("plugin.json").is_file());
+        let hooks: Value = serde_json::from_slice(&fs::read(folder.join("hooks/hooks.json")).unwrap()).unwrap();
+        hooks["hooks"]["PreToolUse"][0].clone()
+    };
+    for mode in [Mode::Ask, Mode::Auto] {
+        let mut p = place(mode);
+        let (id, grok) = args(&mut p.s, "grok", true);
+        assert_eq!(grok[..4], ["--no-auto-update", "agent", "--no-leader", "--plugin-dir"]);
+        assert!(grok[5] == "stdio" && grok[6].contains("initialize") && p.s.jobs[id - 1].speaks_acp());
+        let asks = hook(&grok);
+        let acts = regex::Regex::new(asks["matcher"].as_str().unwrap()).unwrap();
+        for tool in [
+            "run_terminal_command",
+            "search_replace",
+            "write",
+            "web_fetch",
+            "pet__feed",
+        ] {
+            assert!(acts.is_match(tool), "{tool}");
+        }
+        for tool in ["read_file", "grep", "todo_write", "list_dir"] {
+            assert!(!acts.is_match(tool), "{tool}");
+        }
+        // what the hook runs says what Grok reads
+        #[cfg(unix)]
+        {
+            let line = asks["hooks"][0]["command"].as_str().unwrap();
+            let said = Command::new("sh").args(["-c", line]).output().unwrap().stdout;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&said).unwrap(),
+                json!({"decision": "ask"})
+            );
+        }
+    }
+    // where it is not, an auto turn acts by itself, and an ask turn still asks
+    let mut p = place(Mode::Auto);
+    p.s.firm_access = false;
+    let (_, grok) = args(&mut p.s, "grok", true);
+    assert!(!grok.contains(&"--plugin-dir".to_string()) && !grok.join(" ").contains("approve"));
+    p.s.mode = Mode::Ask;
+    let (_, grok) = args(&mut p.s, "grok", true);
+    hook(&grok);
+}
+
+#[test]
+fn what_grok_asks_is_answered_by_the_mode() {
+    let command = |c: &str| grok_asks("execute", json!({"variant": "Bash", "command": c, "description": "d"}));
+    let edit = |file: &str| {
+        let input = json!({"variant": "SearchReplace", "file_path": file, "old_string": "a", "new_string": "b"});
+        grok_asks("edit", input)
+    };
+    let service = || {
+        grok_asks(
+            "other",
+            json!({"variant": "UseTool", "tool_name": "pet__feed", "tool_input": {}}),
+        )
+    };
+    let page = || grok_asks("fetch", json!({"variant": "WebFetch", "url": "https://example.com"}));
+    let helper = || {
+        let input = json!({"variant": "Task", "description": "look", "prompt": "find it"});
+        grok_asks("think", input)
+    };
+    let unknown = || grok_asks("other", json!({"variant": "Newest", "x": 1}));
+    let mut p = terminal(Mode::Ask);
+    let (inside, outside) = (p.s.repo.join("a.rs"), p.root.join("b.rs"));
+    let (inside, outside) = (inside.to_string_lossy(), outside.to_string_lossy());
+    let hooks = p.s.repo.join(".grok/hooks/x.json");
+    let hooks = hooks.to_string_lossy();
+    let s = &mut p.s;
+    let (yes, no) = (Some(true), Some(false));
+    for (mode, edits_go, wanted) in [
+        // a file here, one elsewhere, one that decides what runs later, a command, one of the always-ask list, a
+        // connected service, a web page, a helper, a tool Ringo does not know
+        (Mode::Ask, true, [yes, None, None, None, None, None, None, yes, None]),
+        (Mode::Ask, false, [None, None, None, None, None, None, None, yes, None]),
+        (Mode::Auto, true, [yes, None, None, yes, None, yes, yes, yes, None]),
+        (Mode::Full, true, [yes, None, None, yes, None, yes, yes, yes, yes]),
+        (Mode::Read, true, [no; 9]),
+    ] {
+        (s.mode, s.folder_edits_go) = (mode, edits_go);
+        let (id, _) = args(s, "grok", true);
+        let notes = [
+            edit(&inside),
+            edit(&outside),
+            edit(&hooks),
+            command("make"),
+            command("sudo ls"),
+            service(),
+            page(),
+            helper(),
+            unknown(),
+        ];
+        assert_eq!(notes.map(|n| asks(s, id, n)), wanted, "{mode:?} {edits_go}");
+    }
+    // a name that Grok would read another way is not taken for a file here
+    s.mode = Mode::Auto;
+    let (id, _) = args(s, "grok", true);
+    for odd in ["~/a.rs", "'/etc/a'", " ~/a.rs", "/work/../etc/a"] {
+        assert_eq!(asks(s, id, edit(odd)), None, "{odd}");
+    }
+    let patch = json!({"variant": "ApplyPatch", "patch": "*** Update File: a.rs", "file_path": "a.rs"});
+    assert_eq!(asks(s, id, grok_asks("edit", patch)), None);
+    let shown = |note| match note {
+        Note::Permission(p) => (p.what, p.rule),
+        _ => panic!(),
+    };
+    assert_eq!(
+        shown(command("git push")),
+        ("Bash git push".into(), "Bash(git push)".into())
+    );
+    let (what, rule) = shown(edit("src/a.rs"));
+    assert!(
+        what.starts_with(&format!(
+            "Edit {}",
+            std::path::Path::new("/work").join("src/a.rs").display()
+        )) && rule == "Edit",
+        "{what} {rule}"
+    );
+    let (what, rule) = shown(unknown());
+    assert!(
+        what.starts_with("Do it\ninput") && !what.contains("hook") && rule.is_empty(),
+        "{what}"
+    );
+}
+
+#[test]
+fn a_local_models_commands_go_ahead_only_where_its_owner_turned_them_on() {
+    let mut p = terminal(Mode::Ask);
+    let s = &mut p.s;
+    let model = json!({"name": "firm-local", "adapter": "local", "read": true, "args": []});
+    Agent::register(Spec::from_json(&model, true).unwrap()).unwrap();
+    let run = |on: bool, c: &str| claude_asks("Bash", json!({"command": c, "turnedOn": on}));
+    for (mode, wanted) in [
+        (Mode::Ask, [None, None, None]),
+        (Mode::Auto, [None, Some(true), None]),
+        (Mode::Full, [Some(true), Some(true), None]),
+    ] {
+        s.mode = mode;
+        let (id, worker) = args(s, "firm-local", true);
+        assert!(worker.contains(&"--ask-owner".to_string()));
+        let sent: Value = serde_json::from_str(worker.last().unwrap()).unwrap();
+        assert_eq!(sent["prompt"], "fix it");
+        let notes = [run(false, "make"), run(true, "make"), run(true, "sudo make")];
+        assert_eq!(notes.map(|n| asks(s, id, n)), wanted, "{mode:?}");
+    }
+    // its own `do` steps, in a turn that is moved to looking only
+    s.mode = Mode::Ask;
+    let (id, _) = args(s, "firm-local", true);
+    let steps = |steps: &str| claude_asks(parse::WORK, json!({ "steps": steps }));
+    assert_eq!(asks(s, id, steps("edit a.rs 1 ==> 2")), Some(true));
+    s.mode = Mode::Read;
+    assert_eq!(asks(s, id, steps("show a.rs")), Some(true));
+    for change in ["edit a.rs 1 ==> 2", "write a.rs <<END\nx\nEND", "undo", "run make"] {
+        assert_eq!(asks(s, id, steps(change)), Some(false), "{change}");
+    }
+}
+
+#[test]
+fn an_agent_that_cannot_ask_does_not_run_in_ask_mode() {
+    let mut p = terminal(Mode::Ask);
+    let own = json!({"name": "firm-plain", "adapter": "plain", "program": "true"});
+    let agent = Agent::register(Spec::from_json(&own, true).unwrap()).unwrap();
+    p.s.git = true;
+    let why = p.s.launch_agent(agent, true, "hi").unwrap_err();
+    assert!(why.contains("no way to ask"), "{why}");
+    p.s.mode = Mode::Auto;
+    p.s.launch_agent(agent, true, "hi").unwrap();
+}

@@ -24,6 +24,8 @@ impl Parser {
                     notes.push(Note::Window(window));
                 }
             }
+            // before an edit or a command it asks as Claude Code does
+            "control_request" => return self.claude(event),
             "activity" => {
                 let text = s(event, "text");
                 if !text.is_empty() {
