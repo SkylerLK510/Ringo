@@ -51,6 +51,7 @@ pub(super) struct AcpState {
 /// What is known of a tool call: an update names only what is new.
 #[derive(Clone, Default)]
 struct Call {
+    seen_update: bool,
     title: String,
     kind: String,
     name: String,
@@ -201,10 +202,14 @@ fn is_executable_file(path: &Path) -> bool {
 
 /// Where a server's program is, as ACP wants its full path: a name is looked for on PATH, a path is from `cwd`.
 fn full_path(command: &str, cwd: &str) -> Option<String> {
+    full_path_in(command, cwd, std::env::var_os("PATH").as_deref())
+}
+
+pub(super) fn full_path_in(command: &str, cwd: &str, paths: Option<&std::ffi::OsStr>) -> Option<String> {
     let named = Path::new(command);
     let folders = match named.components().count() > 1 {
         true => vec![Path::new(cwd).to_path_buf()],
-        false => std::env::split_paths(&std::env::var_os("PATH")?)
+        false => std::env::split_paths(paths?)
             .map(|folder| Path::new(cwd).join(folder))
             .collect(),
     };
@@ -273,10 +278,24 @@ fn request(id: u64, method: &str, params: Value) -> String {
 /// Whether a `session/resume` or `session/load` error indicates the session itself cannot be resumed
 /// rather than a rate limit, invalid `cwd`, or MCP failure that would also fail on `session/new`.
 fn should_fallback_new_session(code: Option<i64>, why: &str) -> bool {
-    if matches!(code, Some(-32602 | -32700 | -32600)) {
+    if matches!(code, Some(-32700 | -32600 | -32000)) {
         return false;
     }
     let lower = why.to_ascii_lowercase();
+    if [
+        "session not found",
+        "no session found",
+        "unknown session",
+        "no such session",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+    {
+        return true;
+    }
+    if code == Some(-32602) {
+        return false;
+    }
     for non_session in [
         "cwd",
         "working directory",
@@ -665,12 +684,13 @@ impl Parser {
         let status = s(update, "status");
         let is_terminal = matches!(status, "completed" | "failed");
         let mut ephemeral = Call::default();
-        let (first, call) = if id.is_empty() {
-            (true, &mut ephemeral)
+        let call = if id.is_empty() {
+            &mut ephemeral
         } else {
-            let first = !self.acp.calls.contains_key(&id);
-            (first, self.acp.calls.entry(id.clone()).or_default())
+            self.acp.calls.entry(id.clone()).or_default()
         };
+        let first = !call.seen_update;
+        call.seen_update = true;
         call.take(update);
         if is_terminal && call.done {
             return Vec::new();
@@ -696,20 +716,15 @@ impl Parser {
             .collect();
         for path in paths {
             match kind.as_str() {
-                "edit" | "delete" | "move" => {
-                    if call.reported_paths.insert(path.clone()) {
-                        notes.push(Note::Touched(path));
-                    }
+                "edit" | "delete" | "move" if call.reported_paths.insert(path.clone()) => {
+                    notes.push(Note::Touched(path))
                 }
-                "read" => {
-                    if call.reported_paths.insert(path.clone()) {
-                        notes.push(Note::Read(path));
-                    }
-                }
+                "read" if call.reported_paths.insert(path.clone()) => notes.push(Note::Read(path)),
                 _ => {}
             }
         }
-        if is_terminal && !id.is_empty()
+        if is_terminal
+            && !id.is_empty()
             && let Some(perm_ids) = self.acp.pending_asks.remove(&id)
         {
             for perm_id in perm_ids {

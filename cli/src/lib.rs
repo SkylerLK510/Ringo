@@ -5548,7 +5548,7 @@ impl Session {
                     {
                         gate.closed = true;
                         stdin_close_requested = close.send(None).is_ok();
-                        if style == Style::Acp && !parser.failed_explicitly() {
+                        if style == Style::Acp {
                             stop_later(watch.clone(), pid, stopped.clone());
                         }
                     }
@@ -9630,14 +9630,23 @@ fn ask_once(
     let _ = stdin.flush();
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let stderr = child.stderr.take();
-    let stderr_handle = thread::spawn(move || -> String {
-        let Some(mut err) = stderr else {
-            return String::new();
-        };
-        let mut buf = Vec::new();
-        let _ = (&mut err).take(64 * 1024).read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    });
+    // A launcher may leave the pipe open in a descendant. Never wait for EOF.
+    let tail = Arc::new(Mutex::new(Vec::new()));
+    if let Some(mut err) = stderr {
+        let sink = tail.clone();
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = err.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let mut bytes = sink.lock().unwrap_or_else(|e| e.into_inner());
+                bytes.extend_from_slice(&buf[..n]);
+                let excess = bytes.len().saturating_sub(64 * 1024);
+                bytes.drain(..excess);
+            }
+        });
+    }
     let (tx, rx) = channel();
     thread::spawn(move || {
         let mut frames = framing::FrameReader::new(BufReader::new(stdout), framing::MAX_FRAME);
@@ -9670,7 +9679,8 @@ fn ask_once(
     drop(stdin); // both end when their input does
     let _ = child.kill();
     let _ = child.wait();
-    let err_text = stderr_handle.join().unwrap_or_default();
+    let bytes = tail.lock().unwrap_or_else(|e| e.into_inner());
+    let err_text = String::from_utf8_lossy(&bytes);
     let gist = parse::stderr_gist(&err_text);
     match answer {
         Ok(Ok(v)) => Ok(v),

@@ -3019,7 +3019,15 @@ fn a_turn_that_bills_a_key_fails_on_the_plan() {
 #[test]
 fn acp_resume_skips_new_session_fallback_on_rate_limit_cwd_or_mcp_error() {
     let can = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#;
-    let quota = "Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: [map[reason:QUOTA_EXHAUSTED]]";
+    let mut lost = acp(Some("3f429b1e"), json!([]));
+    acp_step(&mut lost, can);
+    let (_, wrote) = acp_step(
+        &mut lost,
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"session not found: 3f429b1e for cwd /x"}}"#,
+    );
+    assert!(wrote.contains("session/new"), "{wrote}");
+    let quota =
+        "Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: [map[reason:QUOTA_EXHAUSTED]]";
     for err in [
         json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32003, "message": quota}}).to_string(),
         r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"invalid cwd: does not exist"}}"#.into(),
@@ -3029,7 +3037,10 @@ fn acp_resume_skips_new_session_fallback_on_rate_limit_cwd_or_mcp_error() {
         p.line(can);
         p.take_writes();
         let (notes, wrote) = acp_step(&mut p, &err);
-        assert!(fails(&notes) && wrote.is_empty(), "should not retry session/new: {err} -> {wrote}");
+        assert!(
+            fails(&notes) && wrote.is_empty(),
+            "should not retry session/new: {err} -> {wrote}"
+        );
         assert!(p.finish().is_err());
     }
 }
@@ -3064,10 +3075,17 @@ fn acp_permission_scoping_empty_id_and_before_tool_call() {
         "s1",
         r#"{"toolCallId":"c9","kind":"execute","title":"Run ls","rawInput":{"command":"ls"},"locations":[{"path":"/tmp/x"}]}"#,
     );
-    let Some(Note::Permission(asked)) = p.line(&ask_first).into_iter().find(|n| matches!(n, Note::Permission(_)))
+    let Some(Note::Permission(asked)) = p
+        .line(&ask_first)
+        .into_iter()
+        .find(|n| matches!(n, Note::Permission(_)))
     else {
         panic!("expected permission");
     };
+    let started = p.line(&acp_update(
+        r#"{"sessionUpdate":"tool_call","toolCallId":"c9","status":"in_progress"}"#,
+    ));
+    assert!(started.contains(&Note::Ran), "{started:?}");
     let done = p.line(&acp_update(
         r#"{"sessionUpdate":"tool_call_update","toolCallId":"c9","status":"completed"}"#,
     ));
@@ -3088,7 +3106,10 @@ fn acp_locations_dedup_terminal_status_dedup_and_mode_config_and_thinking() {
         r#"{"sessionUpdate":"tool_call_update","toolCallId":"e1","kind":"edit"}"#,
     ));
     assert_eq!(
-        with_kind.iter().filter(|n| **n == Note::Touched("/tmp/a.rs".into())).count(),
+        with_kind
+            .iter()
+            .filter(|n| **n == Note::Touched("/tmp/a.rs".into()))
+            .count(),
         1,
         "{with_kind:?}"
     );
@@ -3106,7 +3127,9 @@ fn acp_locations_dedup_terminal_status_dedup_and_mode_config_and_thinking() {
         r#"{"sessionUpdate":"current_mode_update","currentModeId":"ask"}"#,
     ));
     assert!(
-        mode_notes.iter().any(|n| matches!(n, Note::Log(l) if l.contains("ask")))
+        mode_notes
+            .iter()
+            .any(|n| matches!(n, Note::Log(l) if l.contains("ask")))
             && !mode_notes.iter().any(|n| matches!(n, Note::UnknownEvent(_))),
         "{mode_notes:?}"
     );
@@ -3114,7 +3137,9 @@ fn acp_locations_dedup_terminal_status_dedup_and_mode_config_and_thinking() {
         r#"{"sessionUpdate":"config_option_update","configOptions":[{"id":"thought_level","currentValue":"high"}]}"#,
     ));
     assert!(
-        cfg_notes.iter().any(|n| matches!(n, Note::Log(l) if l.contains("thought_level=high")))
+        cfg_notes
+            .iter()
+            .any(|n| matches!(n, Note::Log(l) if l.contains("thought_level=high")))
             && !cfg_notes.iter().any(|n| matches!(n, Note::UnknownEvent(_))),
         "{cfg_notes:?}"
     );
@@ -3156,15 +3181,7 @@ fn acp_full_path_skips_non_executable_files() {
     std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let joined = std::env::join_paths([&d1, &d2]).unwrap();
-    let prev = std::env::var_os("PATH");
-    unsafe { std::env::set_var("PATH", &joined) };
-    let servers = json!([{"name": "s", "command": "ringo-probe-bin-main"}]);
-    let (_, wrote) = acp_step(&mut acp(None, servers), ACP_INIT);
-    if let Some(p) = prev {
-        unsafe { std::env::set_var("PATH", p) };
-    }
-    let sent: Value = serde_json::from_str(&wrote).unwrap();
-    let cmd = sent["params"]["mcpServers"][0]["command"].as_str().unwrap();
-    assert_eq!(std::path::Path::new(cmd), exec.as_path());
+    let cmd = acp::full_path_in(exec.file_name().unwrap().to_str().unwrap(), ".", Some(&joined)).unwrap();
+    assert_eq!(std::path::Path::new(&cmd), exec.as_path());
     let _ = std::fs::remove_dir_all(&dir);
 }
