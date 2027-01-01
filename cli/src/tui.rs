@@ -11101,7 +11101,9 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         )
         .unwrap();
         a.run(Cmd::Agent(None), "").unwrap();
-        let rows = screen(&mut a, 180, 16).join("\n");
+        // Leave room for the absolute path so the suggested command stays on one line.
+        let width = u16::try_from(made.to_string_lossy().len() + 180).unwrap();
+        let rows = screen(&mut a, width, 16).join("\n");
         assert!(
             rows.contains("none yet. A specialist is a file of instructions")
                 && rows.contains("/agent add shop-billing"),

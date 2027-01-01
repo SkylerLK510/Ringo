@@ -246,9 +246,10 @@ pub(super) fn unreported(
     };
     let mut added = HashSet::new();
     let mut missing = false;
-    for pair in raw.split(|b| *b == 0).collect::<Vec<_>>().chunks_exact(2) {
-        let name = String::from_utf8_lossy(pair[1]).into_owned();
-        match pair[0] {
+    let mut fields = raw.split(|b| *b == 0);
+    while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
+        let name = String::from_utf8_lossy(path).into_owned();
+        match status {
             b"D" if !reported.contains(&entry(&folder.join(&name))) => missing = true,
             b"A" => {
                 added.insert(name);
