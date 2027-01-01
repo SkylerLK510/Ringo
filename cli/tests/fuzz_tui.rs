@@ -38,6 +38,7 @@ case "$*" in *no-session-persistence*) exit 0 ;; *--input-format*) ;; *) echo '2
 head -n 1 > /dev/null
 echo '{"type":"system","subtype":"init","session_id":"s-edit","apiKeySource":"none"}'
 printf 'hello\n' > made.txt
+echo '{"type":"assistant","message":{"id":"w1","content":[{"type":"tool_use","id":"tu1","name":"Write","input":{"file_path":"'"$PWD"'/made.txt","content":"hello\\n"}}]},"parent_tool_use_id":null}'
 echo '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"wrote made.txt"}],"usage":{"input_tokens":10,"output_tokens":4}},"parent_tool_use_id":null}'
 echo '{"type":"result","subtype":"success","is_error":false,"result":"wrote made.txt"}'
 "#;
@@ -342,6 +343,9 @@ fn missing_job_commands_do_not_crash() {
             "/copy",
         ] {
             send_line(terminal, all, cmd);
+            if cmd == "/undo" {
+                send_enter(terminal, all);
+            }
             assert!(alive(shell), "died on {cmd}: {}", screen(all));
         }
         let text = screen(all);
@@ -418,6 +422,7 @@ fn edit_turn_diff_and_undo_stay_consistent() {
             "prefix path must not match made.txt: {shown}"
         );
         send_line(terminal, all, "/undo");
+        send_enter(terminal, all);
         assert!(!dir.join("project/made.txt").is_file(), "{}", screen(all));
         send_line(terminal, all, "/diff 1");
         let after = screen(all);
