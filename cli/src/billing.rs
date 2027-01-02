@@ -800,13 +800,13 @@ fn has_credential_url(text: &str) -> bool {
         "amqps://",
     ];
     for word in text.split_whitespace() {
-        let trimmed = word.trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';'));
-        let lower = trimmed.to_ascii_lowercase();
-        let Some(scheme) = SCHEMES.iter().find(|s| lower.starts_with(*s)) else {
+        // wherever in the word it begins: `DATABASE_URL=postgres://…` and `url:"postgres://…"` too
+        let lower = word.to_ascii_lowercase();
+        let Some(start) = SCHEMES.iter().find_map(|s| Some(lower.find(s)? + s.len())) else {
             continue;
         };
-        let rest = &trimmed[scheme.len()..];
-        let authority = rest.split('/').next().unwrap_or(rest);
+        let end = |c: char| matches!(c, '/' | '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';');
+        let authority = word[start..].split(end).next().unwrap_or_default();
         if let Some((userinfo, host)) = authority.rsplit_once('@')
             && !host.is_empty()
             && let Some((_, pass)) = userinfo.split_once(':')
@@ -1057,6 +1057,9 @@ mod tests {
         assert!(typed_key(
             "connect to postgres://admin:s3cr3tPass@db.internal:5432/prod"
         ));
+        assert!(typed_key("DATABASE_URL=postgres://admin:s3cr3tPass@db.internal/prod"));
+        assert!(typed_key("export DB_URL=\"mongodb+srv://me:s3cr3tPass@db.internal\""));
+        assert!(!typed_key("DATABASE_URL=postgres://localhost:5432/development"));
         assert!(!typed_key("connect to postgres://db.internal:5432/prod"));
         assert!(!typed_key("Authorization: Bearer short"));
         assert!(!typed_key("AKIA is the AWS prefix"));

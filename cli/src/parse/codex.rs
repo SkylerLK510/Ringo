@@ -749,7 +749,10 @@ impl Parser {
                 // codex-cli 0.179.0 app-server, on every turn: the thread's state and the remote-control daemon's
                 | "thread/status/changed"
                 | "thread/readState/changed"
-                | "remoteControl/status/changed",
+                | "remoteControl/status/changed"
+                // codex-cli 0.180.0 app-server: MCP startup progress and watched skill file changes
+                | "mcpServer/startupStatus/updated"
+                | "skills/changed",
                 _,
             ) => {}
             (

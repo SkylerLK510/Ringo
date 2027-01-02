@@ -296,6 +296,10 @@ pub fn wrap_agent_command(
     if let Some(dir) = cmd.get_current_dir() {
         wrapped.current_dir(dir);
     }
+    // a key that the turn is billed to is set on the command itself, and comes back below
+    for name in secrets_in_env() {
+        wrapped.env_remove(name);
+    }
     for (k, v) in cmd.get_envs() {
         match v {
             Some(val) => {

@@ -7411,7 +7411,14 @@ fn in_folder_and_copy_turns_keep_a_saved_patch_for_the_gui() {
     let shown = s.diff(folder).unwrap();
     assert!(shown.contains("made.txt"), "{shown}");
     assert!(s.diff_summary(folder).unwrap().contains("made.txt"));
-    s.undo().unwrap();
+    // The fixture reports made.txt but also writes b.txt and c.bin.
+    assert!(s.undo().unwrap().contains("/undo all"));
+    let partial: serde_json::Value = serde_json::from_slice(&fs::read(folder_dir.join("turn.json")).unwrap()).unwrap();
+    assert_eq!(partial["undone"], false);
+    assert!(!r.join("made.txt").exists());
+    assert!(r.join("b.txt").exists() && r.join("c.bin").exists());
+    s.undo_all().unwrap();
+    assert!(!r.join("b.txt").exists() && !r.join("c.bin").exists());
     let after_undo: serde_json::Value =
         serde_json::from_slice(&fs::read(folder_dir.join("turn.json")).unwrap()).unwrap();
     assert_eq!(after_undo["undone"], true);

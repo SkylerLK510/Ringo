@@ -114,8 +114,10 @@ pub fn compatibility(agent: Agent, installed: Option<&str>) -> Compatibility {
     // Exact versions exercised in docs/reference/SHELL.md and the pinned containment workflow. Versions
     // between these points may work, but the project has no test evidence for all of them.
     let tested_versions: &[_] = match agent.name() {
-        "claude" => &["2.1.290", "2.1.316", "2.1.322", "2.1.353"],
-        "codex" => &["0.165.0", "0.166.0", "0.167.0", "0.169.0", "0.170.0", "0.179.0"],
+        "claude" => &["2.1.290", "2.1.316", "2.1.322", "2.1.353", "2.1.358"],
+        "codex" => &[
+            "0.165.0", "0.166.0", "0.167.0", "0.169.0", "0.170.0", "0.179.0", "0.180.0",
+        ],
         "agy" => &["1.4.12", "1.5.5", "1.5.8"],
         _ => &[],
     };
@@ -524,6 +526,10 @@ fn shell(command: &str) -> Command {
     let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
     cmd.args([if cfg!(windows) { "/C" } else { "-c" }, command]);
     ringo_cli::scrub_env(&mut cmd);
+    // the owner's own update may need it to sign in to the registry their `.npmrc` names
+    if let Some(token) = std::env::var_os("NODE_AUTH_TOKEN") {
+        cmd.env("NODE_AUTH_TOKEN", token);
+    }
     cmd
 }
 

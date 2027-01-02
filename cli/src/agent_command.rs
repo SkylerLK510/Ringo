@@ -1803,6 +1803,12 @@ impl Session {
             }
         }
         agent_env(&mut cmd);
+        // the owner's leave for a model server on another computer is for Ringo's own worker, which is who asks for it
+        if spec.adapter == Adapter::Local
+            && let Some(allowed) = std::env::var_os("RINGO_LOCAL_ALLOW_REMOTE")
+        {
+            cmd.env("RINGO_LOCAL_ALLOW_REMOTE", allowed);
+        }
         spec.use_account(&mut cmd);
         // for the servers alone, and named in their entries: but the agent's own commands can read them too. An ACP agent
         // is sent them in the protocol, so it needs none of them itself.

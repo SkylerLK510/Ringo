@@ -30,6 +30,15 @@ path = os.environ['COUNTER']
 n = int(open(path).read() or 0) + 1 if os.path.exists(path) else 1
 open(path, 'w').write(str(n))
 time.sleep(60 if os.environ.get('HANG_FIRST') and n == 1 else float(os.environ.get('DELAY', '0')))
+# Keep the main call alive until the monitor finishes its probe, even on slow runners.
+if os.environ.get('WAIT_FOR_INCIDENT'):
+    import json, pathlib
+    incident = pathlib.Path(os.environ['WAIT_FOR_INCIDENT'])
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        if incident.exists() and json.loads(incident.read_text(encoding='utf-8')).get('recommendation'):
+            break
+        time.sleep(0.05)
 sys.stdout.write(os.environ['REPLY'])
 '''
 
@@ -56,7 +65,8 @@ class SoftLimitTest(unittest.TestCase):
     def test_a_call_past_its_soft_limit_is_not_killed_and_is_probed_once(self):
         trace = self.root / 't'
         run = harness.Run(trace)
-        text, _ = self.review(run, 0.3, 20, DELAY='1.2')
+        text, _ = self.review(run, 0.3, 20, DELAY='1.2',
+                              WAIT_FOR_INCIDENT=str(trace / 'incidents' / 'review.1.json'))
         self.assertIn('Bug one', text)
         rows = self.rows(trace)
         self.assertEqual([(r['step'], r['status']) for r in rows if r['status'] != 'started'],

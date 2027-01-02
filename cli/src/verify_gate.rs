@@ -379,6 +379,11 @@ fn is_sensitive_env_key(key: &str) -> bool {
         || upper == "AWS_SECRET_ACCESS_KEY"
 }
 
+/// A text without terminal escape sequences and control characters other than newlines and tabs.
+pub fn strip_ansi_and_controls(s: &str) -> String {
+    plain(s)
+}
+
 /// The last `max` characters of `text`, cut at a line start when one is near.
 fn tail_chars(text: &str, max: usize) -> String {
     let count = text.chars().count();

@@ -2560,11 +2560,13 @@ fn events_every_current_vendor_turn_sends_are_not_unknown() {
             "{line}"
         );
     }
-    // codex-cli 0.179.0 app-server notifications seen on a live turn
+    // codex-cli 0.179.0 and 0.180.0 app-server notifications seen on a live turn
     let mut codex = Parser::new(Style::Codex);
     for line in [
         r#"{"method":"thread/status/changed","params":{"threadId":"t1","status":{"type":"active"}}}"#,
         r#"{"method":"remoteControl/status/changed","params":{"status":"disabled"}}"#,
+        r#"{"method":"mcpServer/startupStatus/updated","params":{"name":"demo","status":"ready"}}"#,
+        r#"{"method":"skills/changed","params":{}}"#,
     ] {
         assert!(
             !codex.line(line).iter().any(|n| matches!(n, Note::UnknownEvent(_))),
@@ -3671,4 +3673,144 @@ fn claude_powershell_is_tracked_like_bash() {
             .any(|n| matches!(n, Note::Step(s) if s.starts_with("$ Get-ChildItem"))),
         "{notes:?}"
     );
+}
+
+#[test]
+fn main_acp_permission_scoping_empty_id_and_before_tool_call() {
+    let mut p = acp(None, json!([]));
+    p.line(ACP_INIT);
+    p.take_writes();
+    let req = |id: &str, sid: &str, tc: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":"{id}","method":"session/request_permission","params":{{"sessionId":"{sid}","toolCall":{tc},"options":[{{"optionId":"y","kind":"allow_once"}}]}}}}"#
+        )
+    };
+    let (notes, wrote) = acp_step(&mut p, &req("q0", "s1", r#"{"toolCallId":"c1"}"#));
+    assert!(
+        !notes.iter().any(|n| matches!(n, Note::Permission(_))) && wrote.contains(r#""outcome":"cancelled""#),
+        "{notes:?} {wrote}"
+    );
+
+    p.line(ACP_SESSION);
+    p.take_writes();
+    let (notes, wrote) = acp_step(&mut p, &req("q1", "other", r#"{"toolCallId":"c1"}"#));
+    assert!(
+        !notes.iter().any(|n| matches!(n, Note::Permission(_))) && wrote.contains(r#""outcome":"cancelled""#),
+        "{notes:?} {wrote}"
+    );
+
+    // Permission arriving before tool_call persists merged fields and withdraws on early completion.
+    let ask_first = req(
+        "q3",
+        "s1",
+        r#"{"toolCallId":"c9","kind":"execute","title":"Run ls","rawInput":{"command":"ls"},"locations":[{"path":"/tmp/x"}]}"#,
+    );
+    let Some(Note::Permission(asked)) = p
+        .line(&ask_first)
+        .into_iter()
+        .find(|n| matches!(n, Note::Permission(_)))
+    else {
+        panic!("expected permission");
+    };
+    let started = p.line(&acp_update(
+        r#"{"sessionUpdate":"tool_call","toolCallId":"c9","status":"in_progress"}"#,
+    ));
+    assert!(started.contains(&Note::Ran), "{started:?}");
+    let done = p.line(&acp_update(
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"c9","status":"completed"}"#,
+    ));
+    assert!(done.contains(&Note::Withdraw(asked.id.clone())), "{done:?}");
+    assert!(done.contains(&Note::Step("Run ls".into())), "{done:?}");
+}
+
+#[test]
+fn main_acp_locations_dedup_terminal_status_dedup_and_mode_config_and_thinking() {
+    let mut p = acp(None, json!([]));
+    p.line(ACP_INIT);
+    p.line(ACP_SESSION);
+
+    p.line(&acp_update(
+        r#"{"sessionUpdate":"tool_call","toolCallId":"e1","title":"Patch","locations":[{"path":"/tmp/a.rs"}]}"#,
+    ));
+    let with_kind = p.line(&acp_update(
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"e1","kind":"edit"}"#,
+    ));
+    assert_eq!(
+        with_kind
+            .iter()
+            .filter(|n| **n == Note::Touched("/tmp/a.rs".into()))
+            .count(),
+        1,
+        "{with_kind:?}"
+    );
+    let done1 = p.line(&acp_update(
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"e1","locations":[{"path":"/tmp/a.rs"}],"status":"completed"}"#,
+    ));
+    assert_eq!(done1.iter().filter(|n| matches!(n, Note::Touched(_))).count(), 0);
+    assert_eq!(done1.iter().filter(|n| matches!(n, Note::Step(_))).count(), 1);
+    let done2 = p.line(&acp_update(
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"e1","status":"completed"}"#,
+    ));
+    assert!(done2.is_empty(), "duplicate terminal status must be ignored: {done2:?}");
+
+    let mode_notes = p.line(&acp_update(
+        r#"{"sessionUpdate":"current_mode_update","currentModeId":"ask"}"#,
+    ));
+    assert!(
+        mode_notes
+            .iter()
+            .any(|n| matches!(n, Note::Log(l) if l.contains("ask")))
+            && !mode_notes.iter().any(|n| matches!(n, Note::UnknownEvent(_))),
+        "{mode_notes:?}"
+    );
+    let cfg_notes = p.line(&acp_update(
+        r#"{"sessionUpdate":"config_option_update","configOptions":[{"id":"thought_level","currentValue":"high"}]}"#,
+    ));
+    assert!(
+        cfg_notes
+            .iter()
+            .any(|n| matches!(n, Note::Log(l) if l.contains("thought_level=high")))
+            && !cfg_notes.iter().any(|n| matches!(n, Note::UnknownEvent(_))),
+        "{cfg_notes:?}"
+    );
+
+    p.line_at(
+        &acp_update(r#"{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"**Checking**"}}"#),
+        at(0),
+    );
+    let on_tool = p.line_at(
+        &acp_update(r#"{"sessionUpdate":"tool_call","toolCallId":"t2","kind":"read","title":"Read b.rs"}"#),
+        at(3),
+    );
+    assert!(on_tool.iter().any(|n| matches!(n, Note::Thought(_))), "{on_tool:?}");
+
+    p.line_at(&acp_says("done"), at(4));
+    p.line_at(
+        &acp_update(r#"{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"**Wrapping up**"}}"#),
+        at(5),
+    );
+    let on_end = p.line_at(ACP_END, at(6));
+    assert!(on_end.iter().any(|n| matches!(n, Note::Thought(_))), "{on_end:?}");
+    assert_eq!(p.finish(), Ok(()));
+}
+
+#[test]
+fn main_acp_full_path_skips_non_executable_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("ringo-acp-exec-main-{}", crate::task::request_id()));
+    let d1 = dir.join("d1");
+    let d2 = dir.join("d2");
+    std::fs::create_dir_all(&d1).unwrap();
+    std::fs::create_dir_all(&d2).unwrap();
+    let non_exec = d1.join("ringo-probe-bin-main");
+    let exec = d2.join("ringo-probe-bin-main");
+    std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+    std::fs::write(&exec, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let joined = std::env::join_paths([&d1, &d2]).unwrap();
+    let cmd = acp::full_path_in(exec.file_name().unwrap().to_str().unwrap(), ".", Some(&joined)).unwrap();
+    assert_eq!(std::path::Path::new(&cmd), exec.as_path());
+    let _ = std::fs::remove_dir_all(&dir);
 }
