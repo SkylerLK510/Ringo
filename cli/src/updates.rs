@@ -523,6 +523,7 @@ pub fn agent_statuses(agents: &[Agent], state: &Path, force: bool) -> Vec<AgentU
 fn shell(command: &str) -> Command {
     let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
     cmd.args([if cfg!(windows) { "/C" } else { "-c" }, command]);
+    ringo_cli::agent_env(&mut cmd);
     cmd
 }
 

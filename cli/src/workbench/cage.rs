@@ -259,6 +259,65 @@ pub fn wrap(_: &Path, _: &Path, _: &Access) -> Vec<String> {
     Vec::new() // `available` says that there is none
 }
 
+/// Whether third-party provider CLI processes (`claude`, `codex`, `grok`, `agy`) should be launched inside an
+/// OS-enforced sandbox. Enabled by default whenever a sandbox is available unless `RINGO_UNSANDBOXED_AGENTS=1`.
+pub fn agent_sandbox_enabled() -> bool {
+    available() && std::env::var_os("RINGO_UNSANDBOXED_AGENTS").is_none()
+}
+
+/// Wraps a third-party provider `Command` inside a kernel-enforced sandbox (`sandbox-exec` on macOS, `bwrap` on Linux)
+/// so even a compromised upstream CLI binary cannot install persistence, read unrelated secrets/browsers/other
+/// providers' credentials, hijack apps via AppleEvents, sniff the clipboard, or escape via container/tmux sockets.
+#[cfg(unix)]
+pub fn wrap_agent_command(
+    cmd: std::process::Command,
+    root: &Path,
+    private: &Path,
+    access: &Access,
+    provider_rw: &[PathBuf],
+) -> std::process::Command {
+    let mut wrapped = match cfg!(target_os = "macos") {
+        true => {
+            let mut c = std::process::Command::new(PROGRAM);
+            c.args(["-p", &mac::agent_profile(root, private, access, provider_rw)]);
+            c
+        }
+        false => {
+            let args = linux::agent_arguments(root, private, access, provider_rw);
+            let mut c = std::process::Command::new(&args[0]);
+            c.args(&args[1..]);
+            c
+        }
+    };
+    wrapped.arg(cmd.get_program());
+    wrapped.args(cmd.get_args());
+    if let Some(dir) = cmd.get_current_dir() {
+        wrapped.current_dir(dir);
+    }
+    for (k, v) in cmd.get_envs() {
+        match v {
+            Some(val) => {
+                wrapped.env(k, val);
+            }
+            None => {
+                wrapped.env_remove(k);
+            }
+        }
+    }
+    wrapped
+}
+
+#[cfg(not(unix))]
+pub fn wrap_agent_command(
+    cmd: std::process::Command,
+    _: &Path,
+    _: &Path,
+    _: &Access,
+    _: &[PathBuf],
+) -> std::process::Command {
+    cmd
+}
+
 /// Names in git's own folder that say what to run: a hook, or a program that its settings name, runs with the owner's
 /// rights the next time anyone uses git.
 const GIT_RUNS: [&str; 6] = [
@@ -712,5 +771,44 @@ mod tests {
                 "missing Darwin user cache dir {user_cache:?} in {temps:?}"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn agent_profile_blocks_persistence_appleevents_clipboard_and_cross_provider_creds() {
+        let home = super::super::sight::home().unwrap_or_else(|| PathBuf::from("/tmp"));
+        let root = home.join("demo-project");
+        let priv_dir = home.join(".ringo/sessions/job-1");
+        let claude_dir = home.join(".claude");
+        let profile = mac::agent_profile(&root, &priv_dir, &Access::default(), std::slice::from_ref(&claude_dir));
+        assert!(profile.contains("(deny file-write*)"));
+        assert!(profile.contains("(deny job-creation)"));
+        assert!(profile.contains("(deny appleevent-send)"));
+        assert!(profile.contains("(deny lsopen)"));
+        assert!(profile.contains("com.apple.pasteboard.1"));
+        assert!(profile.contains("Library/LaunchAgents"));
+        assert!(profile.contains(".zshrc"));
+        assert!(profile.contains("Library/Application Support/Google/Chrome"));
+        assert!(profile.contains("Library/Application Support/1Password"));
+        assert!(profile.contains(&claude_dir.to_string_lossy().into_owned()));
+
+        let mut orig = std::process::Command::new("claude");
+        orig.args(["-p", "hello"])
+            .current_dir(&root)
+            .env("KEEP_ME", "1")
+            .env_remove("DROP_ME");
+        let wrapped = wrap_agent_command(
+            orig,
+            &root,
+            &priv_dir,
+            &Access::default(),
+            std::slice::from_ref(&claude_dir),
+        );
+        assert_eq!(wrapped.get_program(), PROGRAM);
+        let args: Vec<_> = wrapped.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[0], "-p");
+        assert_eq!(args[2], "claude");
+        assert_eq!(&args[3..], ["-p", "hello"]);
+        assert_eq!(wrapped.get_current_dir(), Some(root.as_path()));
     }
 }

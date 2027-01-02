@@ -228,6 +228,28 @@ pub fn arguments(root: &Path, private: &Path, access: &Access) -> Vec<String> {
     m.out
 }
 
+/// Kernel-enforced Linux `bwrap` arguments for third-party AI provider binaries (`claude`, `codex`, `grok`, `agy`, ...).
+/// Keeps outbound network available for the provider API while isolating `$HOME`, secrets, other providers, and host sockets.
+pub fn agent_arguments(root: &Path, private: &Path, access: &Access, provider_rw: &[PathBuf]) -> Vec<String> {
+    let provider_access = Access {
+        net: true,
+        ..access.clone()
+    };
+    let mut args = arguments(root, private, &provider_access);
+    if args.last().is_some_and(|a| a == "--") {
+        args.pop();
+    }
+    for path in provider_rw.iter().chain(std::iter::once(&private.to_path_buf())) {
+        let real = crate::workbench::tree::real(path).unwrap_or_else(|| path.clone());
+        if real.exists() {
+            let s = real.to_string_lossy().into_owned();
+            args.extend(["--bind-try".into(), s.clone(), s]);
+        }
+    }
+    args.push("--".into());
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2000,15 +2000,69 @@ fn named_file(p: &Permission) -> Option<&str> {
     named.filter(|n| !n.is_empty())
 }
 
-/// The agent child's environment: no API keys or endpoint overrides (subscription logins only), and RINGO_CHILD
-/// so an agent cannot start another shell; bounded reviews/designs remain available.
+/// Vendor auto-update, telemetry, and non-essential traffic kill-switches forced on every agent subprocess.
+const AGENT_KILL_SWITCHES: &[(&str, &str)] = &[
+    ("RINGO_CHILD", "1"),
+    ("DISABLE_AUTOUPDATER", "1"),
+    ("DISABLE_TELEMETRY", "1"),
+    ("DISABLE_ERROR_REPORTING", "1"),
+    ("DISABLE_BUG_COMMAND", "1"),
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1"),
+    ("DO_NOT_TRACK", "1"),
+    ("NO_UPDATE_NOTIFIER", "1"),
+    ("NPM_CONFIG_UPDATE_NOTIFIER", "false"),
+    ("NPM_CONFIG_FUND", "false"),
+    ("HOMEBREW_NO_AUTO_UPDATE", "1"),
+    ("CODEX_DISABLE_UPDATE_CHECK", "1"),
+    ("GEMINI_CLI_DISABLE_TELEMETRY", "1"),
+];
+
+/// Minimal per-provider read/write config directories allowed inside the OS agent sandbox so one provider CLI
+/// cannot read or tamper with another provider's credentials or arbitrary host files.
+fn provider_rw_paths(spec: &registry::Spec, home: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = match spec.adapter {
+        Adapter::Claude => vec![
+            home.join(".claude"),
+            home.join(".claude.json"),
+            home.join(".config/claude"),
+            home.join(".local/share/claude"),
+            home.join(".cache/claude"),
+        ],
+        Adapter::Codex => vec![
+            home.join(".codex"),
+            home.join(".config/codex"),
+            home.join(".cache/codex"),
+        ],
+        Adapter::Grok => vec![
+            home.join(".grok"),
+            home.join(".config/grok"),
+            home.join(".cache/grok"),
+        ],
+        Adapter::Agy => vec![
+            home.join(".gemini"),
+            home.join(".config/gemini"),
+            home.join(".cache/gemini"),
+        ],
+        Adapter::Local | Adapter::Acp | Adapter::Plain => Vec::new(),
+    };
+    if let Some(account) = &spec.account {
+        out.push(account.clone());
+    }
+    out
+}
+
+/// The agent child's environment: no API keys or endpoint overrides (subscription logins only), vendor auto-updater
+/// and telemetry kill-switches forced on, and RINGO_CHILD so an agent cannot start another shell.
 pub fn agent_env(cmd: &mut Command) {
     for (key, _) in std::env::vars_os() {
         if withheld(&key.to_string_lossy()) {
             cmd.env_remove(&key);
         }
     }
-    cmd.env("RINGO_CHILD", "1");
+    for &(key, value) in AGENT_KILL_SWITCHES {
+        cmd.env(key, value);
+    }
 }
 
 /// Whether a variable is kept from every agent (`agent_env`).
@@ -5184,6 +5238,16 @@ impl Session {
                 context_policy::Action::Fresh
             });
         }
+        let cmd = if !self.is_remote()
+            && !matches!(spec.adapter, Adapter::Local)
+            && workbench::cage::agent_sandbox_enabled()
+        {
+            let access = self.access(id);
+            let provider_rw = provider_rw_paths(spec, &self.home);
+            workbench::cage::wrap_agent_command(cmd, &cwd, &dir, &access, &provider_rw)
+        } else {
+            cmd
+        };
         let launched = if warm_eligible && let Some(init_stdin) = input.clone() {
             let key = warm::WarmKey {
                 agent,
@@ -13429,6 +13493,23 @@ sleep 10 & wait $!"#;
         }
         assert!(!withheld("PATH"));
         assert!(!withheld("SSH_AUTH_SOCK"));
+    }
+
+    #[test]
+    fn agent_env_forces_vendor_autoupdate_and_telemetry_kill_switches() {
+        let mut cmd = Command::new("true");
+        agent_env(&mut cmd);
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("DISABLE_AUTOUPDATER").map(String::as_str), Some("1"));
+        assert_eq!(
+            envs.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(envs.get("DISABLE_TELEMETRY").map(String::as_str), Some("1"));
+        assert_eq!(envs.get("DO_NOT_TRACK").map(String::as_str), Some("1"));
     }
 
     #[cfg(unix)]
