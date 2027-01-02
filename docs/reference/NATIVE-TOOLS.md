@@ -398,7 +398,7 @@ the value into a hidden box, or name where it is: `op://vault/item/field` (1Pass
   | --- | --- |
   | Claude | Only commands the owner allowed for the session (`Bash(...)` rules); its own Bash asks for the others |
   | Codex | Never: the server is outside Codex's sandbox, so Codex uses its own shell |
-  | `@ollama` | As its `run_command`: auto mode with `RINGO_LOCAL_COMMANDS=1` |
+  | `@ollama` | As its [`run_command`](LOCAL-WORKER.md): asked for, or auto mode with `RINGO_LOCAL_COMMANDS=1` |
 
 - With `additive`, Claude's `Grep` and `Glob` are taken away, and `Edit` and `Write` in a turn that edits.
 - Mounting the server takes Claude's read turns out of `--safe-mode`, as any MCP server does.

@@ -159,11 +159,12 @@ certification, two-call ceiling or worktree isolation applies.
   - Ask and auto mode add `write_file`, which edits the **owner's folder** as any agent's turn there does (with
     `/undo` where Ringo can take one). Paths are confined to the folder: no absolute paths, no `..`, no symlink
     that leads out.
-  - `run_command` exists only in **auto** mode with `RINGO_LOCAL_COMMANDS=1`. It runs `/bin/sh -c` in the folder
+  - `run_command` exists in **ask** and **auto** mode, and each command waits for you, unless you turned commands on
+    for good with `RINGO_LOCAL_COMMANDS=1`: then auto mode runs them unasked. It runs `/bin/sh -c` in the folder
     with **no OS sandbox**, and its process group is killed after `RINGO_LOCAL_COMMAND_TIMEOUT_S` seconds (default
-    120). The worker cannot ask the owner. So in ask mode it runs no command, and in auto mode it refuses any
-    command an always-ask rule names (Ringo's own, such as `sudo` or a force push, and the owner's
-    `permissions.json` ones).
+    120). A command an always-ask rule names (Ringo's own, such as `sudo` or a force push, and the owner's
+    `permissions.json` ones) always waits for you. Where nobody can be asked, such as in an unattended run, ask mode
+    runs no command and auto mode refuses the ones on that list.
   - With `RINGO_NATIVE_TOOLS=1` these tools make way for one, `do`, which the model calls in plain text
     (see [native tools](NATIVE-TOOLS.md)). The same modes and refusals hold.
 - **What it keeps.** These live in the session folder (`~/.local/share/ringo/shell/<session>/`, private to the

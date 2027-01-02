@@ -2594,6 +2594,7 @@ impl App {
                             }
                         }
                     }
+                    Said::Printed(_) => {}
                     Said::Line(text) => {
                         for line in clean(&text).lines() {
                             self.out.push(Out::text(&format!("  {line}")));
@@ -4489,6 +4490,8 @@ impl App {
     fn models_of(&self, agent: Agent) -> Vec<(String, String)> {
         let mut models: Vec<(String, String)> = match agent.spec().adapter {
             ringo_cli::Adapter::Claude => CLAUDE_MODELS.iter().map(|m| (m.to_string(), String::new())).collect(),
+            // only Codex's list is read here
+            adapter if adapter != ringo_cli::Adapter::Codex => Vec::new(),
             _ => self
                 .offered
                 .iter()
@@ -4520,7 +4523,7 @@ impl App {
     /// The agent a model named alone is for (`/model opus`): the one it belongs to by its name, the agent the owner
     /// talks to before any other; `default`, or a name Ringo cannot place, is for the agent the owner talks to.
     fn model_owner(&self, model: &str) -> Result<Agent, String> {
-        use ringo_cli::Adapter::{Claude, Codex};
+        use ringo_cli::Adapter::{Agy, Claude, Codex};
         let takers: Vec<Agent> = self
             .agents
             .iter()
@@ -4537,13 +4540,14 @@ impl App {
             m if self.offered.iter().any(|o| o.name == m) || m.starts_with("gpt") || m.starts_with("codex") => {
                 Some(Codex)
             }
+            m if m.starts_with("gemini") => Some(Agy),
             _ => None,
         };
         match (kind, &takers[..]) {
             (_, []) => Err("no agent set up here takes a model from Ringo".into()),
             (Some(adapter), _) => first(adapter).ok_or(format!(
                 "{model} is a model for {}, which is not set up here; /setup adds it",
-                if adapter == Claude { "claude" } else { "codex" }
+                adapter.protocol().id()
             )),
             (None, _) if takers.contains(&self.main) => Ok(self.main),
             (None, [only]) => Ok(*only),
@@ -5359,6 +5363,12 @@ impl App {
                         ),
                         (None, ringo_cli::Adapter::Codex) => {
                             ("its own default".into(), "takes a model your plan offers")
+                        }
+                        (None, ringo_cli::Adapter::Agy) => {
+                            ("its own default".into(), "takes a model `agy models` lists")
+                        }
+                        (None, ringo_cli::Adapter::Acp | ringo_cli::Adapter::Grok) => {
+                            ("its own default".into(), "takes a model by the name it has there")
                         }
                         (None, _) => ("its own".into(), "it takes no model from Ringo"),
                     };
@@ -8347,7 +8357,7 @@ impl App {
             "use a secret once".to_string()
         } else {
             match p.tool.as_str() {
-                "Bash" => "run a command".to_string(),
+                "Bash" | "PowerShell" => "run a command".to_string(),
                 "WebFetch" => "open a web page".into(),
                 "WebSearch" => "search the web".into(),
                 "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => "change a file".into(),
@@ -8779,6 +8789,7 @@ pub fn run(start: Start) -> ExitCode {
         Ok(mut s) => {
             // this binary (native pipelines unless a release says otherwise), as its own version keeps it
             s.pipeline = Some(vec![crate::updates::own_binary(&exe).into()]);
+            s.hold_agents_to_the_mode();
             s
         }
         Err(e) => {
@@ -11206,7 +11217,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
             pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
         };
         // one agent takes a model: its models at once, the one it runs on marked
-        let mut a = app(&["claude", "agy", "grok"]);
+        let mut a = app(&["claude", "ollama"]);
         let claude = Agent::from_name("claude").unwrap();
         assert_eq!(
             listed_for(&mut a, "/model "),
@@ -11288,18 +11299,20 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         );
 
         // two agents take one: whose first, then which; a model's first letters find it under either
-        let mut a = app(&["codex", "claude", "grok"]);
+        let mut a = app(&["codex", "claude", "ollama"]);
         let codex = Agent::from_name("codex").unwrap();
         a.offered = vec![
             ringo_cli::Model {
                 name: "gpt-big".into(),
                 what: "the large one".into(),
                 default: true,
+                efforts: Vec::new(),
             },
             ringo_cli::Model {
                 name: "gpt-small".into(),
                 what: "the quick one".into(),
                 default: false,
+                efforts: Vec::new(),
             },
         ];
         assert_eq!(
@@ -11331,7 +11344,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         );
         assert_eq!(listed_for(&mut a, "/model o"), own(&[("opus", "claude")]));
         assert!(
-            listed_for(&mut a, "/model grok ").is_empty() && listed_for(&mut a, "/model codex gpt-big x").is_empty()
+            listed_for(&mut a, "/model ollama ").is_empty() && listed_for(&mut a, "/model codex gpt-big x").is_empty()
         );
         a.main = codex;
         assert_eq!(
@@ -11343,7 +11356,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
             (Ok(claude), Ok(codex), Ok(codex)),
             "a model goes to the agent it belongs to, whoever the owner talks to; default to the one they talk to"
         );
-        a.main = Agent::from_name("grok").unwrap();
+        a.main = Agent::from_name("ollama").unwrap();
         assert!(
             a.model_owner("some-new-model")
                 .unwrap_err()
@@ -11362,7 +11375,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         assert!(a.bg.listing_said(), "the read under way is the one shown");
         a.bg.clear_listing();
         a.s.programs.remove(&codex);
-        a.main = Agent::from_name("grok").unwrap();
+        a.main = Agent::from_name("ollama").unwrap();
         // the list is read for Codex once, unseen, when /model is being typed (here no codex is installed to ask)
         listed_for(&mut a, "/mode");
         a.want_models();
@@ -11465,7 +11478,12 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
             "remembered for the next start"
         );
         // an agent that takes none, one not set up, a name that is not one, and a model that is not one word
-        assert!(set(&mut a, "agy", "x").unwrap_err().contains("chooses its own model"));
+        assert!(set(&mut a, "agy", "gemini-helium-high").is_ok());
+        assert_eq!(
+            a.model_owner("gemini-helium-low"),
+            Agent::from_name("agy").ok_or(String::new())
+        );
+        assert!(set(&mut a, "agy", "default").is_ok());
         assert!(set(&mut a, "codex", "x").unwrap_err().contains("not set up here"));
         assert!(
             set(&mut a, "nobody", "x")
@@ -11487,7 +11505,7 @@ printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\
         );
         assert!(
             rows.iter()
-                .any(|r| r.trim() == "agy     its own  · it takes no model from Ringo"),
+                .any(|r| r.trim() == "agy     its own default  · takes a model `agy models` lists"),
             "{rows:#?}"
         );
         assert!(

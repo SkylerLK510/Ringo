@@ -30,8 +30,8 @@ fn read(path: &Path) -> Result<(Vec<u8>, &'static str, &'static str), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // A mistakenly attached pipe must not freeze the shell before we can check its type.
-        options.custom_flags(libc::O_NONBLOCK);
+        // A mistakenly attached pipe must not freeze the shell, and symlinks are never followed.
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
     decode(options.open(path).map_err(|e| format!("{}: {e}", path.display()))?)
 }
@@ -192,14 +192,24 @@ on error problem
 end try
 end run"#;
     let result = (|| {
-        let mut child = Command::new("osascript")
-            .args(["-e", script])
+        {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            opts.open(&temporary).map_err(|e| e.to_string())?;
+        }
+        let mut cmd = Command::new("/usr/bin/osascript");
+        cmd.args(["-e", script])
             .arg(&temporary)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| e.to_string())?;
+            .stderr(Stdio::null());
+        crate::agent_env(&mut cmd);
+        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
         let start = Instant::now();
         loop {
             if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
@@ -365,7 +375,18 @@ fn attach_bytes(bytes: &[u8], session: &Path) -> Result<String, String> {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    fs::write(&temporary, bytes).map_err(|e| e.to_string())?;
+    {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(&temporary).map_err(|e| e.to_string())?;
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+    }
     let result = attach(&temporary, session);
     let _ = fs::remove_file(&temporary);
     result
@@ -555,6 +576,21 @@ mod tests {
         let junk = standin(&dir, "junk-paste", "printf 'not a picture'");
         let err = clipboard_from_tools(&session, vec![junk]).unwrap_err();
         assert!(err.contains("PNG") || err.contains("image"), "{err}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attach_rejects_symlinked_image() {
+        let dir = std::env::temp_dir().join(format!("ringo-img-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let session = dir.join("session");
+        fs::create_dir_all(&session).unwrap();
+        let real = dir.join("real.png");
+        let link = dir.join("link.png");
+        fs::write(&real, STANDARD.decode(PNG).unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(attach(&link, &session).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

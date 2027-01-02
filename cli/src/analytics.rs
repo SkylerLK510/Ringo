@@ -19,7 +19,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Metadata-only analytics event stream stored alongside `usage.jsonl` in Ringo's state root.
-pub const ANALYTICS_FILE: &str = "analytics.jsonl";
+pub const ANALYTICS_FILE: &str = "gui-events.jsonl";
 /// Five-hour rolling quota block duration (matches Anthropic/OpenAI plan windows).
 pub const BILLING_BLOCK_SECS: u64 = 5 * 3600;
 
@@ -75,114 +75,81 @@ impl ModelPricing {
     }
 }
 
-/// Pinned API pricing lookup for common coding models (USD / 1M tokens).
-/// Returns `None` for unrecognized models so callers can surface `missing_pricing_models` honestly.
+/// The makers' list prices in USD per million tokens: input, cache read, cache write, output. Read on 2026-12-31 from
+/// platform.claude.com/docs/en/about-claude/pricing, developers.openai.com/api/docs/pricing and
+/// aistudio.google.com/docs/pricing. The write price is the one of the shortest cache; where a maker lists none, it is
+/// the input price. A prompt long enough for a dearer rate is counted at the usual one: the ledger does not say how
+/// long each prompt was.
+const PRICES: [(&str, [f64; 4]); 46] = [
+    ("claude-fable-5-2", [8.0, 0.20, 10.0, 40.0]),
+    ("claude-fable-5-1", [10.0, 0.25, 12.5, 50.0]),
+    ("claude-fable-5", [10.0, 1.0, 12.5, 50.0]),
+    ("claude-opus-5-6", [4.0, 0.20, 5.0, 20.0]),
+    ("claude-opus-5-5", [4.0, 0.20, 5.0, 20.0]),
+    ("claude-opus-5", [5.0, 0.50, 6.25, 25.0]),
+    ("claude-opus-4-8", [5.0, 0.50, 6.25, 25.0]),
+    ("claude-opus-4-7", [5.0, 0.50, 6.25, 25.0]),
+    ("claude-opus-4-6", [5.0, 0.50, 6.25, 25.0]),
+    ("claude-opus-4-5", [5.0, 0.50, 6.25, 25.0]),
+    ("claude-opus-4-1", [15.0, 1.50, 18.75, 75.0]),
+    ("claude-opus-4", [15.0, 1.50, 18.75, 75.0]),
+    ("claude-sonnet-5-6", [2.0, 0.10, 2.5, 10.0]),
+    ("claude-sonnet-5-5", [2.0, 0.10, 2.5, 10.0]),
+    ("claude-sonnet-5", [2.0, 0.20, 2.5, 10.0]),
+    ("claude-sonnet-4-6", [3.0, 0.30, 3.75, 15.0]),
+    ("claude-sonnet-4-5", [3.0, 0.30, 3.75, 15.0]),
+    ("claude-sonnet-4", [3.0, 0.30, 3.75, 15.0]),
+    ("claude-haiku-5-5", [0.10, 0.01, 0.125, 0.50]),
+    ("claude-haiku-4-5", [1.0, 0.10, 1.25, 5.0]),
+    ("gpt-6.3-astra", [8.0, 0.40, 10.0, 40.0]),
+    ("gpt-6.2-astra", [8.0, 0.40, 10.0, 40.0]),
+    ("gpt-6-astra", [10.0, 1.0, 12.5, 50.0]),
+    ("gpt-6.2-sol", [2.0, 0.10, 2.5, 10.0]),
+    ("gpt-6.1-sol", [2.0, 0.10, 2.5, 10.0]),
+    ("gpt-6-sol", [2.0, 0.20, 2.5, 10.0]),
+    ("gpt-6.1-terra", [1.0, 0.05, 1.25, 5.0]),
+    ("gpt-6-luna", [0.10, 0.01, 0.125, 0.50]),
+    ("gpt-5.6-sol", [5.0, 0.50, 6.25, 30.0]),
+    ("gpt-5.6-terra", [2.0, 0.20, 2.5, 12.0]),
+    ("gpt-5.6-luna", [0.20, 0.02, 0.25, 1.20]),
+    ("gpt-5.5", [5.0, 0.50, 5.0, 30.0]),
+    ("gpt-5.4", [2.5, 0.25, 2.5, 15.0]),
+    ("gpt-5.4-mini", [0.75, 0.075, 0.75, 4.50]),
+    ("gpt-5.4-nano", [0.20, 0.02, 0.20, 1.25]),
+    ("gpt-5.2", [1.75, 0.175, 1.75, 14.0]),
+    ("gpt-5.1", [1.25, 0.125, 1.25, 10.0]),
+    ("gemini-4-carbon", [4.0, 0.20, 4.0, 20.0]),
+    ("gemini-4-neon", [3.0, 0.15, 3.0, 15.0]),
+    ("gemini-4-hydrogen", [1.5, 0.075, 1.5, 7.50]),
+    ("gemini-helium", [1.5, 0.075, 1.5, 7.50]),
+    ("gemini-3.8-flash", [1.5, 0.15, 1.5, 7.50]), // from 2027 on
+    ("gemini-3.6-flash", [1.5, 0.15, 1.5, 7.50]), // from 2027 on
+    ("gemini-3.5-flash-lite", [0.30, 0.03, 0.30, 2.50]),
+    ("gemini-3.1-flash-lite", [0.25, 0.025, 0.25, 1.50]),
+    ("gemini-3.1-pro-preview", [2.0, 0.20, 2.0, 12.0]),
+];
+
+/// The list price of a model, by its whole name. A date, an effort or a window in brackets may follow it; any other
+/// ending is another model, whose price is not guessed: callers say which models have none.
 pub fn default_pricing_for_model(model: &str) -> Option<ModelPricing> {
-    let m = model.trim().to_ascii_lowercase();
-    if m.is_empty() {
-        return None;
-    }
-    // Anthropic Claude family
-    if m.contains("claude-opus-4") || m.contains("claude-4-opus") {
-        // Opus 4.5+ is $5/$25; Opus 4 / 4.1 is $15/$75.
-        if m.contains("4-5") || m.contains("4.5") || m.contains("4-6") || m.contains("4.6") {
-            return Some(ModelPricing {
-                input_per_mtok: 5.0,
-                cache_read_per_mtok: 0.50,
-                cache_write_per_mtok: 6.25,
-                output_per_mtok: 25.0,
-            });
-        }
-        return Some(ModelPricing {
-            input_per_mtok: 15.0,
-            cache_read_per_mtok: 1.50,
-            cache_write_per_mtok: 18.75,
-            output_per_mtok: 75.0,
-        });
-    }
-    if m.contains("claude-sonnet-4") || m.contains("claude-3-7-sonnet") || m.contains("claude-3-5-sonnet") {
-        return Some(ModelPricing {
-            input_per_mtok: 3.0,
-            cache_read_per_mtok: 0.30,
-            cache_write_per_mtok: 3.75,
-            output_per_mtok: 15.0,
-        });
-    }
-    if m.contains("claude-haiku-4") || m.contains("claude-3-5-haiku") {
-        return Some(ModelPricing {
-            input_per_mtok: 1.0,
-            cache_read_per_mtok: 0.10,
-            cache_write_per_mtok: 1.25,
-            output_per_mtok: 5.0,
-        });
-    }
-    // OpenAI / Codex family
-    if m.contains("gpt-5") || m.contains("codex") {
-        if m.contains("mini") {
-            return Some(ModelPricing {
-                input_per_mtok: 0.25,
-                cache_read_per_mtok: 0.025,
-                cache_write_per_mtok: 0.25,
-                output_per_mtok: 2.0,
-            });
-        }
-        if m.contains("pro") {
-            return Some(ModelPricing {
-                input_per_mtok: 15.0,
-                cache_read_per_mtok: 1.50,
-                cache_write_per_mtok: 15.0,
-                output_per_mtok: 120.0,
-            });
-        }
-        return Some(ModelPricing {
-            input_per_mtok: 1.25,
-            cache_read_per_mtok: 0.125,
-            cache_write_per_mtok: 1.25,
-            output_per_mtok: 10.0,
-        });
-    }
-    if m.starts_with("o3") || m.starts_with("o4-mini") {
-        if m.contains("mini") {
-            return Some(ModelPricing {
-                input_per_mtok: 1.10,
-                cache_read_per_mtok: 0.275,
-                cache_write_per_mtok: 1.10,
-                output_per_mtok: 4.40,
-            });
-        }
-        return Some(ModelPricing {
-            input_per_mtok: 2.0,
-            cache_read_per_mtok: 0.50,
-            cache_write_per_mtok: 2.0,
-            output_per_mtok: 8.0,
-        });
-    }
-    if m.contains("gpt-4.1") {
-        return Some(ModelPricing {
-            input_per_mtok: 2.0,
-            cache_read_per_mtok: 0.50,
-            cache_write_per_mtok: 2.0,
-            output_per_mtok: 8.0,
-        });
-    }
-    // Google Gemini family
-    if m.contains("gemini-2.5-pro") || m.contains("gemini-3") && m.contains("pro") {
-        return Some(ModelPricing {
-            input_per_mtok: 1.25,
-            cache_read_per_mtok: 0.3125,
-            cache_write_per_mtok: 1.25,
-            output_per_mtok: 10.0,
-        });
-    }
-    if m.contains("gemini-2.5-flash") || m.contains("gemini-3") && m.contains("flash") {
-        return Some(ModelPricing {
-            input_per_mtok: 0.30,
-            cache_read_per_mtok: 0.075,
-            cache_write_per_mtok: 0.30,
-            output_per_mtok: 2.50,
-        });
-    }
-    None
+    let name = model.trim().to_ascii_lowercase();
+    let same = |rest: &str| {
+        rest.is_empty()
+            || rest.starts_with('[')
+            || rest.strip_prefix('-').is_some_and(|end| {
+                matches!(end, "low" | "medium" | "high" | "xhigh" | "max")
+                    || (end.len() == 8 && end.bytes().all(|b| b.is_ascii_digit()))
+            })
+    };
+    let (_, [input, read, write, output]) = PRICES
+        .iter()
+        .find(|(known, _)| name.strip_prefix(known).is_some_and(same))?;
+    Some(ModelPricing {
+        input_per_mtok: *input,
+        cache_read_per_mtok: *read,
+        cache_write_per_mtok: *write,
+        output_per_mtok: *output,
+    })
 }
 
 /// Filter and aggregation options for building an `AnalyticsReport`.
@@ -421,7 +388,7 @@ pub struct AnalyticsReport {
     pub custom_event_counts: BTreeMap<String, u64>,
 }
 
-/// Metadata-only analytics event persisted in `<state_root>/analytics.jsonl`.
+/// Metadata-only analytics event persisted in `<state_root>/gui-events.jsonl`.
 /// Strictly excludes raw prompts, replies, file contents, or secrets.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AnalyticsEvent {
@@ -448,7 +415,7 @@ pub fn emit(root: &Path, mut event: AnalyticsEvent) -> Result<(), String> {
     if event.at == 0 {
         event.at = limits::unix_now();
     }
-    // Bound tag sizes so analytics.jsonl stays lean and metadata-only.
+    // Bound tag sizes so the file stays lean and metadata-only.
     event.tags.retain(|k, v| {
         !k.is_empty()
             && k.len() <= 64
@@ -470,7 +437,7 @@ pub fn emit(root: &Path, mut event: AnalyticsEvent) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Reads custom analytics events from `<state_root>/analytics.jsonl` within an optional time window.
+/// Reads custom analytics events from `<state_root>/gui-events.jsonl` within an optional time window.
 pub fn read_events(root: &Path, since_unix: Option<u64>, until_unix: Option<u64>) -> Vec<AnalyticsEvent> {
     let path = root.join(ANALYTICS_FILE);
     let Ok(raw) = std::fs::read_to_string(&path) else {
@@ -627,7 +594,7 @@ pub fn build_report_from_rows(
                 .copied()
                 .or_else(|| default_pricing_for_model(m))
         });
-        let pricing_known = pricing.is_some();
+        let pricing_known = pricing.is_some() || reported_cost(row).is_some();
         if let (Some(m), false) = (&model_opt, pricing_known)
             && !unknown
             && total > 0
@@ -641,6 +608,8 @@ pub fn build_report_from_rows(
             ),
             _ => (0.0, 0.0),
         };
+        // what the agent itself said the turn cost goes before a price list
+        let cost_usd = reported_cost(row).unwrap_or(cost_usd);
 
         let add_to = |t: &mut UsageTotals| {
             t.turns += 1;
@@ -1099,10 +1068,15 @@ pub fn build_report_from_rows(
     }
 }
 
+/// What the agent said this turn cost, in USD. On a plan it is what the turn would have cost.
+pub(crate) fn reported_cost(row: &Value) -> Option<f64> {
+    row["cost_usd"].as_f64().filter(|usd| usd.is_finite() && *usd >= 0.0)
+}
+
 /// Maps each session directory under `<state_root>` to its `folder` path from `resume.json`.
 pub(crate) fn map_session_dirs_to_projects(root: &Path) -> BTreeMap<PathBuf, String> {
     let mut map = BTreeMap::new();
-    let Ok(entries) = std::fs::read_dir(root) else {
+    let Ok(entries) = std::fs::read_dir(crate::session_index::sessions_dir(root)) else {
         return map;
     };
     for entry in entries.flatten() {
@@ -1200,7 +1174,7 @@ fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
 }
 
 /// Computes bucket label and [start_unix, end_unix) in UTC for a timestamp shifted by `tz_offset`.
-fn bucket_key(at: u64, tz_offset: i64, granularity: Granularity) -> (String, u64, u64) {
+pub(crate) fn bucket_key(at: u64, tz_offset: i64, granularity: Granularity) -> (String, u64, u64) {
     let local = at as i64 + tz_offset;
     let days = local.div_euclid(86_400);
     let secs_in_day = local.rem_euclid(86_400);
@@ -1361,6 +1335,20 @@ mod tests {
         assert_eq!(report.latency.ttft_p95_ms, Some(420));
         assert_eq!(report.latency.ttft_max_ms, Some(980));
         assert_eq!(report.decisions.rate_limit_hits, 1);
+    }
+
+    #[test]
+    fn a_price_is_of_one_model_and_never_a_guess() {
+        let input = |m: &str| default_pricing_for_model(m).map(|p| p.input_per_mtok);
+        assert_eq!(input("claude-opus-5-6"), Some(4.0));
+        assert_eq!(input("claude-opus-5-6[1m]"), Some(4.0));
+        assert_eq!(input("claude-opus-4-20250514"), Some(15.0));
+        assert_eq!(input("claude-opus-4-5-20251101"), Some(5.0));
+        assert_eq!(input("gpt-5.4-mini"), Some(0.75));
+        assert_eq!(input("gemini-helium-high"), Some(1.5));
+        for unknown in ["claude-opus-6", "claude-opus-4-9", "gpt-5.4-huge", "gpt-6.5-sol", ""] {
+            assert_eq!(input(unknown), None, "{unknown}");
+        }
     }
 
     #[test]

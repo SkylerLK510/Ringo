@@ -2,7 +2,8 @@
 
 use super::{
     FAILED, NEW_FILE_PREVIEW, NULL, Note, Parser, Permission, Tokens, UNFINISHED, WORK, base_name, edit_rows,
-    edit_step, fmt_tokens, looked, mentions_lost_session, outcome, preview, s, short, u, work_notes, work_permission,
+    edit_step, fmt_tokens, looked, mentions_lost_session, outcome, preview, printed, result_text, s, short, u,
+    work_notes, work_permission,
 };
 use crate::limits::{self, Limit, LimitKind};
 use serde_json::Value;
@@ -11,6 +12,8 @@ use serde_json::Value;
 pub(super) struct ClaudeState {
     /// Only the main agent's Bash calls awaiting confirmation. An unanswered call is not a command it ran.
     pending_commands: std::collections::HashMap<String, String>,
+    /// By call, while it runs (`Parser::show_output`).
+    shown_commands: std::collections::HashMap<String, String>,
     /// Claude's tool calls waiting for their result (tool_use id, tool, how the call reads, an edit's changed lines).
     pub(super) calls: Vec<(String, String, String, String)>,
     /// Claude's usage per API message so far (message id, usage): each id counts once.
@@ -326,7 +329,8 @@ impl Parser {
                         notes.push(Note::SubagentEnd { id: id.to_string(), ok });
                     } else if let Some(at) = self.claude.calls.iter().position(|(call, ..)| call == id) {
                         let (_, tool, text, rows) = self.claude.calls.remove(at);
-                        if tool == "Bash"
+                        if matches!(tool.as_str(), "Bash" | "PowerShell")
+                            && !id.is_empty()
                             && let Some(command) = self.claude.pending_commands.remove(id)
                             && ok
                         {
@@ -340,7 +344,11 @@ impl Parser {
                             notes.extend(did);
                             continue;
                         }
+                        let shown = (!id.is_empty())
+                            .then(|| self.claude.shown_commands.remove(id))
+                            .flatten();
                         let text = format!("{text}{}", outcome(&tool, block, ok));
+                        notes.extend(shown.map(|command| printed(&command, result_text(block))));
                         notes.push(match (ok, looked(&tool)) {
                             (true, Some(kind)) => Note::Looked { kind, text },
                             (true, None) => Note::Step(format!("{text}{rows}")),
@@ -356,6 +364,7 @@ impl Parser {
                 self.claude.answered = true;
                 self.claude.seen.clear();
                 self.claude.pending_commands.clear();
+                self.claude.shown_commands.clear();
                 notes.extend(
                     self.claude
                         .calls
@@ -477,6 +486,13 @@ impl Parser {
                     Some(t) => format!("{name} {t}"),
                     None => format!("{name} {input}"),
                 };
+                // an edit is agreed to by what it changes, and not by the file's name alone
+                let rows = match tool.as_str() {
+                    "Edit" => super::edit_rows(s(input, "old_string"), s(input, "new_string")),
+                    "Write" => super::edit_rows("", s(input, "content")),
+                    _ => Vec::new(),
+                };
+                let what = what + &super::preview(&rows, 40);
                 let rule = r
                     .get("permission_suggestions")
                     .and_then(Value::as_array)
@@ -579,12 +595,17 @@ impl Parser {
                 notes.push(Note::Read(path.to_string()));
             }
         }
-        if name == "Bash" {
+        if matches!(name, "Bash" | "PowerShell") {
             notes.push(Note::Ran);
-            if self.capture_commands && parent.is_none() && !s(block, "id").is_empty() {
+            let id = s(block, "id");
+            if self.show_output && parent.is_none() && !id.is_empty() {
+                let command = s(input, "command").to_string();
+                self.claude.shown_commands.insert(id.to_string(), command);
+            }
+            if self.capture_commands && parent.is_none() && !id.is_empty() {
                 let command = crate::command_for_record(s(input, "command"));
                 if !command.is_empty() {
-                    self.claude.pending_commands.insert(s(block, "id").to_string(), command);
+                    self.claude.pending_commands.insert(id.to_string(), command);
                 }
             }
         }
@@ -613,8 +634,10 @@ impl Parser {
                 _ => String::new(),
             };
             let (text, rows) = match name {
-                "Bash" if !s(input, "description").is_empty() => (short(s(input, "description"), 120), String::new()),
-                "Bash" => (format!("$ {}", short(target, 300)), String::new()),
+                "Bash" | "PowerShell" if !s(input, "description").is_empty() => {
+                    (short(s(input, "description"), 120), String::new())
+                }
+                "Bash" | "PowerShell" => (format!("$ {}", short(target, 300)), String::new()),
                 "Edit" => edit_step(target, &edit_rows(s(input, "old_string"), s(input, "new_string"))),
                 "MultiEdit" => {
                     let edits = input

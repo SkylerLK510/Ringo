@@ -25,9 +25,10 @@
   {
     "name": "grok",
     "company": "xAI Grok Build",
-    "adapter": "plain",
+    "adapter": "grok",
     "install": "curl -fsSL https://x.ai/cli/install.sh | bash      (Windows: irm https://x.ai/cli/install.ps1 | iex)",
-    "args": ["-p", "{prompt}", "--output-format", "plain", "--no-auto-update", "--always-approve", "--cwd", "{cwd}"]
+    "login": ["login"],
+    "args": ["--no-auto-update"]
   },
   {
     "name": "agy",

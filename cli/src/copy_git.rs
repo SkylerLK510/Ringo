@@ -1122,6 +1122,99 @@ pub fn rerun_failed(repo: &Path, plan: &RerunPlan) -> Result<String, String> {
     ))
 }
 
+/// A merge as it was shown: of this commit, in this way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergePlan {
+    pub number: u64,
+    pub title: String,
+    pub head: String,
+    pub base: String,
+    /// The commit that was looked at. GitHub refuses the merge when the branch has moved on.
+    pub commit: String,
+    /// `squash`, `merge` or `rebase`: what the owner used last here, if the repository allows it.
+    pub method: &'static str,
+    /// Why it may be too early, although GitHub allows it.
+    pub warning: Option<String>,
+}
+
+/// Reads what a merge of pull request `number` would do, and refuses one that GitHub would not take.
+pub fn prepare_merge(repo: &Path, number: u64) -> Result<MergePlan, String> {
+    let ask = |args: &[&str], what: &str| {
+        let out = run_external("gh", args, repo, DEFAULT_TIMEOUT, false).map_err(|e| format_gh_error(&e))?;
+        if out.code != Some(0) {
+            return Err(classify_gh_stderr(&out.stderr));
+        }
+        parse_json_strict(&out.stdout, out.stdout_truncated, what)
+    };
+    let fields = "number,title,state,isDraft,headRefOid,headRefName,baseRefName,mergeable,mergeStateStatus";
+    let pr = ask(&["pr", "view", &number.to_string(), "--json", fields], "gh pr view")?;
+    let allowed = "viewerDefaultMergeMethod,squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed";
+    let rules = ask(&["repo", "view", "--json", allowed], "gh repo view")?;
+    merge_plan(&pr, &rules)
+}
+
+fn merge_plan(pr: &serde_json::Value, rules: &serde_json::Value) -> Result<MergePlan, String> {
+    let word = |key: &str| pr[key].as_str().unwrap_or_default();
+    let number = pr["number"].as_u64().ok_or("gh pr view JSON missing `number`")?;
+    if word("state") != "OPEN" {
+        return Err(format!("pull request #{number} is not open"));
+    }
+    if pr["isDraft"].as_bool() == Some(true) {
+        return Err(format!("pull request #{number} is still a draft"));
+    }
+    if word("mergeable") == "CONFLICTING" || word("mergeStateStatus") == "DIRTY" {
+        return Err(format!(
+            "pull request #{number} conflicts with {}; bring the branch up to date first",
+            word("baseRefName")
+        ));
+    }
+    if word("mergeStateStatus") == "BLOCKED" {
+        return Err(format!(
+            "GitHub does not allow the merge of #{number} yet: a review or a check that this repository requires is missing"
+        ));
+    }
+    let commit = word("headRefOid");
+    if commit.is_empty() {
+        return Err("gh pr view JSON missing `headRefOid`".into());
+    }
+    let ways = [
+        ("SQUASH", "squash", "squashMergeAllowed"),
+        ("MERGE", "merge", "mergeCommitAllowed"),
+        ("REBASE", "rebase", "rebaseMergeAllowed"),
+    ];
+    let usual = rules["viewerDefaultMergeMethod"].as_str().unwrap_or_default();
+    let allowed = || ways.iter().filter(|(.., key)| rules[*key].as_bool() == Some(true));
+    let way = allowed().find(|(name, ..)| *name == usual).or_else(|| allowed().next());
+    let (_, method, _) = way.ok_or("this repository allows no way of merging that Ringo knows")?;
+    Ok(MergePlan {
+        number,
+        title: word("title").into(),
+        head: word("headRefName").into(),
+        base: word("baseRefName").into(),
+        commit: commit.into(),
+        method,
+        warning: match word("mergeStateStatus") {
+            "UNSTABLE" => Some("Some checks have not passed.".into()),
+            "BEHIND" => Some(format!("The branch is behind {}.", word("baseRefName"))),
+            "UNKNOWN" => Some("GitHub has not worked out yet whether it can be merged.".into()),
+            _ => None,
+        },
+    })
+}
+
+/// Merges exactly what was shown. It never overrides the repository's rules, and leaves the branch.
+pub fn execute_merge(repo: &Path, plan: &MergePlan) -> Result<(), String> {
+    let number = plan.number.to_string();
+    let method = format!("--{}", plan.method);
+    let commit = format!("--match-head-commit={}", plan.commit);
+    let args = ["pr", "merge", &number, &method, &commit];
+    let out = run_external("gh", &args, repo, DEFAULT_TIMEOUT, false).map_err(|e| format_gh_error(&e))?;
+    match out.code {
+        Some(0) => Ok(()),
+        _ => Err(classify_gh_stderr(&out.stderr)),
+    }
+}
+
 /// Keeps the last `max_lines` lines and at most `max_bytes` UTF-8 bytes of `text`.
 pub fn tail_bounded(text: &str, max_lines: usize, max_bytes: usize) -> String {
     let all_lines: Vec<&str> = text.lines().collect();
@@ -1239,6 +1332,38 @@ mod tests {
         assert!(rendered.contains("mystery weird"));
         assert_eq!(watch_done(&status), None);
         assert!(parse_checks_json(b"not json", false).is_err());
+    }
+
+    #[test]
+    fn a_merge_is_of_what_was_seen_and_only_when_github_takes_it() {
+        let pr = |state: &str, draft: bool, can: &str, status: &str| {
+            serde_json::json!({"number": 7, "title": "t", "state": state, "isDraft": draft, "headRefOid": "abc",
+                "headRefName": "f", "baseRefName": "main", "mergeable": can, "mergeStateStatus": status})
+        };
+        let rules = |usual: &str, squash: bool, merge: bool| {
+            serde_json::json!({"viewerDefaultMergeMethod": usual, "squashMergeAllowed": squash,
+                "mergeCommitAllowed": merge, "rebaseMergeAllowed": false})
+        };
+        let any = rules("MERGE", true, true);
+        let good = merge_plan(&pr("OPEN", false, "MERGEABLE", "CLEAN"), &any).unwrap();
+        assert_eq!((good.method, &*good.commit, &good.warning), ("merge", "abc", &None));
+        // a way the repository does not allow is not used, whatever was used last
+        let other = merge_plan(
+            &pr("OPEN", false, "MERGEABLE", "UNSTABLE"),
+            &rules("REBASE", true, false),
+        )
+        .unwrap();
+        assert_eq!(other.method, "squash");
+        assert!(other.warning.is_some());
+        assert!(merge_plan(&pr("OPEN", false, "MERGEABLE", "CLEAN"), &rules("MERGE", false, false)).is_err());
+        for refused in [
+            pr("MERGED", false, "MERGEABLE", "CLEAN"),
+            pr("OPEN", true, "MERGEABLE", "DRAFT"),
+            pr("OPEN", false, "CONFLICTING", "DIRTY"),
+            pr("OPEN", false, "MERGEABLE", "BLOCKED"),
+        ] {
+            assert!(merge_plan(&refused, &any).is_err(), "{refused}");
+        }
     }
 
     #[test]

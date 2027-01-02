@@ -37,12 +37,137 @@ pub(super) struct PreparedCommand {
     pub input: Option<String>,
     pub turn: Option<Value>,
     pub warm_payload: Option<String>,
+    /// How Antigravity is started where it asks Ringo.
+    pub agy: Option<parse::Agy>,
+    /// How Grok Build is started.
+    pub grok: Option<parse::Grok>,
+    /// Its stdin stays open for the owner's answers.
+    pub asks: bool,
 }
 
 /// Whether an agent's commands wait for the owner where Ringo has no sandbox for them. Codex brings one of its own,
 /// which is not relied on under Windows: nobody has seen it hold there with Ringo's tool.
 fn waits(adapter: Adapter) -> bool {
     adapter == Adapter::Claude || cfg!(windows) && adapter == Adapter::Codex
+}
+
+/// The tools of Grok Build that change, run or fetch something, as a hook names them; `__` is in the name of each tool
+/// of a connected service. What it only reads with is left out: a hook that says "ask" would have it ask there too.
+const GROK_ACTS: &str = "^(Bash|PowerShell|Write|Edit|WebFetch|run_terminal_command|run_terminal_cmd|bash|shell|Shell|\
+                         monitor|search_replace|write|edit|hashline_edit|apply_patch|StrReplace|Delete|web_fetch)$|__";
+
+/// Grok Build as a program that speaks ACP, up to its own `stdio`. `--no-leader`: a process of its own, as one that
+/// other windows share would not take the turn's own hook.
+pub(super) fn grok_command(cmd: &mut Command, spec: &Spec, cwd: &Path) {
+    for arg in &spec.args {
+        cmd.arg(arg.replace("{cwd}", &cwd.to_string_lossy()));
+    }
+    cmd.args(["agent", "--no-leader"]);
+}
+
+/// What Claude Code asks Ringo about in ask mode with `firm_access`: files, commands, and what a connected service does.
+const EACH_ACTION: [&str; 7] = [
+    "Bash",
+    "PowerShell",
+    "Monitor",
+    "Edit",
+    "Write",
+    "NotebookEdit",
+    "mcp__*",
+];
+
+/// Each setting of a TOML text by its whole name, with its value as written; a table has none.
+/// ceiling: read line by line, so a value that goes on over several lines is known by its first.
+fn toml_settings(text: &str) -> Vec<(Vec<String>, String)> {
+    let names = |s: &str| -> Vec<String> {
+        let mut quote = None;
+        let mut out = vec![String::new()];
+        for c in s.trim().chars() {
+            match (quote, c) {
+                (Some(q), c) if q == c => quote = None,
+                (None, '"' | '\'') => quote = Some(c),
+                (None, '.') => out.push(String::new()),
+                (None, c) if c.is_whitespace() => {}
+                (_, c) => out.last_mut().expect("starts with one").push(c),
+            }
+        }
+        out
+    };
+    let mut table = Vec::new();
+    let mut all = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.split_once(']')) {
+            table = names(name.0);
+            all.push((table.clone(), String::new()));
+        } else if let Some((key, value)) = line.split_once('=') {
+            all.push(([table.clone(), names(key)].concat(), value.trim().into()));
+        }
+    }
+    all
+}
+
+/// Settings that have Codex ask before it uses a connected service, whatever its owner saved there: for each server in
+/// their own settings, and in the project's where they trust it (Codex reads it only then, and does not start on a
+/// setting for a server it knows nothing else of), for each tool with an answer of its own, and for the ChatGPT apps.
+/// ceiling: not for servers written as one `mcp_servers = { … }`.
+fn codex_asks_first(home: &Path, repo: &Path) -> Vec<String> {
+    let read = |dir: &Path| std::fs::read_to_string(dir.join("config.toml")).unwrap_or_default();
+    let mut all = toml_settings(&read(home));
+    // the project is the folder and what it is in, up to where git has it; the nearest word on trust counts
+    let real = repo.canonicalize().unwrap_or_else(|_| repo.into());
+    let top = real.ancestors().position(|d| d.join(".git").exists()).unwrap_or(0);
+    let dirs: Vec<&Path> = real.ancestors().take(top + 1).collect();
+    let word = |dir: &&Path| {
+        all.iter().find_map(|(name, value)| match &name[..] {
+            [a, path, b] if a == "projects" && b == "trust_level" && [*dir, repo].contains(&Path::new(path)) => {
+                Some(value.trim_matches(|c: char| !c.is_alphanumeric()) == "trusted")
+            }
+            _ => None,
+        })
+    };
+    if dirs.iter().find_map(word) == Some(true) {
+        let own = dirs.iter().map(|d| d.join(".codex")).filter(|d| d != home);
+        all.extend(own.flat_map(|d| toml_settings(&read(&d))));
+    }
+    let inner = regex::Regex::new(r#"(?:"([^"]+)"|'([^']+)'|([\w-]+))\s*=\s*\{"#).expect("a fixed pattern");
+    let mut found: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::from([(("apps", "_default"), BTreeSet::new())]);
+    for (name, value) in &all {
+        let name: Vec<&str> = name.iter().map(String::as_str).collect();
+        if let [kind @ ("mcp_servers" | "apps"), service, rest @ ..] = &name[..] {
+            // Codex has no server by another kind of name
+            if *kind == "mcp_servers" && !service.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
+                continue;
+            }
+            let tools = found.entry((*kind, *service)).or_default();
+            if let ["tools", tool, ..] = rest {
+                tools.insert(*tool);
+            } else if value.starts_with('{') {
+                // one that is no tool's name does no harm
+                let names = inner.captures_iter(value).filter_map(|c| (1..4).find_map(|i| c.get(i)));
+                tools.extend(names.map(|m| m.as_str()));
+            }
+        }
+    }
+    let quoted = |name: &str| serde_json::json!(name).to_string();
+    let one = |service: &str, tools: &BTreeSet<&str>| {
+        let tools = tools
+            .iter()
+            .map(|t| format!("{}={{approval_mode=\"prompt\"}}", quoted(t)));
+        let tools = match tools.collect::<Vec<_>>().join(",") {
+            none if none.is_empty() => none,
+            some => format!(",tools={{{some}}}"),
+        };
+        format!("{service}={{default_tools_approval_mode=\"prompt\"{tools}}}")
+    };
+    let mut out: Vec<String> = found
+        .iter()
+        .filter(|((kind, _), _)| *kind == "mcp_servers")
+        .map(|((_, server), tools)| format!("mcp_servers.{}", one(server, tools)))
+        .collect();
+    let apps = found.iter().filter(|((kind, _), _)| *kind == "apps");
+    let apps: Vec<String> = apps.map(|((_, app), tools)| one(&quoted(app), tools)).collect();
+    out.push(format!("apps={{{}}}", apps.join(",")));
+    out
 }
 
 /// What is said of the tool's reach in a turn that edits, beside the agent's own tools. The same in ask, auto and full
@@ -346,17 +471,61 @@ impl Session {
     /// strict mode, where it is the only tool, and beside the agent's own ones. Codex keeps its shell there, so where
     /// Ringo has no sandbox to hold a command in, the tool leaves commands to that shell.
     fn has_whole_tool(&self, adapter: Adapter) -> bool {
-        self.native_strict
+        self.is_strict(adapter)
             || self.native_choice
                 && (adapter == Adapter::Claude || adapter == Adapter::Codex && workbench::cage::available())
+    }
+
+    /// Whether Ringo's tool is all the agent has for files and commands. With `firm_access` it is for a Codex whose
+    /// owner saved rules in it (`~/.codex/rules`): an "allow" there lets a command of its own shell out of every sandbox
+    /// unasked, in read mode too, and `app-server` has no way to leave them out (codex-cli 0.180.0). With no such shell
+    /// there is nothing for them to let through. Where each edit is asked about it is so for every Codex.
+    pub(super) fn is_strict(&self, adapter: Adapter) -> bool {
+        self.native_strict
+            || adapter == Adapter::Codex && self.firm_access && (!self.folder_edits_go || self.codex_has_rules())
+    }
+
+    /// Whether a rules file that Codex may read says anything: a rule with no decision in it allows.
+    fn codex_has_rules(&self) -> bool {
+        let homes = Agent::all().into_iter().map(|agent| self.codex_home_of(agent));
+        let homes = homes
+            .chain([&*self.codex_home, Path::new("/etc/codex")])
+            .map(Path::to_path_buf);
+        let real = self.repo.canonicalize().unwrap_or_else(|_| self.repo.clone());
+        // a project's count where the owner trusts it, which is not looked at here
+        let folders: BTreeSet<PathBuf> = homes.chain(real.ancestors().map(|dir| dir.join(".codex"))).collect();
+        let files = folders.iter().filter_map(|dir| fs::read_dir(dir.join("rules")).ok());
+        let mut files = files.flatten().flatten().map(|file| file.path());
+        files.any(|file| {
+            let says = |line: &str| !line.trim().is_empty() && !line.trim_start().starts_with('#');
+            file.extension().is_some_and(|e| e == "rules")
+                && fs::read(file).map_or(true, |text| String::from_utf8_lossy(&text).lines().any(says))
+        })
+    }
+
+    /// The same of the Codex on the remote target.
+    fn remote_codex_has_rules(&self) -> bool {
+        let look = r#"grep -hv '^[[:space:]]*\(#.*\)\{0,1\}$' "${CODEX_HOME:-$HOME/.codex}"/rules/*.rules \
+            /etc/codex/rules/*.rules .codex/rules/*.rules 2>/dev/null | grep -q . && echo yes || echo no"#;
+        let spec = crate::runner::CommandSpec::new("sh").args(["-c", look]);
+        // a target that cannot be reached fails the turn by itself
+        self.runner().run_ok(&spec).is_ok_and(|out| out.starts_with(b"yes"))
     }
 
     /// Whether each call of the tool is put to Ringo before it runs. Not Codex's in auto mode when it has its own shell
     /// too: Codex sends either all its questions to Ringo or, as here, its shell's to its own reviewer. The tool then
     /// does what Ringo's sandbox lets it, and what needs a yes is left to that shell.
     fn is_judged(&self, adapter: Adapter, edits: bool, caged: bool) -> bool {
-        let own_reviewer = !self.native_strict && adapter == Adapter::Codex && self.mode == Mode::Auto;
-        edits && self.has_whole_tool(adapter) && !own_reviewer && (self.mode == Mode::Full || caged || waits(adapter))
+        let own_reviewer = !self.is_strict(adapter) && adapter == Adapter::Codex && self.mode == Mode::Auto;
+        edits
+            && self.has_whole_tool(adapter)
+            && !own_reviewer
+            && (self.mode == Mode::Full || caged || self.waits(adapter))
+    }
+
+    /// Whether the tool's commands wait for the owner instead of running in a sandbox.
+    fn waits(&self, adapter: Adapter) -> bool {
+        waits(adapter) || self.firm_access && self.mode == Mode::Ask
     }
 
     // Team mode keeps the peer tools available without a mention. Solo turns stay lean by default.
@@ -376,6 +545,20 @@ impl Session {
         let is_remote = self.is_remote();
         let adapter = request.agent.spec().adapter;
         if is_remote {
+            if adapter == Adapter::Codex && self.firm_access && self.folder_edits_go && self.remote_codex_has_rules() {
+                return Err(
+                    "@codex has saved rules on this target (`.codex/rules`), and what they allow would run whatever the \
+                     mode here says; move them away there, or use @claude"
+                        .into(),
+                );
+            }
+            if self.asks_edits() && adapter == Adapter::Codex {
+                return Err(
+                    "@codex works through Ringo's own local tools here, which a remote target does not have; use \
+                     @claude, or switch to `/env local`"
+                        .into(),
+                );
+            }
             if self.native_strict {
                 return Err(
                     "strict mode requires Ringo's local tool server, which is not available on remote targets; turn off strict mode or switch to `/env local`"
@@ -403,7 +586,9 @@ impl Session {
         }
         self.jobs[request.id - 1].workbench_offered =
             native_tools.is_some() && matches!(adapter, Adapter::Claude | Adapter::Codex);
-        let strict = !is_remote && self.native_strict && native_tools.is_some();
+        // also in a turn that is not given the tool
+        let no_shell = self.firm_access && adapter == Adapter::Codex && self.is_strict(adapter);
+        let strict = !is_remote && (no_shell || self.native_strict && native_tools.is_some());
         let whole = native_tools.is_some() && self.has_whole_tool(adapter);
         let cli_tools = !is_remote
             && self.native_cli
@@ -495,6 +680,7 @@ impl Session {
                 .and_then(|job| job.optimization_telemetry.as_ref())
                 .is_some_and(|telemetry| telemetry.assignment_id.is_some());
         let (mut input, mut turn, mut warm_payload) = (Some(sent.clone()), None, None::<String>);
+        let (mut agy_asks, mut grok, mut asks) = (None, None, false);
         let style = match spec.adapter {
             #[cfg(feature = "turnrun")]
             Adapter::Codex if self.trial_broker.is_some() => {
@@ -632,6 +818,12 @@ impl Session {
                         ),
                     ]);
                 }
+                if self.firm_access {
+                    // The servers in the owner's Codex settings load too, and may be set there to act unasked.
+                    for setting in codex_asks_first(self.codex_home_of(agent), &self.repo) {
+                        cmd.args(["-c", &setting]);
+                    }
+                }
                 if strict {
                     // One way to do each thing: no shell and no image viewer of Codex's own. Its apply_patch cannot be
                     // turned off, so the thread's sandbox is read-only below and a patch is refused; the tool's edits
@@ -710,6 +902,15 @@ impl Session {
                 ]);
                 if !connectors {
                     cmd.args(["-c", "features.plugins=false", "-c", "features.apps=false"]);
+                } else if self.firm_access
+                    && match self.folder_edits_go {
+                        true => self.mode == Mode::Ask,
+                        false => self.mode != Mode::Full,
+                    }
+                {
+                    // Their servers are named in no settings file, so there is no telling Codex to ask about them, and
+                    // one of them uses the whole computer. The owner's own servers and the ChatGPT apps stay.
+                    cmd.args(["-c", "features.plugins=false"]);
                 }
                 // Image generation, and goals (an aim Codex pursues by itself over many turns), are tools no turn here
                 // uses: 14,733 tokens a trivial turn with them, 13,564 without (codex-cli 0.166.0).
@@ -733,7 +934,7 @@ impl Session {
                         "tools.experimental_request_user_input.enabled=false"
                     },
                 ]);
-                if let Some(effort) = self.tier.effort() {
+                if let Some(effort) = self.effort_for(agent.spec().adapter) {
                     cmd.args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
                 }
                 // Ringo manages compaction via its own ground-truth handoff + adaptive/idle policy: raise Codex's
@@ -742,7 +943,8 @@ impl Session {
                 // Codex clamps 1_000_000 to 90% of the model window (e.g. 450k on 500k), keeping a mid-turn safety backstop.
                 // A window the owner chose with /compaction is Codex's limit instead, at nine tenths of it: past Ringo's
                 // between-turn start at four fifths, so Codex compacts only a turn that outgrows the window mid-way.
-                if self.context_mode != context_policy::Mode::Off && !self.codex_sets("model_auto_compact_token_limit")
+                if self.context_mode != context_policy::Mode::Off
+                    && !self.codex_sets(agent, "model_auto_compact_token_limit")
                 {
                     let limit = self.compaction_window.map_or(1_000_000, |w| w - w.div_ceil(10));
                     cmd.args(["-c", &format!("model_auto_compact_token_limit={limit}")]);
@@ -780,7 +982,7 @@ impl Session {
                 // Kept by the thread once it is given; given on resuming too, for a thread started without it.
                 // Parity with Claude: Ringo's `rules.md` and active `/env use` workspace context go into Codex's
                 // cached `developerInstructions` unless the user set custom `developer_instructions` in config.toml.
-                let codex_can_set_dev = own.is_some() || !self.codex_sets("developer_instructions");
+                let codex_can_set_dev = own.is_some() || !self.codex_sets(agent, "developer_instructions");
                 let rules_for_codex = if codex_can_set_dev {
                     match fs::read(self.rules_path()) {
                         Ok(bytes) => Some(bytes).filter(|b| !b.trim_ascii().is_empty()),
@@ -794,7 +996,7 @@ impl Session {
                     None
                 };
                 let ws_for_codex = ws_in_prefix.then_some(ws_ctx).flatten();
-                let told = self.codex_told_to_use_ringo().then_some(CODEX_IN_RINGO);
+                let told = self.codex_told_to_use_ringo(agent).then_some(CODEX_IN_RINGO);
                 let dev_hint = match (told, cli_hint) {
                     (Some(t), Some(h)) => Some(format!("{t}\n\n{h}")),
                     (Some(t), None) => Some(t.to_string()),
@@ -851,7 +1053,7 @@ impl Session {
                 // tier sends the owner's own (config.toml), else the model's default (models_cache.json), once the
                 // thread's model is known (`Parser::with_effort_default`), else none, and says so in the job's log.
                 let mut params = serde_json::json!({"input": content});
-                if let Some(effort) = self.tier.effort() {
+                if let Some(effort) = self.effort_for(agent.spec().adapter) {
                     params["effort"] = effort.into();
                 }
                 turn = Some(serde_json::json!({"id": 3, "method": "turn/start", "params": params}));
@@ -882,17 +1084,24 @@ impl Session {
                 let brief_hook = may_hook && self.epoch_brief_enabled(spec.adapter);
                 let fold_hook = self.post_tool_fold.filter(|_| may_hook);
                 let wants_hooks = brief_hook || fold_hook.is_some();
+                // Nor the "allow" rules in those files, where only Ringo's access counts.
+                let leaves_files = wants_hooks || self.firm_access && self.mode != Mode::Read;
                 let full_env_turn = self.mode != Mode::Read && (spec.skills || connectors);
                 // Safe mode and `disableAllHooks` would turn Ringo's hooks off with the owner's. So a lean turn that has
                 // Ringo's hooks loads none of the owner's settings files (`--setting-sources ""`) and is given what they
                 // limit and choose instead. Where that cannot be done faithfully, the turn goes without the hooks.
                 let mut owner_settings = None;
-                if wants_hooks && !full_env_turn {
-                    match compaction_hooks::owner_claude_settings(&self.claude_settings(cwd)) {
+                if leaves_files && !full_env_turn {
+                    match compaction_hooks::owner_claude_settings(&self.claude_settings(agent, cwd)) {
                         Ok(kept) => owner_settings = Some(kept),
-                        Err(why) => {
+                        Err(why) if wants_hooks => {
                             self.jobs[id - 1].push_log(format!("Ringo's hooks are left out of this turn: {why}"));
                         }
+                        // ask mode asks all the same (`EACH_ACTION`)
+                        Err(_) if self.mode == Mode::Ask => {}
+                        Err(why) => self.jobs[id - 1].push_log(format!(
+                            "what your Claude Code settings allow is allowed in this turn too: {why}"
+                        )),
                     }
                 }
                 let lean_hooked = owner_settings.is_some();
@@ -957,7 +1166,10 @@ impl Session {
                         cmd.args(["--permission-prompt-tool", "stdio", "--permission-mode", "default"])
                     }
                     Mode::Read => cmd.args(["--permission-prompts", "none", "--permission-mode", "default"]),
-                    Mode::Ask => cmd.args(["--permission-prompt-tool", "stdio", "--permission-mode", "acceptEdits"]),
+                    Mode::Ask => {
+                        let how = if self.firm_access { "default" } else { "acceptEdits" };
+                        cmd.args(["--permission-prompt-tool", "stdio", "--permission-mode", how])
+                    }
                     // full: the same, and Ringo answers for its own tool (`Session::may`)
                     Mode::Auto | Mode::Full => {
                         cmd.args(["--permission-prompt-tool", "stdio", "--permission-mode", "auto"])
@@ -1018,15 +1230,29 @@ impl Session {
                 // never loosened for the cache: what a turn may do is not a matter of cost
                 if !edits {
                     deny.extend(["Bash", "Edit", "Write", "NotebookEdit"]);
+                    if self.firm_access {
+                        deny.extend(["Monitor", "PowerShell"]); // they run commands too
+                    }
                 }
                 if !self.web_access {
                     // Harness-level override: blocks Claude web search & fetch regardless of user Claude settings.
                     deny.extend(["WebSearch", "WebFetch"]);
                 }
+                // Opt in only the selected account's own work. Keep the read-only,
+                // strict tool allowlist, planning and delegated paths unchanged.
+                let job = &self.jobs[id - 1];
+                let ultracode = self.ultracode == Some(agent)
+                    && self.mode != Mode::Read
+                    && !strict
+                    && !job.planning
+                    && job.helper.is_none()
+                    && job.asked_by.is_none();
                 if (whole && !strict) || cli_tools {
                     // Its helpers are turns the owner sees, and other agents too. The two ways to start one took 5.8 KB
                     // of a 26 KB request (Claude Code 2.1.357, measured against a local capture server).
-                    deny.push("Agent");
+                    if !ultracode {
+                        deny.push("Agent");
+                    }
                     if cli_tools {
                         // Dead schemas in coding turns (0 uses across 48 benchmark runs); keeps Bash/Read/Edit/Write intact.
                         deny.extend(["NotebookEdit", "Monitor", "McpTaskCheck"]);
@@ -1039,7 +1265,11 @@ impl Session {
                             .filter(|t| edits || !matches!(*t, "Edit" | "Write")),
                     );
                 }
-                deny.extend(OUT_OF_TURN_TOOLS);
+                deny.extend(
+                    OUT_OF_TURN_TOOLS
+                        .into_iter()
+                        .filter(|tool| !ultracode || *tool != "Workflow"),
+                );
                 if can_ask_user {
                     deny.extend(["EnterPlanMode", "ExitPlanMode"]);
                 } else if self.mode != Mode::Read {
@@ -1058,11 +1288,21 @@ impl Session {
                         // owner (`Session::may`). No model reviews it, so that costs no tokens.
                         ask.push(parse::WORK.into());
                     }
+                    let each = self.firm_access && edits && self.mode == Mode::Ask;
+                    if each {
+                        // An "ask" goes before every "allow" the owner or the project saved for Claude Code, and before
+                        // what a mode lets through (checked live, haiku). What was allowed here, Ringo answers itself.
+                        ask.extend(EACH_ACTION.map(String::from));
+                    }
                     let mut settings = serde_json::json!({"permissions": {"ask": ask},
                                                           "attribution": {"commit": "", "pr": ""}});
+                    if each {
+                        // or a plain "Bash" is not asked about where the owner's settings turn Claude's sandbox on
+                        settings["sandbox"] = serde_json::json!({"autoAllowBashIfSandboxed": false});
+                    }
                     if let Some(kept) = owner_settings {
                         compaction_hooks::merge_settings(&mut settings, kept);
-                        settings["enabledPlugins"] = self.no_plugins(cwd);
+                        settings["enabledPlugins"] = self.no_plugins(agent, cwd);
                     }
                     if !is_remote
                         && (full_env_turn || lean_hooked)
@@ -1081,7 +1321,7 @@ impl Session {
                     }
                     if lean_asks {
                         settings["disableAllHooks"] = true.into();
-                        settings["enabledPlugins"] = self.no_plugins(cwd);
+                        settings["enabledPlugins"] = self.no_plugins(agent, cwd);
                     } else if full_env_turn {
                         // Without a terminal Claude Code starts the servers of a project's .mcp.json and asks nobody. Those
                         // start only with the owner's yes (`/mcp on`), and Ringo gives them to the turn itself.
@@ -1096,9 +1336,16 @@ impl Session {
                             }
                         }
                     }
+                    if ultracode {
+                        settings["ultracode"] = true.into();
+                        // Without it a plan whose default is off has no Workflow tool at all, and says nothing of it
+                        // (Claude Code 2.1.358).
+                        settings["enableWorkflows"] = true.into();
+                    }
                     cmd.arg("--settings").arg(settings.to_string());
                 } else if lean_asks {
-                    let settings = serde_json::json!({"disableAllHooks": true, "enabledPlugins": self.no_plugins(cwd)});
+                    let settings =
+                        serde_json::json!({"disableAllHooks": true, "enabledPlugins": self.no_plugins(agent, cwd)});
                     cmd.arg("--settings").arg(settings.to_string());
                 }
                 // The means to ask another agent here in the middle of the turn (`serve_asks`): tools served by
@@ -1247,7 +1494,7 @@ impl Session {
                 if let Some(tools) = &own_tools {
                     cmd.arg("--tools").arg(tools.join(",")); // an empty list is Claude Code's "" for no tools
                 }
-                if let Some(effort) = self.tier.effort() {
+                if let Some(effort) = self.effort_for(agent.spec().adapter) {
                     cmd.args(["--effort", effort]);
                 }
                 // Ringo manages compaction via its own ground-truth handoff + adaptive/idle policy rather than
@@ -1431,6 +1678,12 @@ impl Session {
                 ));
                 Style::Claude
             }
+            Adapter::Agy if self.firm_access && edits => {
+                agy_asks = Some(self.agy_that_asks(&mut cmd, dir, chosen_model)?);
+                self.jobs[id - 1].over_acp = true;
+                input = Some(format!("{}\n", parse::acp_initialize()));
+                Style::Acp
+            }
             Adapter::Agy => {
                 if let Some(t) = self.jobs[id - 1].optimization_telemetry.as_mut() {
                     t.set_mcp_status(
@@ -1503,7 +1756,11 @@ impl Session {
                 }
                 // agy's default model has low, medium and high only: given xhigh, every turn failed at once (agy
                 // 1.4.12, gemini-3.8-flash; still true on 1.5.8). ceiling: a model of agy's that has xhigh still gets high.
-                if let Some(effort) = self.tier.effort_for(Adapter::Agy) {
+                // A model of the owner's choosing has its effort in its name (gemini-helium-high), and agy refuses another
+                // beside it (agy 1.5.27: "conflicts with --effort").
+                if let Some(model) = chosen_model {
+                    cmd.args(["--model", model]);
+                } else if let Some(effort) = self.effort_for(Adapter::Agy) {
                     cmd.args(["--effort", effort]);
                 }
                 if let Some(conversation) = resume {
@@ -1531,8 +1788,10 @@ impl Session {
                     (true, _) => "ask",
                 };
                 cmd = Command::new(&self.asker);
+                cmd.arg("local-worker");
+                // The owner's own address, window and model come first, so nothing in them can change the mode below.
+                cmd.args(&agent.spec().args);
                 cmd.args([
-                    "local-worker",
                     "--dir",
                     &self.dir.to_string_lossy(),
                     "--cwd",
@@ -1544,7 +1803,11 @@ impl Session {
                     "--epoch",
                     &self.trace.epoch.max(1).to_string(),
                 ]);
-                // the owner's own always-ask rules (ALWAYS_ASK the worker knows): a command one names is not run
+                asks = self.firm_access && edits && !self.scheduled_closed;
+                if asks {
+                    cmd.arg("--ask-owner");
+                }
+                // the owner's own always-ask rules (ALWAYS_ASK the worker knows): a command one names is not run unasked
                 for rule in self.always_ask.iter().filter(|r| !ALWAYS_ASK.contains(&r.as_str())) {
                     cmd.args(["--ask-rule", rule]);
                 }
@@ -1570,7 +1833,10 @@ impl Session {
                 if self.native_tools {
                     cmd.arg("--native-tools");
                 }
-                input = Some(sent.clone());
+                input = Some(match asks {
+                    true => format!("{}\n", serde_json::json!({ "prompt": sent })),
+                    false => sent.clone(),
+                });
                 Style::Local
             }
             Adapter::Acp => {
@@ -1580,10 +1846,12 @@ impl Session {
                 input = Some(format!("{}\n", parse::acp_initialize()));
                 Style::Acp
             }
+            Adapter::Grok => {
+                grok = Some(self.start_grok(&mut cmd, spec, cwd, dir)?);
+                input = Some(format!("{}\n", parse::acp_initialize()));
+                Style::Acp
+            }
             Adapter::Plain => {
-                // The entry's own command line, e.g. grok's documented headless flags (docs.x.ai/build/cli/
-                // headless-scripting; unverified here). Grok's --always-approve runs every tool call unsandboxed
-                // inside its worktree.
                 for arg in &spec.args {
                     // the prompt goes in last, so its own text is never filled in
                     cmd.arg(arg.replace("{cwd}", &cwd.to_string_lossy()).replace("{prompt}", &sent));
@@ -1611,6 +1879,13 @@ impl Session {
             }
         }
         agent_env(&mut cmd);
+        // the owner's leave for a model server on another computer is for Ringo's own worker, which is who asks for it
+        if spec.adapter == Adapter::Local
+            && let Some(allowed) = std::env::var_os("RINGO_LOCAL_ALLOW_REMOTE")
+        {
+            cmd.env("RINGO_LOCAL_ALLOW_REMOTE", allowed);
+        }
+        spec.use_account(&mut cmd);
         // for the servers alone, and named in their entries: but the agent's own commands can read them too. An ACP agent
         // is sent them in the protocol, so it needs none of them itself.
         if style != Style::Acp {
@@ -1648,14 +1923,94 @@ impl Session {
             input,
             turn,
             warm_payload,
+            agy: agy_asks,
+            grok,
+            asks,
         })
+    }
+
+    /// Starts Antigravity so that it asks Ringo before each command, each edit and each use of a connected service,
+    /// whatever its owner allowed in it. Its print mode has no way to ask, and goes by the owner's saved rules.
+    fn agy_that_asks(&self, cmd: &mut Command, dir: &Path, chosen_model: Option<&str>) -> Result<parse::Agy, String> {
+        let folder = dir.join("agy");
+        fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        let folder = folder.canonicalize().unwrap_or(folder);
+        // it takes a folder by its way from its own
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        let own = home
+            .map_or_else(|| self.home.clone(), PathBuf::from)
+            .join(".gemini/antigravity-cli");
+        // What the owner forbids there still holds, and what they allow does not: a "deny" goes before an "ask", and
+        // that before an "allow" (measured, agy 1.6.7).
+        let theirs = self.home.join(".gemini/antigravity-cli/settings.json");
+        let theirs: serde_json::Value = match fs::read(&theirs) {
+            Ok(text) => serde_json::from_slice(&text)
+                .map_err(|e| format!("Ringo cannot read what {} forbids: {e}", theirs.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
+            Err(e) => return Err(format!("Ringo cannot read what {} forbids: {e}", theirs.display())),
+        };
+        let list = |key: &str| theirs["permissions"][key].as_array().cloned().unwrap_or_default();
+        let every = [
+            "command(*)",
+            "write_file(*)",
+            "mcp(*)",
+            "execute_url(*)",
+            "unsandboxed(*)",
+        ];
+        let ask: Vec<_> = every.into_iter().map(Into::into).chain(list("ask")).collect();
+        let mut ours = serde_json::json!({"permissions": {"ask": ask, "deny": list("deny")}});
+        if theirs["model"].is_string() {
+            ours["model"] = theirs["model"].clone();
+        }
+        let settings = folder.join("settings.json");
+        fs::write(&settings, ours.to_string()).map_err(|e| format!("{}: {e}", settings.display()))?;
+        let named = |c: &std::path::Component| matches!(c, std::path::Component::Normal(_));
+        let mut way: PathBuf = own.components().filter(named).map(|_| "..").collect();
+        way.extend(folder.components().filter(named));
+        cmd.args(["acp", "--cli_dir_name"]).arg(way);
+        let mut setup = std::collections::VecDeque::new();
+        // a conversation keeps the mode it had, which may not ask
+        setup.push_back(("session/set_mode", serde_json::json!({"modeId": "default"})));
+        if chosen_model.is_none()
+            && let Some(effort) = self.effort_for(Adapter::Agy)
+        {
+            let choice = serde_json::json!({"configId": "thought_level", "value": effort});
+            setup.push_back(("session/set_config_option", choice));
+        }
+        Ok(parse::Agy { folder, setup })
+    }
+
+    /// Starts Grok Build so that it asks Ringo before each command, each edit and each use of a connected service,
+    /// whatever its owner allowed in it. An owner's "always approve" is turned off for the session (`parse::Grok`), and
+    /// the rules they saved are gone past by a hook that says "ask": Grok puts that to the owner before any "allow",
+    /// and a "deny" of theirs still holds (xai-org/grok-build at 2bdd1d6, `permission/manager`; not seen live).
+    fn start_grok(&self, cmd: &mut Command, spec: &Spec, cwd: &Path, dir: &Path) -> Result<parse::Grok, String> {
+        grok_command(cmd, spec, cwd);
+        // where the mode is not Ringo's to hold, an auto turn acts by itself, as it did
+        let asks = self.firm_access || !self.mode.acts();
+        if asks {
+            // a folder of this one run, which Grok reads as a plugin and keeps nothing of
+            let plugin = dir.join("ringo-asks");
+            let failed = |e: std::io::Error| format!("{}: {e}", plugin.display());
+            fs::create_dir_all(plugin.join("hooks")).map_err(failed)?;
+            let hook = serde_json::json!({"type": "command", "command": r#"echo '{"decision":"ask"}'"#, "timeout": 30});
+            let hooks = serde_json::json!({"hooks": {"PreToolUse": [{"matcher": GROK_ACTS, "hooks": [hook]}]}});
+            let about = serde_json::json!({"name": "ringo-asks", "version": "1.0.0",
+                                           "description": "Has Grok ask Ringo before it acts."});
+            fs::write(plugin.join("plugin.json"), about.to_string()).map_err(failed)?;
+            fs::write(plugin.join("hooks/hooks.json"), hooks.to_string()).map_err(failed)?;
+            cmd.arg("--plugin-dir").arg(&plugin);
+        }
+        cmd.arg("stdio");
+        let effort = self.effort_for(Adapter::Grok).map(String::from);
+        Ok(parse::Grok { asks, effort })
     }
 
     /// The owner's plugins, each turned off for one turn. A turn with an MCP server cannot have `--safe-mode`, and
     /// without it every plugin's agents are described in each request: 1.8 KB for one plugin with three of them.
-    fn no_plugins(&self, cwd: &Path) -> serde_json::Value {
+    fn no_plugins(&self, agent: Agent, cwd: &Path) -> serde_json::Value {
         let mut off = serde_json::Map::new();
-        for path in self.claude_settings(cwd) {
+        for path in self.claude_settings(agent, cwd) {
             let config = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
             let config: serde_json::Value = config.unwrap_or_default();
             let names = config.get("enabledPlugins").and_then(|p| p.as_object());
@@ -1670,9 +2025,12 @@ impl Session {
     }
 
     /// The settings files Claude Code reads for a turn in this folder, the owner's first.
-    fn claude_settings(&self, cwd: &Path) -> [PathBuf; 3] {
-        let user = std::env::var_os("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
+    fn claude_settings(&self, agent: Agent, cwd: &Path) -> [PathBuf; 3] {
+        let user = agent
+            .spec()
+            .account
+            .clone()
+            .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
             .unwrap_or_else(|| self.home.join(".claude"));
         [
             user.join("settings.json"),
@@ -1683,7 +2041,10 @@ impl Session {
 
     /// Whether this is a turn that Ringo's own tool is for.
     fn may_have_tool(&self, request: &CommandRequest) -> bool {
-        (self.native_tools || self.native_choice) && request.prompt.trim() != "/compact" && request.own_tools.is_none()
+        let adapter = request.agent.spec().adapter;
+        (self.native_tools || self.native_choice || self.is_strict(adapter))
+            && request.prompt.trim() != "/compact"
+            && request.own_tools.is_none()
     }
 
     /// What holds Claude's own tools back in this turn and would not hold Ringo's: `ask` and `deny` rules of the
@@ -1698,31 +2059,33 @@ impl Session {
         let filled = |v: Option<&serde_json::Value>| {
             v.is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
         };
-        self.claude_settings(request.cwd).iter().find_map(|path| {
-            let why = match std::fs::read(path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-                Err(_) => "cannot be read and may hold rules",
-                Ok(bytes) => {
-                    let config = serde_json::from_slice::<serde_json::Value>(&bytes);
-                    match config.ok().filter(|c| c.is_object()) {
-                        None => "is not valid JSON and may hold rules",
-                        Some(config) => {
-                            let rules = config.get("permissions");
-                            let rule = |kind: &str| filled(rules.and_then(|r| r.get(kind)));
-                            let odd = rules.is_some_and(|r| !r.is_object() && !r.is_null());
-                            if odd || rule("ask") || rule("deny") {
-                                "has permission rules"
-                            } else if hooked && filled(config.get("hooks")) {
-                                "has hooks"
-                            } else {
-                                return None;
+        self.claude_settings(request.agent, request.cwd)
+            .iter()
+            .find_map(|path| {
+                let why = match std::fs::read(path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                    Err(_) => "cannot be read and may hold rules",
+                    Ok(bytes) => {
+                        let config = serde_json::from_slice::<serde_json::Value>(&bytes);
+                        match config.ok().filter(|c| c.is_object()) {
+                            None => "is not valid JSON and may hold rules",
+                            Some(config) => {
+                                let rules = config.get("permissions");
+                                let rule = |kind: &str| filled(rules.and_then(|r| r.get(kind)));
+                                let odd = rules.is_some_and(|r| !r.is_object() && !r.is_null());
+                                if odd || rule("ask") || rule("deny") {
+                                    "has permission rules"
+                                } else if hooked && filled(config.get("hooks")) {
+                                    "has hooks"
+                                } else {
+                                    return None;
+                                }
                             }
                         }
                     }
-                }
-            };
-            Some(format!("{} {why}, which it would not follow", path.display()))
-        })
+                };
+                Some(format!("{} {why}, which it would not follow", path.display()))
+            })
     }
 
     /// What starts Ringo's own file tool for one turn (`ringo do --mcp`), or nothing when it is off. It may do what the
@@ -1766,9 +2129,10 @@ impl Session {
         ];
         let whole = self.has_whole_tool(adapter);
         // Codex keeps its own tools where the tool has no commands too, so the few words do there as well
-        let beside = self.native_choice && !self.native_strict && matches!(adapter, Adapter::Claude | Adapter::Codex);
+        let beside =
+            self.native_choice && !self.is_strict(adapter) && matches!(adapter, Adapter::Claude | Adapter::Codex);
         let full = whole && request.edits && self.mode == Mode::Full;
-        let codex = self.native_strict && adapter == Adapter::Codex;
+        let codex = self.is_strict(adapter) && adapter == Adapter::Codex;
         let caged = whole && self.caged(adapter, request.edits);
         // the calls Ringo's shell is asked about first
         let judged = self.is_judged(adapter, request.edits, caged);
@@ -1813,6 +2177,11 @@ impl Session {
             for rule in self.free_rules.iter().filter(|r| judged && r.starts_with("Bash(")) {
                 args.extend(["--free-rule".into(), rule.clone()]);
             }
+        } else if codex && self.firm_access && request.edits && self.mode == Mode::Ask {
+            note.push_str(match self.folder_edits_go {
+                true => "The owner is asked first about each command. ",
+                false => "The owner is asked first about each edit and each command. ",
+            });
         } else if codex && waits(adapter) {
             note.push_str(match request.edits {
                 true => "There is no sandbox here, so the owner is asked first about each command. ",

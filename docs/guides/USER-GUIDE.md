@@ -128,9 +128,10 @@ agent's settings.
 | `full` | run any command on your machine, except those an always-ask rule names |
 
 Shift-Tab cycles the first three, `/mode ask|auto|read|full` sets one, and `/auto` turns auto on (never off: `/mode ask` does). A new mode
-applies to the turns started after it and is remembered for next time. Codex cannot stop to ask, so in `ask` mode it
-changes files in this folder but has no network. Grok runs only as `@grok!` in `auto` mode. Its tools run
-with automatic approval inside the job's worktree.
+applies to the turns started after it and is remembered for next time. This mode is the one that counts: what you
+allowed for good in an agent's own app does not carry over ([how, agent by
+agent](../reference/SHELL.md#modes-and-permissions)). Grok works in both `ask` and `auto` modes. Ringo checks
+its tool requests against the current mode.
 
 `full` is never remembered and has to be typed. It works when Ringo was started with `RINGO_NATIVE_TOOLS=1`, where
 agents have Ringo's own tool beside theirs. The access is that tool's: Ringo passes each command, keeps a record of it, and
@@ -180,7 +181,8 @@ Each agent runs on its own default model until you choose another, from those yo
 Ringo remembers your choice, and each turn's first line names the model at work (` claude  #3 · claude-opus-5-5`).
 If your plan does not include a model, the turn says so when it starts, and Ringo says which choice it came from.
 `/ask`, `/review`, `/design` and `/research` run on the backend, which takes a model too: `/backend claude@opus`. So
-one model can write the code and another can review it. agy chooses its own model.
+one model can write the code and another can review it. agy takes a model from its own list (`agy models`), and the effort is part
+of that name (`/model agy gemini-helium-high`).
 
 ## Bring an agent of your own
 

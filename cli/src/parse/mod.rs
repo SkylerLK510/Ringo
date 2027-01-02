@@ -24,9 +24,15 @@ pub use types::{
 
 use crate::limits::{self, Clock, Limit};
 use acp::AcpState;
+pub use acp::Agy;
+pub use acp::Grok;
+pub(crate) use acp::{acp_efforts, acp_models};
 use agy::AgyState;
 use claude::ClaudeState;
 use codex::CodexState;
+use ringo_logs::Ran;
+use ringo_logs::show::{middle_cut, output_of};
+use ringo_safety::secrets::text_without_secrets;
 use serde_json::Value;
 
 pub(super) type DefaultEffort = dyn Fn(Option<&str>) -> Option<String> + Send;
@@ -260,6 +266,10 @@ pub(super) const NEW_FILE_PREVIEW: usize = 4;
 
 pub struct Parser {
     pub(crate) capture_commands: bool,
+    /// Tell each command in full with what it printed, before its step.
+    pub(crate) show_output: bool,
+    /// The program waits for the owner's answers on its stdin, though its kind has no such way by itself.
+    pub(crate) asks: bool,
     style: Style,
     line_number: usize,
     pub(super) reply: String,
@@ -483,12 +493,33 @@ impl Parser {
 }
 
 /// What a tool call came to, for its line: an error's first line; how much a search or a read found.
-pub(super) fn outcome(tool: &str, result: &Value, ok: bool) -> String {
-    let text = match result.get("content") {
+fn result_text(result: &Value) -> String {
+    match result.get("content") {
         Some(Value::String(t)) => t.clone(),
         Some(Value::Array(parts)) => parts.iter().map(|p| s(p, "text")).collect::<Vec<_>>().join("\n"),
         _ => String::new(),
-    };
+    }
+}
+
+/// A command and what it printed, without what looks like a secret and cut in the middle when it is long.
+pub(super) fn printed(command: &str, output: String) -> Note {
+    const MOST: usize = 32_000;
+    let command = command.to_string();
+    let how = String::new();
+    let shown = text_without_secrets(&command);
+    let output = output_of(
+        &Ran { command, how, output },
+        crate::workbench::sight::home().as_deref(),
+    );
+    Note::Printed(
+        format!("$ {}\n{}", shown.trim(), middle_cut(&output, MOST))
+            .trim_end()
+            .to_string(),
+    )
+}
+
+pub(super) fn outcome(tool: &str, result: &Value, ok: bool) -> String {
+    let text = result_text(result);
     let text = text.replace("<tool_use_error>", "").replace("</tool_use_error>", "");
     let (first, n) = (text.trim().lines().next().unwrap_or(""), text.trim().lines().count());
     let lines = |what: &str| format!(" · {n} {what}{}", if n == 1 { "" } else { "s" });
@@ -557,6 +588,23 @@ impl Permission {
             node: None,
             text: self.waits_for(),
         }
+    }
+
+    /// Has the owner decide about what this call to Ringo's own tool changes in the folder it works in, `root`, too.
+    pub(crate) fn with_edits(&mut self, root: &std::path::Path, state: Option<&std::path::Path>) {
+        use crate::workbench::gate;
+        let besides = self.wants.said();
+        self.wants.edits = gate::edits(&self.input, root, state);
+        if self.wants.edits.is_empty() {
+            return;
+        }
+        // what changes is in the lines of the call
+        let steps = gate::steps_of(&self.input);
+        self.what = match besides.is_empty() {
+            true => steps,
+            false => format!("{besides}\n\n{steps}"),
+        };
+        self.rule = self.wants.rules().join(", ");
     }
 
     pub(crate) fn waits_for(&self) -> String {
@@ -771,6 +819,8 @@ impl Parser {
     pub fn new(style: Style) -> Parser {
         Parser {
             capture_commands: false,
+            show_output: false,
+            asks: false,
             style,
             line_number: 0,
             reply: String::new(),
@@ -804,6 +854,30 @@ impl Parser {
         resume: Option<String>,
     ) -> Parser {
         self.acp = AcpState::start(cwd, prompt, mcp_servers, resume);
+        self
+    }
+
+    /// The same turn of Antigravity's.
+    pub fn with_agy(mut self, agy: Option<Agy>) -> Parser {
+        self.acp.agy = agy;
+        self
+    }
+
+    /// The same turn of Grok Build's.
+    pub fn with_grok(mut self, grok: Option<Grok>) -> Parser {
+        self.acp.grok = grok;
+        self
+    }
+
+    /// The same turn on the model the owner chose.
+    pub fn on_model(mut self, model: Option<String>) -> Parser {
+        self.acp.model = model;
+        self
+    }
+
+    /// Has a command that an ACP agent ran without a question said.
+    pub fn telling_unasked(mut self, tells: bool) -> Parser {
+        self.acp.tells_unasked = tells;
         self
     }
 

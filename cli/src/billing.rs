@@ -158,10 +158,13 @@ fn today() -> String {
 /// The account an agent's turns would bill: its own, or that of the agent a specialist is made from.
 fn account_of(agent: Agent) -> Option<&'static str> {
     let spec = agent.spec();
+    if spec.account.is_some() {
+        return None; // an account of its own is signed in to, and a key chosen for the other one never goes there
+    }
     let account = match spec.adapter {
         Adapter::Claude => ACCOUNTS[0],
         Adapter::Codex => ACCOUNTS[1],
-        Adapter::Agy | Adapter::Local | Adapter::Plain | Adapter::Acp => return None,
+        Adapter::Agy | Adapter::Local | Adapter::Plain | Adapter::Acp | Adapter::Grok => return None,
     };
     // another program that only speaks the same protocol gets no key
     let program = Path::new(&spec.program).file_stem()?.to_str()?;
@@ -704,17 +707,133 @@ pub fn snapshot(root: &Path) -> Result<BillingSnapshot, String> {
     })
 }
 
-/// Whether a message holds what looks like a model provider's key.
+/// Whether a message holds what looks like an API key, secret token, private key, or credential URL.
 pub fn typed_key(text: &str) -> bool {
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-        .any(|word| {
-            let known = ["sk-ant-", "sk-proj-", "sk-svcacct-", "AIzaSy", "xai-"];
-            let old = |w: &str| {
-                w.strip_prefix("sk-")
-                    .is_some_and(|k| k.len() >= 40 && k.bytes().all(|b| b.is_ascii_alphanumeric()))
-            };
-            word.len() >= 30 && (known.iter().any(|k| word.starts_with(k)) || old(word))
-        })
+    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
+        return true;
+    }
+    if has_bearer_token(text) || has_credential_url(text) {
+        return true;
+    }
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .map(|w| w.trim_matches('.'))
+        .any(looks_like_secret_token)
+}
+
+fn looks_like_secret_token(word: &str) -> bool {
+    const LONG_PREFIXES: &[(&str, usize)] = &[
+        ("sk-ant-", 30),
+        ("sk-proj-", 30),
+        ("sk-svcacct-", 30),
+        ("sk-or-v1-", 30),
+        ("AIzaSy", 30),
+        ("xai-", 30),
+        ("ghp_", 36),
+        ("gho_", 36),
+        ("ghu_", 36),
+        ("ghs_", 36),
+        ("ghr_", 36),
+        ("github_pat_", 30),
+        ("sk_live_", 24),
+        ("rk_live_", 24),
+        ("xoxb-", 24),
+        ("xoxp-", 24),
+        ("xoxa-", 24),
+        ("xoxr-", 24),
+        ("xoxs-", 24),
+        ("hf_", 30),
+        ("glpat-", 24),
+        ("npm_", 36),
+        ("pypi-", 30),
+        ("SG.", 30),
+        ("gsk_", 30),
+        ("pplx-", 30),
+    ];
+    if LONG_PREFIXES
+        .iter()
+        .any(|(prefix, min_len)| word.len() >= *min_len && word.starts_with(prefix))
+    {
+        return true;
+    }
+    // AWS access key IDs: AKIA / ASIA + 16 uppercase alphanumeric characters.
+    if word.len() == 20
+        && (word.starts_with("AKIA") || word.starts_with("ASIA"))
+        && word[4..].bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return true;
+    }
+    // Legacy OpenAI keys: `sk-` followed by >= 40 ASCII alphanumeric characters.
+    word.strip_prefix("sk-")
+        .is_some_and(|k| k.len() >= 40 && k.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+fn has_bearer_token(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+    while let Some(word) = words.next() {
+        if word.eq_ignore_ascii_case("bearer")
+            && let Some(next) = words.next()
+        {
+            let token = next.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '}'));
+            if token.len() >= 24
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'='))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_credential_url(text: &str) -> bool {
+    const SCHEMES: &[&str] = &[
+        "postgres://",
+        "postgresql://",
+        "mysql://",
+        "mariadb://",
+        "mongodb://",
+        "mongodb+srv://",
+        "redis://",
+        "rediss://",
+        "amqp://",
+        "amqps://",
+    ];
+    for word in text.split_whitespace() {
+        // wherever in the word it begins: `DATABASE_URL=postgres://…` and `url:"postgres://…"` too
+        let lower = word.to_ascii_lowercase();
+        let Some(start) = SCHEMES.iter().find_map(|s| Some(lower.find(s)? + s.len())) else {
+            continue;
+        };
+        let end = |c: char| matches!(c, '/' | '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';');
+        let authority = word[start..].split(end).next().unwrap_or_default();
+        if let Some((userinfo, host)) = authority.rsplit_once('@')
+            && !host.is_empty()
+            && let Some((_, pass)) = userinfo.split_once(':')
+            && !pass.is_empty()
+            && !stands_for_one(pass)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether this is where a password goes, and not one: `${DB_PASS}`, `$DB_PASS`, `{password}` or `[REDACTED]`.
+fn stands_for_one(password: &str) -> bool {
+    let inside = |open: &str, close: char| {
+        password
+            .strip_prefix(open)
+            .and_then(|p| p.strip_suffix(close))
+            .is_some()
+    };
+    let variable = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    };
+    inside("${", '}') || inside("{", '}') || inside("[", ']') || password.strip_prefix('$').is_some_and(variable)
 }
 
 #[cfg(test)]
@@ -935,6 +1054,38 @@ mod tests {
     #[test]
     fn a_key_in_a_message_is_told_from_ordinary_words() {
         assert!(typed_key(&format!("use sk-ant-{} please", "a1".repeat(20))));
+        assert!(typed_key(&format!("token ghp_{}", "a1B2".repeat(9))));
+        assert!(typed_key("AKIAIOSFODNN7EXAMPLE"));
+        assert!(typed_key(&format!("stripe sk_live_{}", "9z8y".repeat(6))));
+        assert!(typed_key(&format!("slack xoxb-{}", "1234567890-abcdef123456")));
+        assert!(typed_key(&format!("openrouter sk-or-v1-{}", "ab12".repeat(8))));
+        assert!(typed_key(&format!("hf_{}", "a1b2c3".repeat(6))));
+        assert!(typed_key(&format!("glpat-{}", "a1b2c3d4e5f6g7h8i9j0")));
+        assert!(typed_key(&format!("npm_{}", "a1b2".repeat(9))));
+        assert!(typed_key(&format!("pypi-{}", "a1b2c3".repeat(6))));
+        assert!(typed_key(&format!("SG.{}.{}", "a1b2c3d4e5f6g7h8", "z9y8x7w6v5u4t3s2")));
+        assert!(typed_key(&format!("gsk_{}", "a1b2c3".repeat(6))));
+        assert!(typed_key(&format!("pplx-{}", "a1b2c3".repeat(6))));
+        assert!(typed_key(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----"
+        ));
+        assert!(typed_key(
+            "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc"
+        ));
+        assert!(typed_key(
+            "connect to postgres://admin:s3cr3tPass@db.internal:5432/prod"
+        ));
+        assert!(typed_key("DATABASE_URL=postgres://admin:s3cr3tPass@db.internal/prod"));
+        assert!(typed_key("export DB_URL=\"mongodb+srv://me:s3cr3tPass@db.internal\""));
+        assert!(!typed_key("DATABASE_URL=postgres://localhost:5432/development"));
+        assert!(!typed_key("connect to postgres://db.internal:5432/prod"));
+        for written in ["${DB_PASS}", "$DB_PASS", "{password}", "[REDACTED]", "<password>"] {
+            let url = format!("postgres://app:{written}@localhost:5432/app");
+            assert!(!typed_key(&url), "{url}");
+        }
+        assert!(typed_key("postgres://app:$ecret@localhost:5432/app"));
+        assert!(!typed_key("Authorization: Bearer short"));
+        assert!(!typed_key("AKIA is the AWS prefix"));
         assert!(!typed_key(
             "why does sk-learn-pipeline-with-a-very-long-name-fail in ci"
         ));

@@ -144,6 +144,7 @@ refused:
 - It works in its own copy of the folder. Its reply comes as it is written.
 - Each action it asks about is put to you, in auto mode as well, with the command or input, the text and the files that it
   names. A very long part is cut, and says so.
+- `/model mybot NAME` puts it on one of the models it lists, if it lists any. A name it does not offer stops the turn.
 - The tokens it used are unknown, because the protocol does not tell them.
 - Sign it in with its own command. Ringo uses only a login that the agent saved (the method `cached_token`), never a key
   or a browser.
@@ -596,10 +597,22 @@ One switch sets how far every agent may act without asking; it applies to the tu
 
 | Mode | Claude | Codex |
 |---|---|---|
-| `ask` (the default) | reads, and edits files in its folder (yours, or its copy), freely: Claude Code's accept-edits mode, in which plain file commands such as `mkdir` there run without asking; every other action waits for you: a command such as `curl`, `gh` or `npm`, a connector call, a file outside its folder | works inside its sandbox (`workspace-write`: edits in its folder, no network); what the sandbox refuses waits for you, a command or a file change at a time |
+| `ask` (the default) | reads, and edits files in its folder (yours, or its copy), freely; every other action waits for you: a command such as `curl`, `gh` or `npm`, a connector call, a file outside its folder | works inside its sandbox (`workspace-write`: edits in its folder, no network); what the sandbox refuses waits for you, a command or a file change at a time |
 | `auto` | Claude Code's auto mode: it acts on its own and its safety review blocks what is dangerous; what that review blocks repeatedly, and what an always-ask rule names, waits for you | approvals `on-request` with Codex's own reviewer answering them (`approvalsReviewer: auto_review`, what `--approve-for-me` sets), and the network on in the sandbox, for git, gh and installs, on every turn, a resumed one too |
 | `read` | no edits, no commands, no connectors; `@agent!` is refused | read-only sandbox; `@agent!` is refused |
 | `full` | commands run at once with no sandbox, through Ringo's own tool only; an always-ask rule still waits for you. Needs `RINGO_NATIVE_TOOLS=1` ([Full access](NATIVE-TOOLS.md#full-access)) | the same |
+
+**Ringo's mode is the one that counts.** What you allowed for good in an agent's own app does not carry over:
+
+| Agent | How its own saved rules are held back |
+|---|---|
+| Claude | Every action comes to Ringo first. Ringo lets edits in the folder through in ask mode and asks you for the rest |
+| Codex | A `*.rules` file of its own lets commands out of its sandbox unasked. Where one holds a rule, Codex loses its own shell and works through Ringo's tool. On another machine Ringo cannot do that, so the turn is refused |
+| Grok | Ringo checks tool requests against the current mode. If you decline a request, Grok can continue the turn |
+| Antigravity | It runs with a settings folder of Ringo's, so it asks. Your login and its conversations stay. After a no, it ends its turn |
+| `@ollama` | Ringo runs its tools, so nothing is saved elsewhere. It asks before a command |
+| Agents you add that speak ACP | Their questions come to you. An action their own settings let through is not asked about, and Ringo cannot stop it; the turn's log says so in ask mode |
+| Agents you add that do not | They cannot ask, so they are refused in ask mode. Use auto mode for them |
 
 With `RINGO_NATIVE_TOOLS=1` both agents have Ringo's own tool [beside theirs](NATIVE-TOOLS.md#beside-an-agents-own-tools).
 In `read` mode that tool may run commands on macOS and Linux, in Ringo's sandbox: they write nothing here and have no network.
@@ -1389,14 +1402,18 @@ before `turn/completed` is counted from its last `thread/tokenUsage/updated`, so
   result: Claude Code sends each permission request to Ringo (`--permission-prompt-tool stdio`, the channel the
   Agent SDK uses; `--permission-prompts host` alone denies them) and Ringo writes your answer back. A request Ringo
   does not serve is refused at once, so a turn never waits on it. Codex's app-server sends its command and file
-  approvals in ask mode and those of its MCP tools, and any other request is refused in the same way. agy cannot ask.
+  approvals in ask mode and those of its MCP tools, and any other request is refused in the same way. agy asks in
+  turns that may edit (`agy acp`); in a read turn it cannot, and its deny rules hold.
 - **Turns in your folder** run where you started `ringo`, continuing the agent's conversation, one at a time for
   each agent: Codex
   with `workspace-write` (edits and commands inside the folder, no network; in auto mode the network and Codex's own
-  reviewer for its approval requests), Claude with `acceptEdits` in ask mode and auto mode in auto mode (edits in the
-  folder allowed; any other command waits for you, or for its review), agy with session-only permission rules: an
-  edits turn allows `write_file(*)` and `command(*)`, and in auto mode `mcp(*)` too (ask mode holds the owner's MCP
-  servers back, since agy cannot ask); every mode denies `unsandboxed(*)` and `execute_url(*)` (measured with agy
+  reviewer for its approval requests), Claude with its `default` mode in ask mode, where Ringo itself says yes to
+  edits in the folder, and auto mode in auto mode (any other command waits for you, or for its review), agy through
+  `agy acp` with a settings folder of Ringo's in which every tool asks (`--cli_dir_name`): in ask mode edits in the
+  folder go and the rest waits for you, in auto mode only an edit outside the folder or of a settings folder (`.git`,
+  `.claude`, `.vscode` and the like) waits, and what an always-ask rule names: commands and connectors go. What you
+  deny in agy's own settings stays denied. If agy did not take that folder, the turn is stopped. Its read turns, and turns that Ringo does not hold to
+  its mode, use session-only permission rules, which deny `unsandboxed(*)` and `execute_url(*)` (measured with agy
   1.5.8: headless cannot prompt, a tool without an allow rule is auto-denied, and deny wins over allow). Only the
   bare `write_file(*)` wildcard matches — every path-scoped variant was denied even inside the working folder — and
   `command(*)` writes outside the folder too, so agy's sandbox is a network one; the real floor is these deny rules
@@ -1430,9 +1447,7 @@ before `turn/completed` is counted from its last `thread/tokenUsage/updated`, so
   see and answers anyway (checked live with agy 1.4.11: no file appeared). Checked live: asked in a read-only turn to
   create a file, Claude and Codex both refused and no file appeared, but trying cost Claude 98k tokens and Codex 40k.
 - **Copies** (`@agent!`, or several agents at once) run in a worktree under Ringo's private state folder, made from
-  the folder as it is (its files as a commit no branch points at), with the same settings as a turn in the folder,
-  and Grok with `--always-approve` (every tool call approved, so it is not contained; its flags come from xAI's
-  documentation and are untested here). A worktree keeps parallel edits apart; it is not a security boundary.
+  the folder as it is (its files as a commit no branch points at), with the same settings as a turn in the folder. A worktree keeps parallel edits apart; it is not a security boundary.
 - **Applying:** `/apply` needs a finished job, checks the patch first, and applies it with `git apply` onto your
   files as they are, without staging or committing; where that does not apply and your tree is clean (you committed
   since), with `git apply --3way`. A conflict leaves your files and the job untouched.

@@ -649,7 +649,7 @@ pub fn next_best_after_limit(
     let remaining: Vec<Agent> = available
         .iter()
         .copied()
-        .filter(|a| !blocked.contains(a) && a.spec().read)
+        .filter(|a| !blocked.contains(a) && a.spec().read && !a.apart_from(limited))
         .collect();
     let default_next = *remaining.first()?;
     let decision = choose_auto_agent(receipts, &remaining, &[], default_next, repo, "unknown");

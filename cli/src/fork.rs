@@ -77,6 +77,7 @@ pub struct ForkResult {
 /// Calls Codex `app-server`'s `thread/fork` JSON-RPC method and returns the new forked thread id.
 /// Leaves the source thread untouched and enforces `timeout`.
 pub fn codex_thread_fork(
+    agent: Agent,
     program: &Path,
     cwd: &Path,
     thread_id: &str,
@@ -90,6 +91,7 @@ pub fn codex_thread_fork(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     agent_env(&mut cmd);
+    agent.spec().use_account(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not start {}: {e}", program.display()))?;
@@ -395,7 +397,7 @@ impl Session {
                         // Native `thread/fork` runs before creating the new session dir so any
                         // failure leaves the first conversation untouched.
                         let new_tid =
-                            codex_thread_fork(&self.program(agent), &self.repo, tid, codex_turn_id, FORK_WAIT)?;
+                            codex_thread_fork(agent, &self.program(agent), &self.repo, tid, codex_turn_id, FORK_WAIT)?;
                         let key = (agent, new_tid.clone());
                         planned_threads.insert(agent, new_tid.clone());
                         if let Some(usage) = last_own.usage_after {
@@ -470,6 +472,7 @@ impl Session {
         forked.separate = self.separate;
         forked.mode = self.mode;
         forked.tier = self.tier;
+        forked.effort = self.effort;
         forked.web_access = self.web_access;
         forked.paused_connectors = self.paused_connectors.clone();
         forked.models = self.models.clone();
@@ -487,6 +490,8 @@ impl Session {
         forked.native_tools = self.native_tools;
         forked.native_choice = self.native_choice;
         forked.native_strict = self.native_strict;
+        forked.firm_access = self.firm_access;
+        forked.folder_edits_go = self.folder_edits_go;
         forked.observe_decisions = self.observe_decisions;
         forked.selected_task = self.selected_task.clone();
         forked.backend = self.backend.clone();

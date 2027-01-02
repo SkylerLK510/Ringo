@@ -72,7 +72,7 @@ fn own_rules(root: &Path, key: &str) -> Vec<String> {
     rules.filter_map(|r| r.as_str()).map(str::to_string).collect()
 }
 
-/// Claude Code tools that act outside the agent's turn, denied in every Claude turn Ringo starts.
+/// Claude Code tools that act outside the agent's turn, denied by default. Only Workflow can opt in through Ultracode.
 pub const OUT_OF_TURN_TOOLS: [&str; 16] = [
     "CronCreate",
     "CronDelete",
@@ -90,6 +90,19 @@ pub const OUT_OF_TURN_TOOLS: [&str; 16] = [
     "Workflow",
     "ListAgents",
     "SendMessage",
+];
+
+/// The tools of Ringo's own servers beside its file tool: they look things up in Ringo's record or hand a task to a turn
+/// Ringo starts and holds to the same access.
+pub(crate) const RINGOS_OWN: [&str; 8] = [
+    "mcp__ringo__ask_agent",
+    "mcp__ringo__ask_agents",
+    "mcp__ringo__handoff_agent",
+    "mcp__ringo_ctx__ringo_hydrate",
+    "mcp__ringo_ctx__ringo_evidence_search",
+    "mcp__ringo_ctx__ringo_ledger_read",
+    "mcp__ringo_tools__select_read",
+    "mcp__ringo_tools__batch_read",
 ];
 
 /// Full access is Ringo's own tool's: without it an agent would need its own shell unlocked, out of Ringo's hands.
@@ -235,7 +248,7 @@ pub fn always_asks(rules: &[String], p: &Permission) -> bool {
                 .iter()
                 .any(|t| t.typed.text().lines().any(|l| always_asks(rules, &as_bash(l))))
             || p.wants.reads.iter().any(|path| always_asks(rules, &file("Read", path)))
-            || p.wants.writes.iter().any(change);
+            || p.wants.writes.iter().chain(&p.wants.edits).any(change);
     }
     let command = (p.tool == "Bash")
         .then(|| p.input.get("command").and_then(|c| c.as_str()))

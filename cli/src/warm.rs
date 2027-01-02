@@ -150,7 +150,7 @@ pub(crate) struct WarmTurn {
     pub(crate) gate: Arc<Mutex<Gate>>,
     pub(crate) watch: Arc<Mutex<RetryWatch>>,
     pub(crate) cancel: Arc<AtomicBool>,
-    pub(crate) tx: Sender<Event>,
+    pub(crate) tx: crate::wake::EventSender,
 }
 
 /// Stops the child's process group only while the child has not been reaped: once it is, its pid (and group) may
@@ -832,7 +832,7 @@ if [ "$line" = 'first' ]; then
 fi
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1","modelUsage":{"claude-example":{"contextWindow":1000000}}}'
 done"#;
-        let (tx, rx) = channel();
+        let (tx, rx) = crate::wake::events();
         let turn = |id: usize| WarmTurn {
             id,
             dir: dir.clone(),
@@ -885,7 +885,7 @@ done"#;
     fn a_process_that_fails_before_its_reader_looks_still_says_why() {
         let dir = std::env::temp_dir().join(format!("ringo-warm-crash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (tx, rx) = channel();
+        let (tx, rx) = crate::wake::events();
         let turn = |id: usize| {
             let dir = dir.join(id.to_string());
             std::fs::create_dir_all(&dir).unwrap();
@@ -964,7 +964,7 @@ read -r _; echo 'Error: connect ECONNREFUSED 127.0.0.1:443' >&2; exit 1"#;
             echo '{"type":"system","subtype":"init","session_id":"s1","apiKeySource":"none"}'
             echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
         done"#;
-        let (tx, rx) = channel();
+        let (tx, rx) = crate::wake::events();
         let turn = |id| WarmTurn {
             id,
             dir: dir.clone(),
@@ -1029,7 +1029,7 @@ read -r _; echo 'Error: connect ECONNREFUSED 127.0.0.1:443' >&2; exit 1"#;
             echo '{"type":"system","subtype":"init","session_id":"s1","apiKeySource":"none"}'
             echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
         done"#;
-        let (tx, rx) = channel();
+        let (tx, rx) = crate::wake::events();
         let turn = |id| WarmTurn {
             id,
             dir: dir.clone(),

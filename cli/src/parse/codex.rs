@@ -2,7 +2,8 @@
 
 use super::{
     DefaultEffort, FAILED, NEW_FILE_PREVIEW, NULL, Note, Parser, Permission, PermissionKind, ReasoningScope, STEER_ID,
-    Tokens, WORK, bare_command, base_name, diff_rows, edit_step, preview, s, short, u, version_of, work_permission,
+    Tokens, WORK, bare_command, base_name, diff_rows, edit_step, preview, printed, s, short, u, version_of,
+    work_permission,
 };
 use crate::limits::{self, Limit, LimitKind};
 use serde_json::Value;
@@ -514,6 +515,12 @@ impl Parser {
                     notes.extend(looks);
                 } else {
                     let mark = if how.is_empty() { "" } else { FAILED };
+                    if self.show_output {
+                        notes.push(printed(
+                            bare_command(s(item, "command")),
+                            s(item, "aggregatedOutput").to_string(),
+                        ));
+                    }
                     notes.push(Note::Step(format!(
                         "{mark}$ {}{how}",
                         short(bare_command(s(item, "command")), 300)

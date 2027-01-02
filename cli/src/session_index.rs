@@ -14,11 +14,16 @@ use crate::trace::{AuditSummary, TraceChain};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 /// Sidecar file storing GUI session organization metadata (pin/archive/snooze/tags/label).
 pub const SESSION_META_FILE: &str = "session-meta.json";
+
+/// Where every session keeps its folder, as `Session::new` names it.
+pub fn sessions_dir(root: &Path) -> PathBuf {
+    crate::resolved(&root.join("shell"))
+}
 
 /// Triage bucket for the GUI Attention Inbox.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -156,7 +161,7 @@ struct CachedSession {
     searchable_text: String,
 }
 
-/// Incremental in-memory cache for `<state_root>/*/resume.json` so GPUI sidebar refreshes
+/// Incremental in-memory cache for `<state_root>/shell/*/resume.json` so GPUI sidebar refreshes
 /// avoid re-parsing unchanged session files.
 #[derive(Default)]
 pub struct SessionIndexCache {
@@ -172,10 +177,10 @@ impl SessionIndexCache {
     /// then applies `query` filters and sorting (pinned first, then newest `saved_unix`).
     pub fn query(&mut self, root: &Path, query: &SessionQuery) -> SessionIndexSnapshot {
         let now = limits::unix_now();
-        let meta_store = load_meta_store(root);
+        let meta_store = load_meta_store(root).unwrap_or_default();
         let mut live_ids = BTreeSet::new();
 
-        if let Ok(entries) = std::fs::read_dir(root) {
+        if let Ok(entries) = std::fs::read_dir(sessions_dir(root)) {
             for entry in entries.flatten() {
                 let dir = entry.path();
                 if !dir.is_dir() {
@@ -331,7 +336,7 @@ pub fn inspect_session(root: &Path, session_id: &str) -> Result<SessionDetail, S
     if session_id.is_empty() || session_id.contains(['/', '\\']) || session_id == "." || session_id == ".." {
         return Err("invalid session id".into());
     }
-    let dir = root.join(session_id);
+    let dir = sessions_dir(root).join(session_id);
     let resume = dir.join(crate::KEPT);
     let bytes = std::fs::read(&resume).map_err(|e| format!("session `{session_id}` not found: {e}"))?;
     let val: Value = serde_json::from_slice(&bytes).map_err(|e| format!("invalid resume.json: {e}"))?;
@@ -343,14 +348,14 @@ pub fn inspect_session(root: &Path, session_id: &str) -> Result<SessionDetail, S
         .map_or(0, |d| d.as_secs());
 
     let (mut record, _) = parse_session_record(session_id, &dir, &val, mtime_secs, now);
-    let meta_store = load_meta_store(root);
+    let meta_store = load_meta_store(root).unwrap_or_default();
     record.meta = meta_store.sessions.get(session_id).cloned().unwrap_or_default();
     record.snoozed = record.meta.snoozed_until_unix.is_some_and(|u| u > now);
 
     let copies = parse_copies(&val);
     let mut patch_stats = BTreeMap::new();
     for copy in &copies {
-        let patch_path = dir.join(format!("copy-{}", copy.old_id)).join("change.patch");
+        let patch_path = crate::turn_patch::patch_path(&dir.join("jobs").join(copy.old_id.to_string()));
         if let Ok(stats) = compute_patch_stats(&patch_path) {
             patch_stats.insert(copy.old_id, stats);
         }
@@ -388,7 +393,7 @@ pub fn update_meta(root: &Path, session_id: &str, f: impl FnOnce(&mut SessionMet
     let failed = |e: std::io::Error| format!("{}: {e}", path.display());
     std::fs::create_dir_all(root).map_err(failed)?;
     let _lock = state_file::lock(&path).map_err(failed)?;
-    let mut store = load_meta_store(root);
+    let mut store = load_meta_store(root)?;
     let entry = store.sessions.entry(session_id.to_string()).or_default();
     f(entry);
     let updated = entry.clone();
@@ -427,12 +432,15 @@ pub fn set_label(root: &Path, session_id: &str, label: Option<String>) -> Result
     })
 }
 
-fn load_meta_store(root: &Path) -> MetaStore {
+/// The kept pins, labels and tags. A file that cannot be read is an error, so a change never replaces it with an
+/// empty one.
+fn load_meta_store(root: &Path) -> Result<MetaStore, String> {
     let path = root.join(SESSION_META_FILE);
-    std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(MetaStore::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 fn attention_name(b: AttentionBucket) -> &'static str {
@@ -635,9 +643,9 @@ mod tests {
     #[test]
     fn incremental_index_search_pin_archive_and_detail() {
         let root = std::env::temp_dir().join(format!("ringo-sessions-{}", crate::task::request_id()));
-        let s1 = root.join("sess-alpha");
-        let s2 = root.join("sess-beta");
-        std::fs::create_dir_all(s1.join("copy-1")).unwrap();
+        let s1 = root.join("shell").join("sess-alpha");
+        let s2 = root.join("shell").join("sess-beta");
+        std::fs::create_dir_all(s1.join("jobs").join("1")).unwrap();
         std::fs::create_dir_all(&s2).unwrap();
 
         std::fs::write(
@@ -667,7 +675,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            s1.join("copy-1").join("change.patch"),
+            s1.join("jobs").join("1").join("change.patch"),
             "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n+fn a() {}\n+fn b() {}\n-fn old() {}\n",
         )
         .unwrap();
@@ -722,6 +730,15 @@ mod tests {
         assert_eq!((stats.files_changed, stats.additions, stats.deletions), (1, 2, 1));
         assert!(detail.trace_audit.chain_intact);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn a_damaged_meta_file_is_not_replaced() {
+        let root = std::env::temp_dir().join(format!("ringo-sessions-{}", crate::task::request_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(SESSION_META_FILE), "{ half").unwrap();
+        assert!(set_pinned(&root, "sess-alpha", true).is_err());
+        assert_eq!(std::fs::read_to_string(root.join(SESSION_META_FILE)).unwrap(), "{ half");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

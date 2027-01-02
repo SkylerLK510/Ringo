@@ -22,6 +22,14 @@ fn ask(prompt: &str) -> Option<String> {
     }
 }
 
+/// The agent's own sign-in, for the account it is on.
+fn login(agent: Agent, program: &std::path::Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(&agent.spec().login);
+    agent.spec().use_account(&mut cmd);
+    cmd
+}
+
 fn yes(prompt: &str) -> bool {
     ask(prompt).is_some_and(|a| a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes"))
 }
@@ -51,7 +59,7 @@ fn connect(agent: Agent, t: &Theme) -> bool {
                 if yes(&format!(
                     "  Open {name} now to sign in (sign in in the browser, then exit {name} to come back)? [y/n] "
                 )) {
-                    let _ = Command::new(program).args(&agent.spec().login).status(); // its own sign-in, if it has one
+                    let _ = login(agent, program).status(); // its own sign-in, if it has one
                 }
                 return true;
             }
@@ -64,7 +72,7 @@ fn connect(agent: Agent, t: &Theme) -> bool {
                     "  Starting `{name} {}`: finish signing in, then you come back here.",
                     agent.spec().login.join(" ")
                 );
-                let _ = Command::new(program).args(&agent.spec().login).status();
+                let _ = login(agent, program).status();
             }
             SignIn::No(why) => {
                 println!(
@@ -178,13 +186,8 @@ fn found(t: &Theme) -> Result<Option<Vec<Agent>>, String> {
     let mut optional = false;
     for agent in &known {
         let spec = agent.spec();
-        let mode = if agent.name() == "grok" {
-            " (auto mode only)"
-        } else {
-            ""
-        };
         if here.contains(agent) {
-            println!("  {} {:<7} {}{mode}", t.paint(t.ok, "✓"), agent.name(), spec.company);
+            println!("  {} {:<7} {}", t.paint(t.ok, "✓"), agent.name(), spec.company);
         } else if installed(agent) {
             optional = true;
             println!(
@@ -195,7 +198,7 @@ fn found(t: &Theme) -> Result<Option<Vec<Agent>>, String> {
             );
         } else {
             println!(
-                "  · {:<7} {}{mode} is not installed; to add it: {}",
+                "  · {:<7} {} is not installed; to add it: {}",
                 agent.name(),
                 spec.company,
                 spec.install
@@ -302,12 +305,7 @@ pub fn run() -> Result<Option<Vec<Agent>>, String> {
                     SignIn::Unknown => t.paint(t.dim, "· installed (status unknown)"),
                 }
             };
-            let mode = if agent.name() == "grok" {
-                " (auto mode only)"
-            } else {
-                ""
-            };
-            println!("  {:<8}{ver}  {status}{mode}", agent.name());
+            println!("  {:<8}{ver}  {status}", agent.name());
         }
         println!("\nAgents set up: {}.", names.join(", "));
         println!(
@@ -350,7 +348,7 @@ pub fn run() -> Result<Option<Vec<Agent>>, String> {
                         );
                     } else {
                         println!("  Starting `{target} {}`...", agent.spec().login.join(" "));
-                        let _ = Command::new(&program).args(&agent.spec().login).status();
+                        let _ = login(agent, &program).status();
                         connect(agent, &t);
                     }
                 } else {

@@ -5,6 +5,7 @@ use crate::{ringo_home, valid_model};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// How Ringo talks to an agent's program. The protocols are code; which agents use them, and how each one is
 /// installed, signed in and updated, is data: agents.json in the binary, plus the owner's own entries.
@@ -23,6 +24,8 @@ pub enum Adapter {
     /// Agent Client Protocol: JSON-RPC over the agent's stdin and stdout. Write turns in a copy only, until a
     /// version is shown to hold a read-only mode.
     Acp,
+    /// Grok Build over the same protocol (`grok agent stdio`), started so that it asks Ringo before it acts.
+    Grok,
 }
 
 /// One agent Ringo can drive.
@@ -55,6 +58,10 @@ pub struct Spec {
     /// Claude only: outside read mode its turns load the owner's Claude Code skills, plugins and connectors, which
     /// every other turn goes without (see `launch_agent`).
     pub skills: bool,
+    /// Another account of the owner's: the folder its sign-in is in, apart from the one the program uses by itself.
+    /// A Claude or Codex agent only. The owner chooses it for each thread. Ringo never gives it work by itself: not
+    /// when another's limit runs out, and not as a helper of another agent (see `Agent::apart_from`).
+    pub account: Option<PathBuf>,
 }
 
 /// A path as its owner typed it: `~/` is their home folder.
@@ -230,19 +237,34 @@ impl Spec {
             ));
         }
         let adapter_name = text("adapter").unwrap_or_else(|| "plain".to_string());
-        let adapter = Adapter::from_name(&adapter_name)
-            .ok_or_else(|| format!("{name}: no adapter `{adapter_name}` (codex, claude, agy, local, acp or plain)"))?;
+        let adapter = Adapter::from_name(&adapter_name).ok_or_else(|| {
+            format!("{name}: no adapter `{adapter_name}` (codex, claude, agy, grok, local, acp or plain)")
+        })?;
         let read = v.get("read").and_then(|b| b.as_bool()).unwrap_or(false);
         let instructions = text("instructions").filter(|p| !p.trim().is_empty());
         let skills = v.get("skills").and_then(|b| b.as_bool()).unwrap_or(false);
         adapter
             .protocol()
             .validate_spec(&name, read, instructions.is_some(), skills)?;
+        let account = text("account").filter(|p| !p.trim().is_empty()).map(PathBuf::from);
+        if let Some(folder) = &account {
+            if !custom || adapter.account_variable().is_none() {
+                return Err(format!(
+                    "{name}: only an agent of yours on Claude or Codex takes an \"account\""
+                ));
+            }
+            if !folder.is_absolute() {
+                return Err(format!("{name}: \"account\" must be a whole path"));
+            }
+        }
         let args = list("args")?;
-        if adapter == Adapter::Acp && args.iter().any(|a| a.contains("{prompt}")) {
+        if matches!(adapter, Adapter::Acp | Adapter::Grok) && args.iter().any(|a| a.contains("{prompt}")) {
             return Err(format!(
                 "{name}: an ACP agent takes no {{prompt}} in \"args\": Ringo sends the prompt over its input"
             ));
+        }
+        if adapter == Adapter::Local {
+            crate::local_agent::check_own_args(&args).map_err(|e| format!("{name}: {e}"))?;
         }
         let os = if cfg!(windows) { "windows" } else { "unix" };
         let installer = v
@@ -265,7 +287,15 @@ impl Spec {
             custom,
             instructions,
             skills,
+            account,
         })
+    }
+
+    /// Makes `cmd`, a run of this agent's program, sign in to the agent's own account.
+    pub fn use_account(&self, cmd: &mut Command) {
+        if let (Some(folder), Some(variable)) = (&self.account, self.adapter.account_variable()) {
+            cmd.env(variable, folder);
+        }
     }
 }
 
@@ -342,6 +372,12 @@ impl Agent {
         &self.spec().name
     }
 
+    /// Whether Ringo may not hand work from one to the other by itself, because one of them is on an account the owner
+    /// keeps apart (`Spec::account`). The owner still can.
+    pub fn apart_from(self, other: Agent) -> bool {
+        self != other && (self.spec().account.is_some() || other.spec().account.is_some())
+    }
+
     pub fn from_name(name: &str) -> Option<Agent> {
         // The local-model agent was briefly called `local` on this branch: that word is too common to name an agent
         // (`names_agent` would read "my local changes" as asking it), so a saved `local` means `ollama` now.
@@ -392,6 +428,52 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_model_of_the_owners_says_where_it_answers_and_nothing_else() {
+        let entry =
+            |args: &[&str]| serde_json::json!({"name": "my-model", "adapter": "local", "read": true, "args": args});
+        let good = [
+            "--url",
+            "http://127.0.0.1:1234/v1/chat/completions",
+            "--window",
+            "65536",
+            "--model",
+            "qwen",
+        ];
+        assert_eq!(Spec::from_json(&entry(&good), true).unwrap().args, good);
+        for bad in [
+            &["--mode", "auto"][..],
+            &["--url", "http://example.com/v1"],
+            &["--window", "12"],
+            &["--model"],
+            &["--model", "--mode"],
+        ] {
+            assert!(Spec::from_json(&entry(bad), true).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_account_kept_apart_is_a_claude_or_codex_agents_and_goes_to_its_program() {
+        let path = std::env::temp_dir().join("accounts").join("work");
+        let folder = path.to_str().unwrap();
+        let entry = |adapter: &str, folder: &str| {
+            let read = !matches!(adapter, "plain" | "acp");
+            serde_json::json!({"name": "work", "adapter": adapter, "read": read, "account": folder})
+        };
+        for (adapter, variable) in [("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")] {
+            let spec = Spec::from_json(&entry(adapter, folder), true).unwrap();
+            let mut cmd = Command::new("x");
+            spec.use_account(&mut cmd);
+            let set: Vec<_> = cmd.get_envs().collect();
+            assert_eq!(set, [(variable.as_ref(), Some(folder.as_ref()))]);
+            assert!(Spec::from_json(&entry(adapter, "work"), true).is_err(), "a whole path");
+            assert!(Spec::from_json(&entry(adapter, folder), false).is_err());
+        }
+        for adapter in ["plain", "acp", "agy", "local"] {
+            assert!(Spec::from_json(&entry(adapter, folder), true).is_err(), "{adapter}");
+        }
+    }
 
     #[test]
     fn an_acp_entry_with_a_prompt_in_its_arguments_is_refused_with_the_reason() {

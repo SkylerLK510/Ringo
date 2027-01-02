@@ -398,6 +398,11 @@ mod tests {
         assert!(agent_capability(claude(), Path::new("/bin/true"), true, &SignIn::Unknown, true, true).available());
     }
 
+    fn plain(name: &str) -> Agent {
+        let own = serde_json::json!({"name": name, "adapter": "plain", "program": "true"});
+        Agent::register(crate::Spec::from_json(&own, true).unwrap()).unwrap()
+    }
+
     #[test]
     fn token_reporting_is_partial_not_complete_and_plain_is_unknown() {
         let claude = agent_capability(
@@ -409,8 +414,14 @@ mod tests {
             false,
         );
         assert_eq!(claude.usage, UsageCoverage::Partial);
-        let grok = Agent::from_name("grok").unwrap();
-        let plain = agent_capability(grok, Path::new("/bin/true"), true, &SignIn::Unknown, true, false);
+        let plain = agent_capability(
+            plain("routing-uncounted"),
+            Path::new("/bin/true"),
+            true,
+            &SignIn::Unknown,
+            true,
+            false,
+        );
         assert_eq!(plain.usage, UsageCoverage::Unknown);
     }
 
@@ -463,8 +474,11 @@ mod tests {
 
     #[test]
     fn model_validation_names_the_adapter_limit() {
-        let grok = Agent::from_name("grok").unwrap();
-        assert!(model_problem(grok, "anything").unwrap().contains("none from Ringo"));
+        assert!(
+            model_problem(plain("routing-no-model"), "anything")
+                .unwrap()
+                .contains("none from Ringo")
+        );
         assert!(model_problem(claude(), "-bad").is_some());
         assert!(model_problem(claude(), "two words").is_some());
         assert!(model_problem(claude(), "opus").is_none());

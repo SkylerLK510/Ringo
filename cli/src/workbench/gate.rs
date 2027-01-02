@@ -63,6 +63,8 @@ pub struct Wants {
     /// Files and folders outside, by their full path.
     pub reads: Vec<String>,
     pub writes: Vec<String>,
+    /// Files it changes in the folder worked in, by their full path, where the owner is asked about those too (`edits`).
+    pub edits: Vec<String>,
 }
 
 fn yes_name(steps: &str) -> String {
@@ -178,6 +180,27 @@ pub fn wants(args: &Value, root: &Path, state: Option<&Path>) -> Wants {
     wants
 }
 
+/// The files a call changes in the folder worked in, `root`. One that is named by a symbol stands as that name.
+pub fn edits(args: &Value, root: &Path, state: Option<&Path>) -> Vec<String> {
+    let mut undos = 0;
+    let mut names = Vec::new();
+    for step in script::parse(&steps_of(args)) {
+        match step {
+            Step::Edit { addr, .. } => names.push(addr.name),
+            Step::Write { path, .. } => names.push(path),
+            Step::Move { from, to } => names.extend([from, to]),
+            Step::Undo => undos += 1,
+            _ => {}
+        }
+    }
+    names.extend(state.map_or(Vec::new(), |dir| super::state::undone(dir, undos)));
+    let inside = names.iter().filter(|name| tree::outside(root, name).is_none());
+    let mut out: Vec<String> = inside.map(|name| tree::spelled(&root.join(name.trim()))).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 impl Wants {
     /// Nothing the owner has a say in.
     pub fn is_empty(&self) -> bool {
@@ -187,6 +210,7 @@ impl Wants {
             && self.typing.is_empty()
             && self.reads.is_empty()
             && self.writes.is_empty()
+            && self.edits.is_empty()
     }
 
     /// The call as the owner decides about it, a line for each thing.
@@ -237,7 +261,7 @@ impl Wants {
                 None => return Vec::new(),
             }
         }
-        for (tool, paths) in [("Read", &self.reads), ("Edit", &self.writes)] {
+        for (tool, paths) in [("Read", &self.reads), ("Edit", &self.writes), ("Edit", &self.edits)] {
             if paths.iter().any(|p| sight::is_too_wide(Path::new(p))) {
                 return Vec::new();
             }

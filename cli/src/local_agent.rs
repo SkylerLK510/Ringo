@@ -97,11 +97,13 @@ pub struct LocalWorkerConfig {
     pub temperature: f64,
     pub resume: Option<String>,
     pub allow_writes: bool,
-    /// `run_command` is offered only when this is set (`--allow-commands` or `RINGO_LOCAL_COMMANDS=1`) and the mode is
-    /// `auto`. Unlike Codex and Claude Code, the local worker has no OS sandbox and no way to ask the owner: a command
-    /// it runs can do anything the owner's account can, so it is off unless the owner turns it on, and off in ask
-    /// mode, where a command waits for the owner's yes.
+    /// `run_command` is offered only when this is set. Unlike Codex and Claude Code, the local worker has no OS sandbox:
+    /// a command it runs can do anything the owner's account can. Without `owner` it has no way to ask, so it takes
+    /// commands in `auto` mode alone, and only when the owner turned them on (`--allow-commands` or
+    /// `RINGO_LOCAL_COMMANDS=1`).
     pub allow_commands: bool,
+    /// Ringo's shell, which answers before each edit and each command (`--ask-owner`).
+    pub owner: Option<Owner>,
     pub command_timeout_s: u64,
     pub compact_handoff: bool,
     /// Opt-in single-call answer-only route for fresh, read-only, single-file or self-contained prompts.
@@ -118,6 +120,49 @@ pub struct LocalWorkerConfig {
     pub ask_rules: Vec<String>,
     /// `--native-tools`: the workbench's steps in plain text (`workbench::local`) in place of the JSON tools.
     pub native_tools: bool,
+}
+
+/// Who answers for the owner: Ringo's shell, over this program's output and input.
+#[derive(Clone)]
+pub struct Owner {
+    /// What was asked so far, and where the answers come.
+    answers: std::sync::Arc<std::sync::Mutex<(u64, Box<dyn io::BufRead + Send>)>>,
+    /// The owner turned commands on for good.
+    commands_on: bool,
+}
+
+impl std::fmt::Debug for Owner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Owner {{ commands_on: {} }}", self.commands_on)
+    }
+}
+
+impl Owner {
+    /// Asks, and waits for the answer. The question has the form of Claude Code's. No answer is a no.
+    fn allows(&self, out: &mut impl Write, tool: &str, mut input: Value, rule: Value) -> bool {
+        input["turnedOn"] = self.commands_on.into();
+        let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+        let (asked, answers) = &mut *answers;
+        *asked += 1;
+        let id = format!("local-{asked}");
+        let ask = json!({"type": "control_request", "request_id": id, "request": {"subtype": "can_use_tool",
+            "tool_name": tool, "input": input,
+            "permission_suggestions": [{"type": "addRules", "behavior": "allow", "rules": [rule]}]}});
+        if emit(out, &ask).is_err() {
+            return false;
+        }
+        loop {
+            let mut line = String::new();
+            if !answers.read_line(&mut line).is_ok_and(|n| n > 0) {
+                return false;
+            }
+            let answer: Value = serde_json::from_str(&line).unwrap_or_default();
+            let response = &answer["response"];
+            if response["request_id"] == id.as_str() {
+                return response["response"]["behavior"] == "allow";
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +193,27 @@ pub fn run_cli(args: &[String]) -> i32 {
             2
         }
     }
+}
+
+/// Checks the `args` of a local model the owner added: where it answers, its window and its name. The rest of the
+/// worker's options are the shell's to set for each turn.
+pub(crate) fn check_own_args(args: &[String]) -> Result<(), String> {
+    let mut rest = args.iter();
+    while let Some(flag) = rest.next() {
+        if flag == "--allow-commands" {
+            continue;
+        }
+        let value = rest.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        match flag.as_str() {
+            "--url" => drop(LocalEndpoint::parse(value)?),
+            "--window" if value.parse::<u64>().is_ok_and(|n| n >= 1024) => {}
+            "--window" => return Err("--window must be 1024 tokens or more".into()),
+            "--model" if !value.trim().is_empty() && !value.starts_with('-') => {}
+            "--model" => return Err("--model needs a model name".into()),
+            _ => return Err(format!("a local model takes --url, --window and --model, not {flag}")),
+        }
+    }
+    Ok(())
 }
 
 fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
@@ -186,6 +252,7 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
     let mut mode = "read";
     let mut ask_rules = Vec::new();
     let mut native_tools = false;
+    let mut ask_owner = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -244,6 +311,7 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
                 ask_rules.push(args.get(i).ok_or("--ask-rule requires a rule")?.clone());
             }
             "--allow-commands" => allow_commands = true,
+            "--ask-owner" => ask_owner = true,
             "--native-tools" => native_tools = true,
             "--compact" => {
                 compact_handoff = true;
@@ -281,6 +349,15 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
 
     let prompt = match prompt {
         Some(p) => p,
+        // one line, as the owner's answers come after it
+        None if ask_owner => {
+            let mut line = String::new();
+            io::stdin()
+                .read_line(&mut line)
+                .map_err(|e| format!("failed to read prompt from stdin: {e}"))?;
+            let sent: Value = serde_json::from_str(&line).map_err(|e| format!("the prompt is no JSON line: {e}"))?;
+            sent["prompt"].as_str().unwrap_or_default().to_string()
+        }
         None => {
             let mut buf = String::new();
             io::stdin()
@@ -293,8 +370,18 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
         return Err("empty prompt".into());
     }
     let session_dir = session_dir.unwrap_or_else(|| cwd.join(".ringo-local"));
-    // in ask mode a command waits for the owner's yes, which the worker cannot ask for: it runs none
-    let allow_commands = allow_commands && mode == "auto";
+    let owner = (ask_owner && allow_writes).then(|| Owner {
+        answers: std::sync::Arc::new(std::sync::Mutex::new((0, Box::new(io::BufReader::new(io::stdin()))))),
+        commands_on: allow_commands,
+    });
+    // in ask mode a command waits for the owner's yes: with no way to ask for it the worker runs none
+    let allow_commands = match (&owner, native_tools) {
+        (Some(_), false) => true,
+        (Some(_), true) if mode == "ask" => true,
+        _ => allow_commands && mode == "auto",
+    };
+    // Ringo's own steps are put to the owner a block at a time, in ask mode; in auto mode they hold to the rules above
+    let owner = owner.filter(|_| !native_tools || mode == "ask");
     Ok(LocalWorkerConfig {
         session_dir,
         cwd,
@@ -314,6 +401,7 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
         prompt,
         ask_rules,
         native_tools,
+        owner,
     })
 }
 
@@ -364,7 +452,7 @@ fn run_worker_with_stream(
     let mut chain = TraceChain::open(&cfg.session_dir);
     let turn_uid = format!("e{}-#{}", cfg.epoch.max(1), cfg.turn_number.max(1));
     let threads_dir = cfg.session_dir.join("local_threads");
-    fs::create_dir_all(&threads_dir).map_err(|e| format!("create local_threads: {e}"))?;
+    crate::private_dir(&threads_dir)?;
 
     // The owner's words go into the state ledger in the shell (`Session::handoff`), never here: what reaches the
     // worker on stdin also carries Ringo's brief and record, other agents' replies among them, and none of that may
@@ -2437,6 +2525,7 @@ fn open_bench(cfg: &LocalWorkerConfig, state: PathBuf) -> Result<crate::workbenc
     own.resume = true;
     own.write = cfg.allow_writes;
     own.run = cfg.allow_writes && cfg.allow_commands;
+    own.asked = cfg.owner.is_some();
     own.ask_rules = crate::ALWAYS_ASK
         .iter()
         .map(|r| r.to_string())
@@ -2484,6 +2573,10 @@ fn native_steps(content: &str, tool_calls: &[Value], cut: bool) -> Option<crate:
     })
 }
 
+/// What the model is told of a no.
+const REFUSED: &str = "error: not done: the owner said no. Do not try it another way: go on without it, or say what is \
+                       left to do.";
+
 fn run_native_steps(
     bench: &mut crate::workbench::Workbench,
     steps: &str,
@@ -2492,6 +2585,12 @@ fn run_native_steps(
     out: &mut impl Write,
 ) -> String {
     use crate::workbench::Event;
+    if let Some(owner) = &cfg.owner {
+        let rule = json!({"toolName": crate::parse::WORK});
+        if !owner.allows(out, crate::parse::WORK, json!({ "steps": steps }), rule) {
+            return REFUSED.into();
+        }
+    }
     let reply = bench.call(steps);
     for event in reply.events {
         let line = match event {
@@ -2974,6 +3073,13 @@ fn execute_local_tool(
                 Ok(p) => p,
                 Err(e) => return format!("error: {e}"),
             };
+            if let Some(owner) = &cfg.owner {
+                let old = fs::read_to_string(&full).unwrap_or_default();
+                let input = json!({"file_path": full.to_string_lossy(), "old_string": old, "new_string": content});
+                if !owner.allows(out, "Edit", input, json!({"toolName": "Edit"})) {
+                    return REFUSED.into();
+                }
+            }
             if let Some(parent) = full.parent() {
                 let _ = fs::create_dir_all(parent);
             }
@@ -2996,7 +3102,12 @@ fn execute_local_tool(
             let Some(cmd_str) = args["command"].as_str() else {
                 return "error: run_command requires 'command'".into();
             };
-            if asks_owner(&cfg.ask_rules, cmd_str) {
+            if let Some(owner) = &cfg.owner {
+                let rule = json!({"toolName": "Bash", "ruleContent": cmd_str});
+                if !owner.allows(out, "Bash", json!({ "command": cmd_str }), rule) {
+                    return REFUSED.into();
+                }
+            } else if asks_owner(&cfg.ask_rules, cmd_str) {
                 let _ = emit(
                     out,
                     &json!({"type": "step", "text": format!("✗ $ {cmd_str} · not run: an always-ask rule names it")}),
@@ -3216,11 +3327,41 @@ pub(crate) fn confine_path(cwd: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(cur)
 }
 
+/// Whether a variable is kept from the commands a local model asks for: one that holds a credential, by the same rule as
+/// the commands of Ringo's own tool, or one that has other code loaded into them.
+fn is_scrubbed_env(name: &str, value: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    ringo_safety::secrets::looks_secret(name, value)
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("LD_")
+        || matches!(
+            upper.as_str(),
+            "BASH_ENV"
+                | "ENV"
+                | "ZDOTDIR"
+                | "NODE_OPTIONS"
+                | "PYTHONSTARTUP"
+                | "PYTHONPATH"
+                | "RUBYOPT"
+                | "PERL5OPT"
+                | "DATABASE_URL"
+        )
+}
+
+fn scrub_command_env(command: &mut Command) {
+    for (name, value) in std::env::vars_os() {
+        if is_scrubbed_env(&name.to_string_lossy(), &value.to_string_lossy()) {
+            command.env_remove(&name);
+        }
+    }
+}
+
 /// Runs `sh -c cmd` in `cwd`, killing it and every process it started once `limit` passes.
 /// Returns the output and whether it was killed.
 fn run_with_timeout(cmd: &str, cwd: &Path, limit: Duration) -> io::Result<(std::process::Output, bool)> {
     use std::process::Stdio;
     let mut command = Command::new("/bin/sh");
+    scrub_command_env(&mut command);
     command
         .arg("-c")
         .arg(cmd)
@@ -3336,20 +3477,41 @@ impl Read for Until {
     }
 }
 
+const MAX_HTTP_HEADERS: usize = 128;
+
+fn allow_remote_local_endpoint() -> bool {
+    std::env::var("RINGO_LOCAL_ALLOW_REMOTE")
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
 fn connect(host_port: &str, deadline: Option<Instant>) -> io::Result<TcpStream> {
-    let Some(deadline) = deadline else {
-        return TcpStream::connect(host_port);
-    };
+    let allow_remote = allow_remote_local_endpoint();
     let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
     for address in std::net::ToSocketAddrs::to_socket_addrs(host_port)? {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if !allow_remote && !address.ip().is_loopback() {
             return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "no answer within the time limit",
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing plain HTTP to non-loopback address {} (set RINGO_LOCAL_ALLOW_REMOTE=1 to override)",
+                    address.ip()
+                ),
             ));
         }
-        match TcpStream::connect_timeout(&address, left) {
+        let attempt = match deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "no answer within the time limit",
+                    ));
+                }
+                TcpStream::connect_timeout(&address, left)
+            }
+            None => TcpStream::connect(address),
+        };
+        match attempt {
             Ok(stream) => return Ok(stream),
             Err(e) => last = e,
         }
@@ -3392,6 +3554,7 @@ fn post_json(endpoint: &LocalEndpoint, body: &Value, deadline: Option<Instant>) 
         .unwrap_or(0);
 
     let mut chunked = false;
+    let mut header_count = 0usize;
     loop {
         let mut header = String::new();
         let n = reader
@@ -3399,6 +3562,10 @@ fn post_json(endpoint: &LocalEndpoint, body: &Value, deadline: Option<Instant>) 
             .map_err(|e| format!("read HTTP header: {e}"))?;
         if n == 0 || header == "\r\n" || header == "\n" {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADERS {
+            return Err("local model HTTP response exceeded header limit".into());
         }
         let lower = header.to_ascii_lowercase();
         if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
@@ -3894,6 +4061,7 @@ mod tests {
             prompt: "Inspect big.log".into(),
             ask_rules: Vec::new(),
             native_tools: false,
+            owner: None,
         };
         let mut round = 0usize;
         let mut out = Vec::new();
@@ -4081,6 +4249,7 @@ mod tests {
             prompt: "x".into(),
             ask_rules: vec!["Bash(make deploy:*)".into()],
             native_tools: false,
+            owner: None,
         };
         let store = SessionEvidenceStore::open(&cfg.session_dir);
         let mut ledger = crate::state_ledger::StateLedger::load(&cfg.session_dir);
@@ -4200,6 +4369,7 @@ mod tests {
             prompt: prompt.into(),
             ask_rules: Vec::new(),
             native_tools: false,
+            owner: None,
         }
     }
 
@@ -4363,6 +4533,61 @@ mod tests {
             requests,
             events.lines().map(|l| serde_json::from_str(l).unwrap()).collect(),
         )
+    }
+
+    /// Answers to the questions of one turn, in their order.
+    fn owner(says: &[&str]) -> Option<Owner> {
+        let answer = |(at, says): (usize, &&str)| {
+            let id = format!("local-{}", at + 1);
+            let line = json!({"type": "control_response", "response": {"subtype": "success", "request_id": id,
+                "response": {"behavior": says}}});
+            format!("{line}\n")
+        };
+        let lines: String = says.iter().enumerate().map(answer).collect();
+        Some(Owner {
+            answers: std::sync::Arc::new(std::sync::Mutex::new((0, Box::new(io::Cursor::new(lines))))),
+            commands_on: false,
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_model_waits_for_the_owner_before_each_edit_and_command() {
+        let dir = std::env::temp_dir().join(format!("ringo-local-asks-{}", crate::task::request_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = test_cfg(&dir, "make two files", false, false);
+        (cfg.allow_writes, cfg.allow_commands) = (true, true);
+        let write = r#"{"name": "write_file", "arguments": {"path": "a.txt", "content": "a"}}"#;
+        let run = r#"{"name": "run_command", "arguments": {"command": "touch b.txt"}}"#;
+        let made = |name: &str| dir.join(name).exists();
+        // the last question gets no answer at all, which is a no
+        for (says, wanted) in [
+            (&["deny", "deny"][..], (false, false)),
+            (&["deny"], (false, false)),
+            (&["allow", "deny"], (true, false)),
+            (&["allow", "allow"], (true, true)),
+        ] {
+            cfg.owner = owner(says);
+            let (res, sent, events) = scripted(&cfg, &[write, run, "Done."]);
+            res.unwrap();
+            assert_eq!((made("a.txt"), made("b.txt")), wanted, "{says:?}");
+            let asked = events.iter().filter(|e| e["type"] == "control_request");
+            let asked: Vec<&Value> = asked.map(|e| &e["request"]["tool_name"]).collect();
+            assert_eq!(asked, ["Edit", "Bash"]);
+            let told = sent[2]["messages"].to_string();
+            assert_eq!(told.contains("the owner said no"), says != ["allow", "allow"]);
+        }
+
+        // Ringo's own steps, a block at a time
+        let _ = fs::remove_file(dir.join("b.txt"));
+        cfg.native_tools = true;
+        let block = "```do\nrun touch b.txt\n```";
+        for (says, wanted) in [("deny", false), ("allow", true)] {
+            cfg.owner = owner(&[says]);
+            scripted(&cfg, &[block, "Done."]).0.unwrap();
+            assert_eq!(made("b.txt"), wanted, "{says}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5797,6 +6022,61 @@ mod tests {
         let events = String::from_utf8(out).unwrap();
         assert!(events.contains("\"type\":\"read\""), "{events}");
         assert!(events.contains("small.py"), "{events}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scrubbed_env_keys_cover_secrets_and_loader_injection() {
+        for secret in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "DATABASE_URL",
+            "DYLD_INSERT_LIBRARIES",
+            "LD_PRELOAD",
+            "BASH_ENV",
+            "NODE_OPTIONS",
+            "CUSTOM_APP_PASSWORD",
+            "PGPASSWORD",
+            "MYSQL_PWD",
+            "npm_token",
+        ] {
+            assert!(is_scrubbed_env(secret, "x"), "{secret}");
+        }
+        assert!(is_scrubbed_env("DB_URL", "postgres://me:pw@db/app"));
+        for benign in ["PATH", "HOME", "LANG", "TERM", "RUST_BACKTRACE"] {
+            assert!(!is_scrubbed_env(benign, "x"), "{benign}");
+        }
+    }
+
+    #[test]
+    fn connect_refuses_non_loopback_ip_by_default() {
+        if allow_remote_local_endpoint() {
+            return;
+        }
+        let err = connect("192.0.2.1:80", Some(Instant::now() + Duration::from_secs(1))).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_threads_are_stored_with_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_test_dir("private-threads");
+        let cfg = test_cfg(&dir, "hello", false, false);
+        let (res, _, events) = scripted(&cfg, &["hi"]);
+        res.unwrap();
+        let id = events[0]["id"].as_str().unwrap();
+        let threads_dir = cfg.session_dir.join("local_threads");
+        let dir_mode = fs::metadata(&threads_dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = fs::metadata(threads_dir.join(format!("{id}.json")))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
         let _ = fs::remove_dir_all(&dir);
     }
 }

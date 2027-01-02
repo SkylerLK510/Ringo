@@ -171,8 +171,24 @@ fn bounded(mut cmd: Command, log: &Path, limit: Duration) -> Option<bool> {
 }
 
 fn fetch_version(url: &str) -> Option<String> {
+    if !url.starts_with("https://") {
+        return None;
+    }
     let out = Command::new("curl")
-        .args(["-fsSL", "-m", "5", url])
+        .args([
+            "--disable",
+            "-fsSL",
+            "--globoff",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-filesize",
+            "1048576",
+            "-m",
+            "5",
+            url,
+        ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -223,14 +239,10 @@ fn load(state: &Path) -> serde_json::Value {
     memo
 }
 
-/// Written whole and renamed into place, so two shells opening at once cannot leave half a file.
+/// Written whole with owner-only permissions and renamed into place, so two shells cannot leave half a file.
 fn save(state: &Path, memo: &serde_json::Value) {
-    let tmp = state.with_extension(format!("tmp{}", std::process::id()));
-    if serde_json::to_vec_pretty(memo)
-        .ok()
-        .is_some_and(|text| fs::write(&tmp, text).is_ok())
-    {
-        let _ = fs::rename(&tmp, state);
+    if let Ok(text) = serde_json::to_vec_pretty(memo) {
+        let _ = ringo_cli::state_file::replace(state, &text);
     }
 }
 
@@ -513,6 +525,11 @@ pub fn agent_statuses(agents: &[Agent], state: &Path, force: bool) -> Vec<AgentU
 fn shell(command: &str) -> Command {
     let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
     cmd.args([if cfg!(windows) { "/C" } else { "-c" }, command]);
+    ringo_cli::scrub_env(&mut cmd);
+    // the owner's own update may need it to sign in to the registry their `.npmrc` names
+    if let Some(token) = std::env::var_os("NODE_AUTH_TOKEN") {
+        cmd.env("NODE_AUTH_TOKEN", token);
+    }
     cmd
 }
 
@@ -4059,5 +4076,11 @@ print(rid)
         drop(_held_orphan_lock);
         drop(_held_old_lock);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_version_rejects_non_https_urls() {
+        assert_eq!(fetch_version("http://example.com/version.json"), None);
+        assert_eq!(fetch_version("file:///etc/passwd"), None);
     }
 }
