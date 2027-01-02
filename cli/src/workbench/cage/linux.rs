@@ -103,6 +103,11 @@ fn env_files(near: &Path, root: &Path, mut left: usize) -> Vec<PathBuf> {
 }
 
 pub fn arguments(root: &Path, private: &Path, access: &Access) -> Vec<String> {
+    build(root, private, access, &[])
+}
+
+/// `own` are folders a whole agent writes in besides: its sign-in and settings, and its job's folder.
+fn build(root: &Path, private: &Path, access: &Access, own: &[PathBuf]) -> Vec<String> {
     let mut m = Mounts {
         out: vec!["bwrap".into()],
         covers: BTreeSet::new(),
@@ -189,6 +194,19 @@ pub fn arguments(root: &Path, private: &Path, access: &Access) -> Vec<String> {
     {
         m.bind("--ro-bind", &dns);
     }
+    let own: Vec<PathBuf> = own
+        .iter()
+        .map(|p| crate::workbench::tree::real(p).unwrap_or(p.clone()))
+        .filter(|p| p.exists())
+        .collect();
+    for path in &own {
+        m.bind("--bind-try", path);
+    }
+    // the copy a turn works in may lie in its job's folder: it is no more open than it was, and git's files in it are
+    // closed below
+    if own.iter().any(|p| root.starts_with(p)) {
+        m.bind(if access.edit { "--bind" } else { "--ro-bind" }, root);
+    }
     if access.edit {
         let link = root.join(".git");
         if link.is_file() {
@@ -228,9 +246,51 @@ pub fn arguments(root: &Path, private: &Path, access: &Access) -> Vec<String> {
     m.out
 }
 
+/// Kernel-enforced Linux `bwrap` arguments for third-party AI provider binaries (`claude`, `codex`, `grok`, `agy`, ...).
+/// Keeps outbound network available for the provider API while isolating `$HOME`, secrets, other providers, and host sockets.
+pub fn agent_arguments(root: &Path, private: &Path, access: &Access, provider_rw: &[PathBuf]) -> Vec<String> {
+    let provider_access = Access {
+        net: true,
+        ..access.clone()
+    };
+    let own: Vec<PathBuf> = provider_rw.iter().cloned().chain([private.to_path_buf()]).collect();
+    build(root, private, &provider_access, &own)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agents_own_folders_never_lie_over_what_is_closed_in_its_copy() {
+        let job = std::env::temp_dir().join(format!("ringo-agent-mounts-{}", crate::task::request_id()));
+        let copy = job.join("wt");
+        std::fs::create_dir_all(&copy).unwrap();
+        let (job, copy) = (job.canonicalize().unwrap(), copy.canonicalize().unwrap());
+        std::fs::write(copy.join(".git"), "gitdir: /nowhere\n").unwrap();
+        let mounts = |edit: bool| {
+            let access = Access {
+                edit,
+                ..Default::default()
+            };
+            agent_arguments(&copy, &job, &access, &[])
+        };
+        let last = |args: &[String], how: &str, path: &Path| {
+            let path = path.to_string_lossy();
+            args.windows(3)
+                .rposition(|w| w[0] == how && w[1] == path && w[2] == path)
+        };
+        let args = mounts(true);
+        let opened = last(&args, "--bind-try", &job).unwrap();
+        assert!(
+            last(&args, "--ro-bind", &copy.join(".git")).unwrap() > opened,
+            "{args:?}"
+        );
+        let args = mounts(false);
+        assert!(last(&args, "--ro-bind", &copy).unwrap() > last(&args, "--bind-try", &job).unwrap());
+        assert_eq!(args.last().unwrap(), "--");
+        std::fs::remove_dir_all(job).unwrap();
+    }
 
     #[test]
     fn unfinished_scans_cover_the_unchecked_directory_and_skip_the_project() {

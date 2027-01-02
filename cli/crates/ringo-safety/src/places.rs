@@ -31,19 +31,32 @@ pub const SECRETS: &[&str] = &[
     ".codex/history.jsonl",
     ".codex/sessions",
     ".composer/auth.json",
+    ".config/1Password",
+    ".config/Bitwarden",
+    ".config/BraveSoftware",
     ".config/age",
+    ".config/chromium",
+    ".config/claude",
+    ".config/codex",
     ".config/gcloud",
+    ".config/gemini",
     ".config/gh",
     ".config/git/credentials",
+    ".config/google-chrome",
+    ".config/grok",
     ".config/hub",
+    ".config/microsoft-edge",
     ".config/op",
     ".config/rclone",
     ".config/sops",
+    ".config/vivaldi",
     ".docker",
+    ".electrum",
     ".gem/credentials",
     ".gemini/oauth_creds.json",
     ".git-credentials",
     ".gnupg",
+    ".grok",
     ".kube",
     ".local/share/gem/credentials",
     ".local/share/keyrings",
@@ -63,6 +76,24 @@ pub const SECRETS: &[&str] = &[
     ".vault-token",
     ".zsh_history",
     ".zsh_sessions",
+    "Library/Accounts",
+    "Library/Application Scripts",
+    "Library/Application Support/1Password",
+    "Library/Application Support/AddressBook",
+    "Library/Application Support/Arc",
+    "Library/Application Support/Bitwarden",
+    "Library/Application Support/BraveSoftware",
+    "Library/Application Support/CallHistoryDB",
+    "Library/Application Support/Chromium",
+    "Library/Application Support/Electrum",
+    "Library/Application Support/Exodus",
+    "Library/Application Support/Firefox",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/KeePassXC",
+    "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/MobileSync",
+    "Library/Application Support/Vivaldi",
+    "Library/Application Support/com.operasoftware.Opera",
     "Library/Caches/Arc",
     "Library/Caches/BraveSoftware",
     "Library/Caches/Firefox",
@@ -71,8 +102,16 @@ pub const SECRETS: &[&str] = &[
     "Library/Caches/Vivaldi",
     "Library/Caches/com.apple.Safari",
     "Library/Caches/com.operasoftware.Opera",
+    "Library/Calendars",
+    "Library/Contacts",
     "Library/Cookies",
     "Library/Keychains",
+    "Library/LaunchAgents",
+    "Library/LaunchDaemons",
+    "Library/Mail",
+    "Library/Messages",
+    "Library/Photos",
+    "Library/Safari",
     "_netrc",
 ];
 
@@ -168,6 +207,13 @@ mod tests {
         assert!(!is_secret_below(home, Path::new("/home/me/work/.ssh.md")));
         assert!(is_secret_rel(".config/foo/../gh/hosts.yml", None));
         assert!(is_secret_rel(".AWS\\credentials", None));
+        assert!(is_secret_rel(
+            "Library/Application Support/Google/Chrome/Default/Cookies",
+            None
+        ));
+        assert!(is_secret_rel("Library/Application Support/1Password/data.sqlite", None));
+        assert!(is_secret_rel("Library/LaunchAgents/com.evil.plist", None));
+        assert!(is_secret_rel("Library/Messages/chat.db", None));
         assert!(!is_secret_rel(".config/fish/config.fish", None));
         assert!(!is_secret_rel("", None));
     }

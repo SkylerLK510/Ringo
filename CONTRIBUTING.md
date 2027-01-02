@@ -67,12 +67,22 @@ build it with a current stable toolchain. Runtime instructions for coding agents
 Run the checks that cover the change from the repository root:
 
 ```sh
-# Python runtime changes: offline suite, no provider inference
-python3 -m unittest discover -s tests -t . -q
+# Fast local loop (lint when installed, regressions, deterministic fuzz, Rust lib/bin tests)
+python3 scripts/run_tests.py quick
 
-# Rust changes: engine, shell and parity/scenario gates
+# Python runtime changes: parallel offline suite, no provider inference
+python3 scripts/run_python_tests.py
+
+# Rust changes: engine, shell and parity/scenario gates (or `cargo nextest run --profile ci --locked --all-features`)
 cargo test --manifest-path cli/Cargo.toml --locked --all-features --no-fail-fast
+
+# Extended deterministic fuzz/property tests across Rust and Python
+python3 scripts/run_tests.py fuzz --iters 25000
 ```
+
+CI also runs scheduled nightly property fuzzing and standalone coverage-guided `cargo-fuzz` targets under
+[`cli/fuzz/`](cli/fuzz/README.md) (see `.github/workflows/fuzz.yml`). Use `python3 scripts/run_tests.py regression`
+for the sabotage/runtime/parity regression slice and `python3 scripts/run_tests.py ci` to mirror the offline suite locally.
 
 The Rust parity gates compare the Rust runtime with Python's own behaviour, which changes between patch releases
 (for example, Python 3.14.4's json scanner and argparse error texts differ from 3.14.7 and later). They run the

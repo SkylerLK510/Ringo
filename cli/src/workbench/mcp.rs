@@ -53,7 +53,7 @@ pub fn steps(offer: Offer) -> String {
     );
     if write {
         out.push_str(
-            "edit TARGET OLD ==> NEW    change one place; TARGET narrows it (path, path#name, path:10-40)\n\
+            "edit TARGET [all] OLD ==> NEW    change one place (or all); TARGET narrows it (path, path#name, path:10-40)\n\
              edit TARGET <<END     the lines up to END replace the target, or hold OLD, a line `==>`, NEW\n\
              after TARGET <<END    insert below it; also `before`\n\
              write PATH <<END      new file or full rewrite\n\

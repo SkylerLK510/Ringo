@@ -1183,7 +1183,51 @@ impl Session {
                 // multi-agent workflows. With a permission host Claude Code also offers AskUserQuestion,
                 // EnterPlanMode and ExitPlanMode, which Ringo does not serve. A trivial turn (Claude Code 2.1.316):
                 // read 16,547 tokens before, 11,984 after; write 17,133 before, 12,570 after.
+                let sticky_mode = crate::sticky_tools::StickyMode::from_env();
+                let planned_mcp_hash = {
+                    let mut names: Vec<&str> = servers.iter().map(|(name, _)| name.as_str()).collect();
+                    if can_ask {
+                        names.push("ringo");
+                    }
+                    if mount_ctx {
+                        names.push("ringo_ctx");
+                    }
+                    if mount_tools_mcp {
+                        names.push("ringo_tools");
+                    }
+                    if native_tools.is_some() {
+                        names.push(workbench::mcp::SERVER);
+                    }
+                    crate::sticky_tools::hash_mcp_set(names)
+                };
+                if sticky_mode.is_enabled() && resume.is_some() {
+                    let last_job = self.jobs[..id - 1]
+                        .iter()
+                        .rev()
+                        .find(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent));
+                    let idle_meas = self.idle_measurement(agent, last_job);
+                    let cold_idle = self
+                        .effective_cache_ttl_s(agent)
+                        .zip(idle_meas.wall_idle_s)
+                        .is_some_and(|(ttl, idle)| idle > ttl);
+                    let is_read_with_connectors = self.mode == Mode::Read && (connectors || !servers.is_empty());
+                    let cli_ver = last_job.and_then(|j| j.cli_version.as_deref());
+                    let connectors_paused = !self.paused_connectors.is_empty();
+                    let st = self.sticky_tools.entry(agent).or_default();
+                    st.check_invariants(
+                        is_read_with_connectors,
+                        connectors_paused,
+                        self.web_access,
+                        idle_meas.clock_jump,
+                        cold_idle,
+                        Some(planned_mcp_hash.as_str()),
+                        chosen_model,
+                        cli_ver,
+                        None,
+                    );
+                }
                 let mut deny: Vec<&str> = Vec::new();
+                // never loosened for the cache: what a turn may do is not a matter of cost
                 if !edits {
                     deny.extend(["Bash", "Edit", "Write", "NotebookEdit"]);
                     if self.firm_access {
@@ -1399,6 +1443,21 @@ impl Session {
                         allowed.push(format!("mcp__{SERVER}__{TOOL}"));
                     }
                 }
+                let mcp_hash = crate::sticky_tools::hash_mcp_set(mcp_servers.keys().map(String::as_str));
+                let shape = if edits {
+                    if cli_tools { "edit_cli" } else { "edit_full" }
+                } else {
+                    "read_lean"
+                };
+                self.jobs[id - 1].mcp_set_hash = Some(mcp_hash.clone());
+                self.jobs[id - 1].tool_shape = Some(shape.to_string());
+                let st = self.sticky_tools.entry(agent).or_default();
+                st.active_tool_shape = Some(shape.to_string());
+                st.mcp_set_hash = Some(mcp_hash);
+                st.web_access = Some(self.web_access);
+                if let Some(m) = chosen_model {
+                    st.model = Some(m.to_string());
+                }
                 if !mcp_servers.is_empty() {
                     cmd.arg("--mcp-config")
                         .arg(serde_json::json!({"mcpServers": mcp_servers}).to_string());
@@ -1561,6 +1620,7 @@ impl Session {
                 breakdown.rules_bytes = rules.as_ref().map_or(0, Vec::len);
                 let ws_bytes = ws_in_prefix.then(|| ws_ctx.map(|s| s.trim().as_bytes())).flatten();
                 breakdown.workspace_bytes = ws_bytes.map_or(0, |b| b.len());
+                self.jobs[id - 1].prefix_bytes = Some(breakdown.rules_bytes + breakdown.workspace_bytes);
                 self.last_base_parts.insert(agent, breakdown);
                 let cli_bytes = cli_hint.map(str::as_bytes);
                 let append = match (rules, &own, doc, ws_bytes, cli_bytes) {
@@ -1706,6 +1766,12 @@ impl Session {
                 if let Some(conversation) = resume {
                     cmd.args(["--conversation", conversation]);
                 }
+                if agy_disable_slash_commands_enabled()
+                    && !agy_wants_slash_commands(&sent)
+                    && agy_supports_disable_slash_commands(&self.program(agent).to_string_lossy())
+                {
+                    cmd.arg("--disable-slash-commands");
+                }
                 input = Some(format!(
                     "{}\n",
                     serde_json::json!({"event": "user", "message": {"content": sent}})
@@ -1737,7 +1803,7 @@ impl Session {
                     "--epoch",
                     &self.trace.epoch.max(1).to_string(),
                 ]);
-                asks = self.firm_access && edits;
+                asks = self.firm_access && edits && !self.scheduled_closed;
                 if asks {
                     cmd.arg("--ask-owner");
                 }
@@ -1753,6 +1819,16 @@ impl Session {
                 }
                 if raw_owner_turn {
                     cmd.arg("--raw-user-prompt");
+                }
+                if local_answer_only_enabled()
+                    && !edits
+                    && resume.is_none()
+                    && raw_owner_turn
+                    && !connectors
+                    && servers.is_empty()
+                    && !self.web_access
+                {
+                    cmd.arg("--answer-only");
                 }
                 if self.native_tools {
                     cmd.arg("--native-tools");
@@ -1803,6 +1879,12 @@ impl Session {
             }
         }
         agent_env(&mut cmd);
+        // the owner's leave for a model server on another computer is for Ringo's own worker, which is who asks for it
+        if spec.adapter == Adapter::Local
+            && let Some(allowed) = std::env::var_os("RINGO_LOCAL_ALLOW_REMOTE")
+        {
+            cmd.env("RINGO_LOCAL_ALLOW_REMOTE", allowed);
+        }
         spec.use_account(&mut cmd);
         // for the servers alone, and named in their entries: but the agent's own commands can read them too. An ACP agent
         // is sent them in the protocol, so it needs none of them itself.
@@ -2181,6 +2263,157 @@ impl Session {
     }
 }
 
+fn local_answer_only_enabled() -> bool {
+    std::env::var("RINGO_LOCAL_ANSWER_ONLY")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+fn agy_disable_slash_commands_enabled() -> bool {
+    std::env::var("RINGO_AGY_DISABLE_SLASH_COMMANDS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// True when the prompt invokes an agy slash command (e.g. `/review`, `/skill`, `/help`) so
+/// `--disable-slash-commands` must NOT be passed. Ignores filesystem paths like `/Users/...` or `/tmp/foo`.
+fn agy_wants_slash_commands(sent: &str) -> bool {
+    for line in sent.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('/') {
+            let token = rest.split_whitespace().next().unwrap_or("");
+            if !token.is_empty()
+                && token.as_bytes()[0].is_ascii_alphabetic()
+                && !token.contains('/')
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+            {
+                return true;
+            }
+        }
+        for tok in trimmed.split_whitespace() {
+            if let Some(rest) = tok.strip_prefix('/')
+                && !rest.is_empty()
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && !rest.contains('/')
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+                && matches!(
+                    rest,
+                    "skill" | "skills" | "help" | "review" | "commit" | "compact" | "clear" | "plan"
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_program_path(program: &str) -> Option<std::path::PathBuf> {
+    let p = std::path::Path::new(program);
+    if p.components().count() > 1 || p.is_absolute() {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        // as Windows itself looks a bare name up
+        if cfg!(windows) {
+            let exe = dir.join(format!("{program}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+fn probe_agy_help_disable_slash(program: &str) -> bool {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let Ok(mut child) = Command::new(program)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    // Both pipes are drained as the program runs, so a long help text cannot fill one, and read only until the
+    // deadline: something the program left running may hold them open long after it ended.
+    let (said, hear) = std::sync::mpsc::channel();
+    let pipes: [Option<Box<dyn Read + Send>>; 2] = [
+        child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+    ];
+    for mut pipe in pipes.into_iter().flatten() {
+        let said = said.clone();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            let _ = said.send(String::from_utf8_lossy(&bytes).contains("--disable-slash-commands"));
+        });
+    }
+    drop(said);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut supported = false;
+    while let Ok(found) = hear.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        supported |= found;
+    }
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    }
+    supported
+}
+
+/// Probes `agy --help` for literal `--disable-slash-commands`. Caches real binaries by
+/// `(resolved_path, len, mtime)`, bypassing the cache for small (`<= 4096 B`) wrapper scripts / test shims
+/// or when metadata is unavailable.
+fn agy_supports_disable_slash_commands(program: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::SystemTime;
+
+    type CacheKey = (PathBuf, u64, Option<SystemTime>);
+    static AGY_HELP_PROBE: OnceLock<Mutex<HashMap<CacheKey, bool>>> = OnceLock::new();
+
+    let Some(resolved) = resolve_program_path(program) else {
+        return probe_agy_help_disable_slash(program);
+    };
+    let Ok(meta) = fs::metadata(&resolved) else {
+        return probe_agy_help_disable_slash(program);
+    };
+    if meta.len() <= 4096 {
+        return probe_agy_help_disable_slash(program);
+    }
+    let key: CacheKey = (resolved, meta.len(), meta.modified().ok());
+    let cache = AGY_HELP_PROBE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&cached) = guard.get(&key)
+    {
+        return cached;
+    }
+    let supported = probe_agy_help_disable_slash(program);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, supported);
+    }
+    supported
+}
+
 #[cfg(test)]
 mod orient_tests {
     use super::*;
@@ -2263,5 +2496,35 @@ mod orient_tests {
         prepend_orientation(&mut arr, "[Repo layout: src/]");
         assert_eq!(arr[0]["text"], "[Repo layout: src/]\n\nfix bug");
         assert_eq!(arr[1]["type"], "localImage");
+    }
+
+    #[test]
+    fn agy_slash_command_detection_and_small_wrapper_probe() {
+        assert!(agy_wants_slash_commands("/review the diff"));
+        assert!(agy_wants_slash_commands("please run /skill foo"));
+        assert!(!agy_wants_slash_commands("check /Users/alice/repo/src/main.rs"));
+        assert!(!agy_wants_slash_commands("GET /api/v1/health returns 200"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempdir("agy-help-probe");
+            let shim_yes = dir.join("agy-yes");
+            fs::write(&shim_yes, "#!/bin/sh\necho 'usage: agy --disable-slash-commands'\n").unwrap();
+            fs::set_permissions(&shim_yes, fs::Permissions::from_mode(0o755)).unwrap();
+            let shim_no = dir.join("agy-no");
+            fs::write(&shim_no, "#!/bin/sh\necho 'usage: agy --help'\n").unwrap();
+            fs::set_permissions(&shim_no, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(agy_supports_disable_slash_commands(&shim_yes.to_string_lossy()));
+            assert!(!agy_supports_disable_slash_commands(&shim_no.to_string_lossy()));
+            // one that leaves something running with its output open is not waited for past the deadline
+            let lingering = dir.join("agy-lingering");
+            fs::write(&lingering, "#!/bin/sh\nsleep 30 &\necho 'usage: agy'\n").unwrap();
+            fs::set_permissions(&lingering, fs::Permissions::from_mode(0o755)).unwrap();
+            let asked = std::time::Instant::now();
+            assert!(!agy_supports_disable_slash_commands(&lingering.to_string_lossy()));
+            assert!(asked.elapsed() < std::time::Duration::from_secs(15));
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

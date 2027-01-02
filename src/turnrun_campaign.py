@@ -36,6 +36,64 @@ def digest(value):
                                      allow_nan=False).encode()).hexdigest()
 
 
+def mcnemar_exact(candidate_rows, incumbent_rows):
+    """Exact two-sided McNemar test over paired (task, rep) pass/fail outcomes."""
+    cand = {(r['task'], r['rep']): bool(r['passed']) for r in candidate_rows}
+    inc = {(r['task'], r['rep']): bool(r['passed']) for r in incumbent_rows}
+    shared = sorted(cand.keys() & inc.keys())
+    b = sum(1 for k in shared if cand[k] and not inc[k])
+    c = sum(1 for k in shared if not cand[k] and inc[k])
+    n = b + c
+    if n == 0:
+        p_value = 1.0
+    else:
+        tail = sum(math.comb(n, k) for k in range(min(b, c) + 1))
+        p_value = min(1.0, 2.0 * tail / (2 ** n))
+    return {'paired_n': len(shared), 'candidate_only_pass': b, 'incumbent_only_pass': c,
+            'discordant': n, 'p_value': round(p_value, 6)}
+
+
+def pass_all_k(rows):
+    """pass^k consistency: fraction of tasks that passed on every repetition."""
+    by_task = {}
+    for row in rows:
+        by_task.setdefault(row['task'], []).append(bool(row['passed']))
+    if not by_task:
+        return 0.0
+    return statistics.mean(1.0 if all(v) else 0.0 for v in by_task.values())
+
+
+def audit_prediction(target_tasks, candidate_rows, incumbent_rows):
+    """AHE falsifiable edit contract check: targeted gains vs. collateral regressions."""
+    if not target_tasks:
+        return None
+    by_task = lambda rows: {
+        t: (all(r['passed'] for r in grp), sum(r['tokens'] for r in grp))
+        for t, grp in _group_by_task(rows).items()
+    }
+    cand, inc = by_task(candidate_rows), by_task(incumbent_rows)
+    targets = set(target_tasks)
+    targeted_fixed, targeted_missed, collateral_regressions = [], [], []
+    for task in sorted(cand.keys() & inc.keys()):
+        c_pass, c_tok = cand[task]
+        i_pass, i_tok = inc[task]
+        if task in targets:
+            improved = (c_pass and not i_pass) or (c_pass and i_pass and c_tok < i_tok)
+            (targeted_fixed if improved else targeted_missed).append(task)
+        elif i_pass and not c_pass:
+            collateral_regressions.append(task)
+    return {'target_tasks': sorted(targets), 'targeted_fixed': targeted_fixed,
+            'targeted_missed': targeted_missed, 'collateral_regressions': collateral_regressions,
+            'contract_met': bool(targeted_fixed) and not collateral_regressions}
+
+
+def _group_by_task(rows):
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row['task'], []).append(row)
+    return grouped
+
+
 def policy(value):
     # 'context' is optional and has no default, so a policy without it keeps its digest
     if not isinstance(value, dict) or set(value) - (POLICY_DEFAULTS.keys() | {'context'}):
@@ -325,6 +383,141 @@ class Campaign:
             or e['kind'] == 'finish' and e['metadata'].get('split') == 'dev'
                 and ('task' not in e['metadata'] or e['metadata']['task'] in self.plan['splits']['dev'])])
 
+    def issue_ledger(self, alpha_min=2):
+        """ADIAS persistent per-task failure ledger derived strictly from dev history."""
+        history = self.dev_history()
+        dev_tasks = set(self.plan['splits']['dev'])
+        diffs_by_policy = {}
+        winners = {}
+        for entry in history:
+            if entry['kind'] == 'proposal' and entry.get('policy') is not None:
+                diffs_by_policy[digest(entry['policy'])] = entry.get('diff') or {}
+            elif entry['kind'] == 'decision':
+                winners[entry['round']] = entry['winner']
+        runs = {}
+        order = []
+        for entry in history:
+            if entry['kind'] != 'finish':
+                continue
+            meta = entry.get('metadata', {})
+            task = meta.get('task')
+            label = meta.get('label', '')
+            if meta.get('split') != 'dev' or task not in dev_tasks or label in ('controls-degraded', 'manual-dev'):
+                continue
+            key = (task, label, meta.get('policy'))
+            if key not in runs:
+                runs[key] = []
+                order.append(key)
+            runs[key].append(bool(entry.get('result', {}).get('passed')))
+
+        def is_incumbent_arm(label):
+            if label == 'controls-baseline' or label.endswith('-arm-0'):
+                return True
+            if label.startswith('round-') and '-arm-' in label:
+                try:
+                    round_no = int(label.split('-')[1])
+                    arm = int(label.rsplit('-arm-', 1)[1])
+                    return winners.get(round_no) == arm
+                except ValueError:
+                    return False
+            return False
+
+        ledger = {}
+        for task in sorted(dev_tasks):
+            ever_failed = False
+            ever_passed = False
+            consecutive_passes = 0
+            status = 'passing'
+            attempted = []
+            seen_diffs = set()
+            for t, label, pol in order:
+                if t != task:
+                    continue
+                passed_all = all(runs[(t, label, pol)])
+                diff = diffs_by_policy.get(pol)
+                if is_incumbent_arm(label):
+                    if not passed_all:
+                        status = 'regressed' if (ever_passed and ever_failed) else 'active'
+                        ever_failed = True
+                        consecutive_passes = 0
+                        outcome = 'regressed' if status == 'regressed' else 'failed'
+                    else:
+                        ever_passed = True
+                        if ever_failed:
+                            consecutive_passes += 1
+                            status = 'confirmed_fixed' if consecutive_passes >= alpha_min else 'tentatively_fixed'
+                            outcome = 'fixed'
+                        else:
+                            status = 'passing'
+                            outcome = 'passing'
+                else:
+                    outcome = 'fixed' if (passed_all and ever_failed) else ('passing' if passed_all else 'failed')
+                if diff:
+                    sig = digest({'diff': diff, 'outcome': outcome})
+                    if sig not in seen_diffs:
+                        seen_diffs.add(sig)
+                        attempted.append({'policy': pol, 'diff': diff, 'outcome': outcome})
+            ledger[task] = {'status': status, 'ever_failed': ever_failed,
+                            'consecutive_passes': consecutive_passes,
+                            'attempted_diffs': attempted}
+        return ledger
+
+    def lineage_archive(self):
+        """HGM clade-aware archive and Pareto frontier over dev-evaluated policies."""
+        history = self.dev_history()
+        dev_tasks = set(self.plan['splits']['dev'])
+        parent_of = {}
+        policy_of = {digest(self.plan['baseline']): copy.deepcopy(self.plan['baseline'])}
+        for entry in history:
+            if entry['kind'] == 'proposal' and entry.get('policy') is not None:
+                pid = digest(entry['policy'])
+                parent_of[pid] = entry.get('parent')
+                policy_of[pid] = copy.deepcopy(entry['policy'])
+        rows_by_pol = {}
+        for entry in history:
+            if entry['kind'] != 'finish':
+                continue
+            meta = entry.get('metadata', {})
+            task = meta.get('task')
+            if meta.get('split') != 'dev' or task not in dev_tasks or meta.get('label') in ('controls-degraded', 'manual-dev'):
+                continue
+            pol = meta.get('policy')
+            rows_by_pol.setdefault(pol, []).append(
+                {'task': task, 'rep': meta.get('rep'), 'passed': bool(entry.get('result', {}).get('passed')),
+                 'tokens': entry.get('tokens', 0)})
+        nodes = {}
+        for pol, rows in rows_by_pol.items():
+            nodes[pol] = {'policy': policy_of.get(pol), 'parent': parent_of.get(pol),
+                          'score': self.score(rows), 'pass_all_k': pass_all_k(rows),
+                          'tokens': sum(r['tokens'] for r in rows), 'evals': len(rows)}
+        # Compute clade mean score (node + all descendants).
+        children = {pol: [] for pol in nodes}
+        for pol, info in nodes.items():
+            if info['parent'] in children and info['parent'] != pol:
+                children[info['parent']].append(pol)
+        for pol in nodes:
+            stack, clade = [pol], []
+            seen = set()
+            while stack:
+                cur = stack.pop()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                clade.append(nodes[cur]['score'])
+                stack.extend(children.get(cur, ()))
+            nodes[pol]['clade_size'] = len(clade)
+            nodes[pol]['clade_mean_score'] = statistics.mean(clade)
+        frontier = []
+        for pol, a in nodes.items():
+            dominated = any(
+                other != pol and b['score'] >= a['score'] and b['tokens'] <= a['tokens']
+                and (b['score'] > a['score'] or b['tokens'] < a['tokens'])
+                for other, b in nodes.items()
+            )
+            if not dominated:
+                frontier.append(pol)
+        return {'nodes': nodes, 'pareto_frontier': sorted(frontier)}
+
     def promote(self, candidate_rows, incumbent_rows, best_quality):
         quality, incumbent = self.score(candidate_rows), self.score(incumbent_rows)
         cost = sum(r['tokens'] for r in candidate_rows)
@@ -356,16 +549,20 @@ class Campaign:
                 # Both siblings see the same parent and the same pre-round development history.
                 opened = self.find('round_opened', round=round_no)
                 if not opened:
-                    opened = self.append('round_opened', round=round_no, parent=parent, history=self.dev_history())
+                    opened = self.append('round_opened', round=round_no, parent=parent,
+                                         history=self.dev_history(), issues=self.issue_ledger())
                 if opened['parent'] != parent:
                     raise ValueError('round parent differs from its pinned incumbent')
                 history = opened['history']
                 candidates = []
+                targets_by_sibling = {}
+                dev_tasks = set(self.plan['splits']['dev'])
                 for sibling in (1, 2):
                     key = f'proposal/{round_no}/{sibling}'
                     result = self.call(key, 'search', self.plan['proposal_cap'],
                         lambda s=sibling: proposer(copy.deepcopy(parent), copy.deepcopy(history), round_no, s,
                                                    self.plan['proposal_cap']), round=round_no, split='dev')
+                    target_tasks = None
                     try:
                         candidate = policy(result['policy'])
                         # 'context' counts as a mechanism too, and is uncovered unless the plan names it
@@ -374,16 +571,25 @@ class Campaign:
                             raise ValueError('one covered mechanism must change')
                         if not isinstance(result.get('hypothesis'), str) or not result['hypothesis'].strip():
                             raise ValueError('proposal needs a hypothesis')
+                        if 'target_tasks' in result and result['target_tasks'] is not None:
+                            raw_targets = result['target_tasks']
+                            if (not isinstance(raw_targets, list) or not raw_targets
+                                    or any(not isinstance(t, str) or t not in dev_tasks for t in raw_targets)):
+                                raise ValueError('target_tasks must name dev split tasks only')
+                            target_tasks = sorted(set(raw_targets))
                         candidates.append((sibling, candidate))
+                        if target_tasks:
+                            targets_by_sibling[sibling] = target_tasks
                         reason = 'eligible'
                     except (ValueError, KeyError) as exc:
                         candidate, reason = None, str(exc)
                     if not self.find('proposal', round=round_no, sibling=sibling):
+                        extra = {'target_tasks': target_tasks} if target_tasks else {}
                         self.append('proposal', round=round_no, sibling=sibling, parent=digest(parent),
                                     parent_policy=parent, policy=candidate,
                                     diff={k: [parent.get(k), candidate.get(k)] for k in [*POLICY_DEFAULTS, 'context']
                                           if candidate is not None and candidate.get(k) != parent.get(k)},
-                                    hypothesis=result.get('hypothesis'), screen=reason)
+                                    hypothesis=result.get('hypothesis'), screen=reason, **extra)
                 schedule = [(t, rep) for t in self.plan['splits']['dev']
                             for rep in range(1, self.plan['search_repetitions']+1)]
                 random.Random(self.plan['seed']+round_no).shuffle(schedule)
@@ -401,8 +607,16 @@ class Campaign:
                 incumbent = policies[winner]
                 best_quality = max(best_quality, self.score(results[winner]))
                 stalls = 0 if winner else stalls+1
+                paired_mcnemar = {str(s): mcnemar_exact(results[s], results[0]) for s, _ in candidates}
+                arm_pass_all_k = {str(arm): pass_all_k(rows) for arm, rows in results.items()}
+                prediction_audit = {
+                    str(s): audit_prediction(targets_by_sibling[s], results[s], results[0])
+                    for s, _ in candidates if s in targets_by_sibling
+                }
                 self.append('decision', round=round_no, parent=digest(parent), winner=winner,
-                            incumbent=incumbent, best_quality=best_quality, stalls=stalls)
+                            incumbent=incumbent, best_quality=best_quality, stalls=stalls,
+                            paired_mcnemar=paired_mcnemar, pass_all_k=arm_pass_all_k,
+                            prediction_audit=prediction_audit)
                 if stalls >= 2:
                     break
             return self.append('search_complete', incumbent=incumbent, original=self.plan['baseline'],
@@ -437,6 +651,9 @@ class Campaign:
                     passed = self.promote(rows['search'], rows['baseline'], self.score(rows['baseline']))
                     automatic, manual = rows['search'], rows['manual']
                     result = self.append(split, passed=passed, scores={a: self.score(v) for a, v in rows.items()},
+                        pass_all_k={a: pass_all_k(v) for a, v in rows.items()},
+                        paired_mcnemar={'search_vs_baseline': mcnemar_exact(automatic, rows['baseline']),
+                                        'search_vs_manual': mcnemar_exact(automatic, manual)},
                         tokens={a: sum(r['tokens'] for r in v) for a, v in rows.items()},
                         search_vs_manual={'quality_delta': self.score(automatic)-self.score(manual),
                             'token_delta': sum(r['tokens'] for r in automatic)-sum(r['tokens'] for r in manual),

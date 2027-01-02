@@ -429,7 +429,8 @@ def projected_history(history):
                                'passed': entry.get('result', {}).get('passed'), 'tokens': entry.get('tokens')})
         elif kind in ('proposal', 'decision'):
             allowed = ('round', 'sibling', 'parent_policy', 'policy', 'diff', 'hypothesis', 'screen',
-                       'winner', 'incumbent', 'best_quality', 'stalls')
+                       'target_tasks', 'winner', 'incumbent', 'best_quality', 'stalls',
+                       'paired_mcnemar', 'pass_all_k', 'prediction_audit')
             output.append({'kind': kind, **{k: entry[k] for k in allowed if k in entry}})
     return output
 

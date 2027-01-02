@@ -64,8 +64,10 @@ pub mod images;
 pub mod mentions;
 pub mod model_usage;
 pub mod snapshot;
+pub mod sticky_tools;
 pub mod trace;
 mod trace_bridge;
+pub mod ttl_estimator;
 pub mod turn_patch;
 pub mod turn_policy;
 pub mod usage_ledger;
@@ -284,6 +286,21 @@ impl Tier {
     /// the others get xhigh; a plain agent is given none.
     pub fn effort_for(self, adapter: Adapter) -> Option<&'static str> {
         adapter.protocol().map_effort(self.effort())
+    }
+}
+
+/// Validates a persisted reasoning-effort level back to its canonical `&'static str`.
+fn canonical_effort(raw: &str) -> Option<&'static str> {
+    match raw {
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        "ultra" => Some("ultra"),
+        "persistent" => Some("persistent"),
+        _ => None,
     }
 }
 
@@ -686,6 +703,20 @@ pub struct Job {
     call_inputs: Vec<u64>,
     /// Reported cache reads and writes on the turn's first call, if both counts were available.
     pub opening_cache: Option<(u64, u64)>,
+    /// Optional 5m / 1h ephemeral cache creation token breakdown on the opening call (`None` when absent).
+    pub opening_ephemeral_5m: Option<u64>,
+    pub opening_ephemeral_1h: Option<u64>,
+    /// Counts from Claude `system/init` (`tools`, `mcp_servers`, `plugins`).
+    init_tools_count: Option<usize>,
+    init_mcp_count: Option<usize>,
+    init_plugins_count: Option<usize>,
+    /// Provider overage state from `rate_limit_event`.
+    using_overage: Option<bool>,
+    overage_status: Option<String>,
+    /// Optional prefix byte size, tool shape label, and sorted MCP-set hash for usage telemetry.
+    prefix_bytes: Option<usize>,
+    tool_shape: Option<String>,
+    mcp_set_hash: Option<String>,
     /// A resumed turn, as it started: how long the agent had been idle, how full its conversation was, and its
     /// measured fixed base. What `learn_cache_ttl` reads the opening call against.
     opening_resumed: Option<(u64, u64, u64)>,
@@ -1032,6 +1063,15 @@ pub struct CacheWarmth {
     pub measured: bool,
 }
 
+/// Wall-clock vs. monotonic idle measurement since an agent's last turn ended.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IdleMeasurement {
+    pub wall_idle_s: Option<u64>,
+    pub mono_idle_s: Option<u64>,
+    pub idle_host_slept_s: Option<u64>,
+    pub clock_jump: bool,
+}
+
 /// Formats remaining cache-warmth seconds for `/context` and the TUI (`"18m left"`, or `"<1m left"` under 60s).
 pub fn format_cache_remaining(remaining_s: u64) -> String {
     if remaining_s >= 60 {
@@ -1051,8 +1091,8 @@ pub struct Session {
     snapshot_store: Arc<dyn snapshot::SnapshotStore>,
     /// Why /undo is off here, when it is.
     pub no_undo: Option<String>,
-    /// The turn that the last `/undo` took back in part, and how many jobs there were then.
-    part_undone: Option<(usize, usize)>,
+    /// Partially undone turns and the job count at each undo. A newer turn ends eligibility.
+    part_undone: Vec<(usize, usize)>,
     /// Whether the session opened in the owner's home folder (or above it), where no one project is meant.
     pub at_home: bool,
     /// Codex's own folder ($CODEX_HOME, else ~/.codex), whose AGENTS.md Codex reads into every turn.
@@ -1096,6 +1136,10 @@ pub struct Session {
     /// What resumed turns told of how long each agent's prompt cache really lives (`context_policy::learn_cache_ttl`),
     /// kept in `resume.json`.
     observed_cache_ttl: HashMap<Agent, context_policy::LearnedTtl>,
+    /// Startup-loaded PAV isotonic TTL estimates (`ttl-estimates.json`), used only when `RINGO_CACHE_TTL=auto`.
+    ttl_estimates: Option<ttl_estimator::TtlEstimates>,
+    /// In-memory per-agent sticky tool-shape state (`RINGO_STICKY_TOOLS=0|lean|all`, default `0`).
+    sticky_tools: HashMap<Agent, sticky_tools::StickyState>,
     /// Wall-clock end time of each agent's latest completed turn, persisted in `resume.json` so
     /// cache-warmth / idle compaction stays accurate across `/restart` and `ringo --resume`.
     last_turn_wall: HashMap<Agent, SystemTime>,
@@ -1877,7 +1921,29 @@ pub fn installed(program: &Path) -> bool {
 }
 
 pub(crate) fn private_dir(path: &Path) -> Result<(), String> {
-    fs::create_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "{}: refusing to use symlink as private directory",
+            path.display()
+        ));
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if fs::symlink_metadata(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(format!(
+            "{}: refusing to use symlink as private directory",
+            path.display()
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1978,32 +2044,101 @@ fn named_file(p: &Permission) -> Option<&str> {
     named.filter(|n| !n.is_empty())
 }
 
-/// The agent child's environment: no API keys or endpoint overrides (subscription logins only), and RINGO_CHILD
-/// so an agent cannot start another shell; bounded reviews/designs remain available.
-pub fn agent_env(cmd: &mut Command) {
+/// Vendor auto-update, telemetry, and non-essential traffic kill-switches forced on every agent subprocess.
+const AGENT_KILL_SWITCHES: &[(&str, &str)] = &[
+    ("RINGO_CHILD", "1"),
+    ("DISABLE_AUTOUPDATER", "1"),
+    ("DISABLE_TELEMETRY", "1"),
+    ("DISABLE_ERROR_REPORTING", "1"),
+    ("DISABLE_BUG_COMMAND", "1"),
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1"),
+    ("DO_NOT_TRACK", "1"),
+    ("NO_UPDATE_NOTIFIER", "1"),
+    ("NPM_CONFIG_UPDATE_NOTIFIER", "false"),
+    ("NPM_CONFIG_FUND", "false"),
+    ("HOMEBREW_NO_AUTO_UPDATE", "1"),
+    ("CODEX_DISABLE_UPDATE_CHECK", "1"),
+    ("GEMINI_CLI_DISABLE_TELEMETRY", "1"),
+];
+
+/// Minimal per-provider read/write config directories allowed inside the OS agent sandbox so one provider CLI
+/// cannot read or tamper with another provider's credentials or arbitrary host files.
+fn provider_rw_paths(spec: &registry::Spec, home: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = match spec.adapter {
+        Adapter::Claude => vec![
+            home.join(".claude"),
+            home.join(".claude.json"),
+            home.join(".config/claude"),
+            home.join(".local/share/claude"),
+            home.join(".cache/claude"),
+        ],
+        Adapter::Codex => vec![
+            home.join(".codex"),
+            home.join(".config/codex"),
+            home.join(".cache/codex"),
+        ],
+        Adapter::Grok => vec![home.join(".grok"), home.join(".config/grok"), home.join(".cache/grok")],
+        Adapter::Agy => vec![
+            home.join(".gemini"),
+            home.join(".config/gemini"),
+            home.join(".cache/gemini"),
+        ],
+        Adapter::Local | Adapter::Acp | Adapter::Plain => Vec::new(),
+    };
+    if let Some(account) = &spec.account {
+        out.push(account.clone());
+    }
+    out
+}
+
+/// Removes sensitive API keys, endpoint overrides, and loader/shell injection variables from a child `Command`
+/// without setting agent-turn kill-switches (used for explicit owner-initiated commands like `/update`).
+pub fn scrub_env(cmd: &mut Command) {
     for (key, _) in std::env::vars_os() {
         if withheld(&key.to_string_lossy()) {
             cmd.env_remove(&key);
         }
     }
-    cmd.env("RINGO_CHILD", "1");
+}
+
+/// The agent child's environment: no API keys or endpoint overrides (subscription logins only), vendor auto-updater
+/// and telemetry kill-switches forced on, and RINGO_CHILD so an agent cannot start another shell.
+pub fn agent_env(cmd: &mut Command) {
+    scrub_env(cmd);
+    for &(key, value) in AGENT_KILL_SWITCHES {
+        cmd.env(key, value);
+    }
 }
 
 /// Whether a variable is kept from every agent (`agent_env`).
 fn withheld(name: &str) -> bool {
-    name.ends_with("API_KEY")
-        || name.ends_with("AUTH_TOKEN")
-        || [
-            "OPENAI_BASE_URL",
-            "OPENAI_API_BASE",
-            "OPENAI_ACCESS_TOKEN",
-            "ANTHROPIC_BASE_URL",
-            "OPENAI_IDENTITY_TOKEN_FILE",
-            "OPENAI_WORKLOAD_IDENTITY_PROVIDER_ID",
-            "CLAUDE_CODE_USE_BEDROCK",
-            "CLAUDE_CODE_USE_VERTEX",
-        ]
-        .contains(&name)
+    let upper = name.to_ascii_uppercase();
+    upper.ends_with("API_KEY")
+        || upper.ends_with("AUTH_TOKEN")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("LD_")
+        || matches!(
+            upper.as_str(),
+            "OPENAI_BASE_URL"
+                | "OPENAI_API_BASE"
+                | "OPENAI_ACCESS_TOKEN"
+                | "ANTHROPIC_BASE_URL"
+                | "OPENAI_IDENTITY_TOKEN_FILE"
+                | "OPENAI_WORKLOAD_IDENTITY_PROVIDER_ID"
+                | "CLAUDE_CODE_USE_BEDROCK"
+                | "CLAUDE_CODE_USE_VERTEX"
+                | "BASH_ENV"
+                | "ENV"
+                | "ZDOTDIR"
+                | "PYTHONSTARTUP"
+                | "RUBYOPT"
+                | "PERL5OPT"
+                | "GIT_CONFIG_PARAMETERS"
+                | "GIT_CONFIG_COUNT"
+                | "RINGO_PROGRAM"
+                | "RINGO_LOCAL_ALLOW_REMOTE"
+        )
 }
 
 /// The variables a command of Ringo's tool gets under Codex, which gives an MCP server only a dozen of its own unless
@@ -2128,7 +2263,7 @@ impl Session {
         // state, even with `git add -A`.
         let ignore = resolved(root).join(".gitignore");
         if !ignore.exists() {
-            fs::write(&ignore, "# Ringo's private state: never commit it\n*\n")
+            state_file::replace(&ignore, b"# Ringo's private state: never commit it\n*\n")
                 .map_err(|e| format!("{}: {e}", ignore.display()))?;
         }
         // create_dir claims a name atomically, so two sessions never share a folder
@@ -2166,7 +2301,7 @@ impl Session {
             branch,
             snapshot_store,
             no_undo,
-            part_undone: None,
+            part_undone: Vec::new(),
             at_home,
             codex_home,
             home: home.clone(),
@@ -2195,6 +2330,12 @@ impl Session {
             reached_before: HashSet::new(),
             context: HashMap::new(),
             observed_cache_ttl: load_global_cache_ttl(&resolved(root)),
+            ttl_estimates: ttl_estimator::at_startup(
+                ttl_estimator::CacheTtlMode::from_env(),
+                &resolved(root),
+                limits::unix_now(),
+            ),
+            sticky_tools: HashMap::new(),
             last_turn_wall: HashMap::new(),
             windows: HashMap::new(),
             heard: HashMap::new(),
@@ -2755,7 +2896,9 @@ impl Session {
                 }
                 let (record, whole) = self.fresh_record(agent, &lane, 0);
                 let file = self.dir.join(format!("record-{}.md", agent.name()));
-                let record = match record.is_empty() || fs::write(&file, whole).is_err() {
+                let record = match record.is_empty()
+                    || state_file::replace(&file, ringo_safety::secrets::without_secrets(&whole).as_bytes()).is_err()
+                {
                     true => record,
                     false => {
                         let pointer = format!("\n(these turns uncut: {})", file.display());
@@ -2952,6 +3095,7 @@ impl Session {
         self.about = kept["about"].as_str().unwrap_or_default().to_string();
         self.name = kept["name"].as_str().unwrap_or_default().to_string();
         self.separate = kept["separate"].as_bool().unwrap_or(false);
+        self.effort = kept["effort"].as_str().and_then(canonical_effort);
         self.reached_before = list_names(&kept["reached"]).filter_map(Agent::from_name).collect();
         self.windows.clear();
         let windows: Vec<(String, u64)> = kept
@@ -3274,12 +3418,10 @@ impl Session {
                                       "copies": copies, "cost": cost,
                                       "fork_turns": fork_turns, "pending_fork": pending_fork,
                                       "fork_notice": fork_notice, "unknown_usage_fork": unknown_usage_fork,
-                                      "talk": self.kept_talk});
-        let (path, part) = (self.dir.join(KEPT), self.dir.join(format!("{KEPT}.part")));
-        // written whole, then renamed: a crash mid-write leaves the last one
-        fs::write(&part, kept.to_string())
-            .and_then(|_| fs::rename(&part, &path))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+                                      "talk": self.kept_talk, "effort": self.effort});
+        let path = self.dir.join(KEPT);
+        // written whole with 0o600 and O_NOFOLLOW, then renamed: a crash mid-write leaves the last one
+        state_file::replace(&path, kept.to_string().as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
         if let Some(from) = self.source.as_deref().and_then(Path::parent).filter(|d| *d != self.dir) {
             let old_kept = from.join(KEPT);
             if old_kept.exists()
@@ -3343,6 +3485,7 @@ impl Session {
         }
         let next_uid = self.trace.turn_uid(self.jobs.len() + 1);
         self.record_trace_split(agent, prior_thread, None, next_uid, "manual_compact".into());
+        self.invalidate_sticky_tools(Some(agent), sticky_tools::InvalidationReason::Compact);
         self.compactions += 1;
         self.context_saved = self.context_saved.saturating_add(before_fill.saturating_sub(base));
         let fill_note = if before_fill > 0 {
@@ -3478,12 +3621,52 @@ impl Session {
     /// the adapter's assumption. Returns `None` for adapters without a measured or defined cache TTL.
     pub(crate) fn effective_cache_ttl_s(&self, agent: Agent) -> Option<u64> {
         let default_s = agent.spec().adapter.protocol().cache_ttl_s()?;
-        Some(
-            self.observed_cache_ttl
-                .get(&agent)
-                .filter(|l| l.holds(default_s, limits::unix_now()))
-                .map_or(default_s, |l| l.ttl_s),
-        )
+        let base_s = self
+            .observed_cache_ttl
+            .get(&agent)
+            .filter(|l| l.holds(default_s, limits::unix_now()))
+            .map_or(default_s, |l| l.ttl_s);
+        let mode = ttl_estimator::CacheTtlMode::from_env();
+        let (resolved, _) = ttl_estimator::resolve_ttl_s(mode, agent.name(), base_s, self.ttl_estimates.as_ref());
+        Some(resolved)
+    }
+
+    pub(crate) fn effective_cache_ttl_source(&self, agent: Agent) -> Option<&'static str> {
+        let default_s = agent.spec().adapter.protocol().cache_ttl_s()?;
+        let base_s = self
+            .observed_cache_ttl
+            .get(&agent)
+            .filter(|l| l.holds(default_s, limits::unix_now()))
+            .map_or(default_s, |l| l.ttl_s);
+        let mode = ttl_estimator::CacheTtlMode::from_env();
+        let (_, source) = ttl_estimator::resolve_ttl_s(mode, agent.name(), base_s, self.ttl_estimates.as_ref());
+        Some(source)
+    }
+
+    /// Mutable access to an agent's in-memory sticky tool-shape state (`RINGO_STICKY_TOOLS`).
+    pub fn sticky_state_mut(&mut self, agent: Agent) -> &mut sticky_tools::StickyState {
+        self.sticky_tools.entry(agent).or_default()
+    }
+
+    /// Invalidates an agent's sticky tool-shape state (or all agents if `agent` is `None`).
+    pub fn invalidate_sticky_tools(&mut self, agent: Option<Agent>, reason: sticky_tools::InvalidationReason) {
+        match agent {
+            Some(a) => {
+                if let Some(st) = self.sticky_tools.get_mut(&a) {
+                    st.invalidate(reason);
+                }
+            }
+            None => {
+                for st in self.sticky_tools.values_mut() {
+                    st.invalidate(reason);
+                }
+            }
+        }
+    }
+
+    /// Sets an agent's reported context fill tokens (used by `scenariorun` `set_context` to test handoff/refill).
+    pub fn set_agent_context(&mut self, agent: Agent, tokens: u64) {
+        self.context.insert(agent, tokens);
     }
 
     /// What the opening call of a resumed turn that finished says about how long the agent's cache lives. Only a call
@@ -3615,22 +3798,47 @@ impl Session {
         })
     }
 
-    /// Wall-clock seconds since `agent`'s last completed turn ended, surviving Mac sleep and `/restart`.
-    /// Prefers the in-session `Job::wall_end`, then persisted `last_turn_wall` from `resume.json`;
-    /// falls back to monotonic elapsed if `wall_end` is unset or the system wall clock moved backwards.
-    pub(crate) fn idle_secs(&self, agent: Agent, last: Option<&Job>) -> Option<u64> {
+    /// Wall-clock and monotonic idle measurement since `agent`'s last completed turn ended.
+    /// On a backward wall-clock jump (NTP step), returns `wall_idle_s = None` and `clock_jump = true`
+    /// rather than silently substituting monotonic elapsed time.
+    pub(crate) fn idle_measurement(&self, agent: Agent, last: Option<&Job>) -> IdleMeasurement {
         if last.is_some_and(|j| j.running()) {
-            return None;
+            return IdleMeasurement::default();
         }
+        let mono_dur = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e)));
+        let mono_idle_s = mono_dur.map(|d| d.as_secs());
         let ended = last
             .and_then(|j| j.wall_end)
             .or_else(|| self.last_turn_wall.get(&agent).copied());
-        if let Some(ended) = ended
-            && let Ok(d) = SystemTime::now().duration_since(ended)
-        {
-            return Some(d.as_secs());
+        if let Some(ended) = ended {
+            match SystemTime::now().duration_since(ended) {
+                Ok(wall_dur) => IdleMeasurement {
+                    wall_idle_s: Some(wall_dur.as_secs()),
+                    mono_idle_s,
+                    idle_host_slept_s: mono_dur.and_then(|m| awake::slept_secs(m, wall_dur)),
+                    clock_jump: false,
+                },
+                Err(_) => IdleMeasurement {
+                    wall_idle_s: None,
+                    mono_idle_s,
+                    idle_host_slept_s: None,
+                    clock_jump: true,
+                },
+            }
+        } else {
+            IdleMeasurement {
+                wall_idle_s: mono_idle_s,
+                mono_idle_s,
+                idle_host_slept_s: None,
+                clock_jump: false,
+            }
         }
-        last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()))
+    }
+
+    /// Wall-clock seconds since `agent`'s last completed turn ended, surviving Mac sleep and `/restart`.
+    /// Returns `None` on a backward wall-clock jump instead of silently falling back to monotonic elapsed.
+    pub(crate) fn idle_secs(&self, agent: Agent, last: Option<&Job>) -> Option<u64> {
+        self.idle_measurement(agent, last).wall_idle_s
     }
 
     /// Whether Claude and Codex read turns get the session-scoped `ringo context-server` MCP tools. Opt-in with
@@ -3924,6 +4132,7 @@ impl Session {
         self.reasoning_so_far.clear();
         self.usage_synced.clear();
         self.context.clear();
+        self.invalidate_sticky_tools(None, sticky_tools::InvalidationReason::Clear);
         // `observed_cache_ttl` is provider-wide and persists across `/clear`, like `windows`.
         self.last_turn_wall.clear();
         self.heard.clear();
@@ -4067,11 +4276,19 @@ impl Session {
 
     /// What the latest `/undo` left as it is, while `/undo all` still means the rest of that turn.
     pub fn left_by_undo(&self) -> &[String] {
-        let since = |jobs: usize| self.jobs[jobs..].iter().any(|j| j.before.is_some());
-        match self.part_undone {
-            Some((id, jobs)) if !since(jobs) => &self.jobs[id - 1].left,
-            _ => &[],
-        }
+        let target = self.is_remote().then(|| self.runner().target().clone());
+        self.part_undone_here(&target)
+            .map_or(&[], |id| self.jobs[id - 1].left.as_slice())
+    }
+
+    /// The turn whose rest `/undo all` means: one taken back in part, with no turn at work in this place since.
+    fn part_undone_here(&self, target: &Option<runner::ExecutionTarget>) -> Option<usize> {
+        let here = |j: &Job| j.execution_target == *target;
+        let &(id, jobs) = self.part_undone.iter().rev().find(|(id, _)| here(&self.jobs[id - 1]))?;
+        let since = self.jobs[jobs..]
+            .iter()
+            .any(|j| here(j) && (j.before.is_some() || !j.outside().is_empty()));
+        (!since).then_some(id)
     }
 
     fn take_back(&mut self, mut part: outside::Part) -> Result<String, String> {
@@ -4084,11 +4301,7 @@ impl Session {
             .find(|j| j.execution_target == target && j.can_be_undone());
         // Right after an `/undo` that left some, with no turn at work here since, `all` means the rest of that turn.
         if part == Part::All
-            && let Some((id, jobs)) = self.part_undone
-            && self.jobs[id - 1].execution_target == target
-            && !self.jobs[jobs..]
-                .iter()
-                .any(|j| j.execution_target == target && j.before.is_some())
+            && let Some(id) = self.part_undone_here(&target)
         {
             (job, part) = (Some(&self.jobs[id - 1]), Part::Rest);
         }
@@ -4155,8 +4368,12 @@ impl Session {
         // `/undo all` may take back the owner's own work with the rest, so it says where that is kept
         if part != Part::Reported {
             let inside = (here.is_some() && !job.unreported.is_empty()).then_some(&patch);
-            let outside = places.iter().filter(|(p, _)| p.has(Part::Rest)).map(|(_, f)| f);
+            let outside = places
+                .iter()
+                .filter(|(p, _)| p.has(Part::Rest))
+                .filter_map(|(p, f)| p.recovery(f));
             let kept: Vec<String> = inside
+                .cloned()
                 .into_iter()
                 .chain(outside)
                 .map(|f| f.display().to_string())
@@ -4167,12 +4384,17 @@ impl Session {
         }
         let job = &mut self.jobs[id - 1];
         job.undone = true;
-        let marked = turn_patch::update_flags(&job.dir, Some(true), None, None);
         job.left = left.iter().cloned().chain(stayed).collect();
+        let marked = turn_patch::update_flags(&job.dir, Some(job.left.is_empty()), None, None);
+        if part == Part::Rest {
+            self.part_undone.retain(|&(turn, _)| turn != id);
+        }
+        if !left.is_empty() {
+            self.part_undone.push((id, self.jobs.len()));
+        }
         if let Err(e) = marked {
             self.record_diagnostic("turn-patch", format!("#{id}: {e}"));
         }
-        self.part_undone = (!left.is_empty()).then_some((id, self.jobs.len()));
         if !failed.is_empty() {
             // what was put back stays so: a second try would find it changed
             return Err(format!(
@@ -4321,6 +4543,16 @@ impl Session {
             started_fresh: false,
             call_inputs: Vec::new(),
             opening_cache: None,
+            opening_ephemeral_5m: None,
+            opening_ephemeral_1h: None,
+            init_tools_count: None,
+            init_mcp_count: None,
+            init_plugins_count: None,
+            using_overage: None,
+            overage_status: None,
+            prefix_bytes: None,
+            tool_shape: None,
+            mcp_set_hash: None,
             opening_resumed: None,
             record_bytes: None,
             archive: None,
@@ -4478,7 +4710,9 @@ impl Session {
         // A schedule's text is the owner's words. A helper or peer in a closed run is marked scheduled too, and its
         // prompt is an agent's.
         let schedules_text = matches!(by, By::Scheduled);
-        if owner_words.as_deref().is_some_and(billing::typed_key) {
+        if (matches!(by, By::Owner | By::Scheduled) && billing::typed_key(prompt))
+            || owner_words.as_deref().is_some_and(billing::typed_key)
+        {
             return Err(billing::NOT_SENT.into());
         }
         // a password manager could ask to be unlocked with nobody there, and a yes to a cost was given in the shell
@@ -4648,14 +4882,17 @@ impl Session {
         };
         self.jobs[id - 1].planning = is_planning;
         let dir = self.jobs[id - 1].dir.clone();
-        if let Err(e) = fs::write(dir.join("prompt.txt"), prompt) {
+        if let Err(e) = state_file::replace(
+            &dir.join("prompt.txt"),
+            ringo_safety::secrets::without_secrets(prompt).as_bytes(),
+        ) {
             self.record_diagnostic(
                 "job-prompt",
                 format!("could not write {}: {e}", dir.join("prompt.txt").display()),
             );
         }
         if let Some(own) = &own
-            && let Err(e) = fs::write(dir.join("agent.md"), own)
+            && let Err(e) = state_file::replace(&dir.join("agent.md"), own)
         {
             let e = format!("{name}'s instructions could not be kept for its turn: {e}");
             self.end(id, Status::Failed(e.clone()));
@@ -5141,6 +5378,17 @@ impl Session {
                 context_policy::Action::Fresh
             });
         }
+        let cmd = if !self.is_remote()
+            && self.mode != Mode::Full
+            && !matches!(spec.adapter, Adapter::Local)
+            && workbench::cage::agent_sandbox_enabled()
+        {
+            let access = self.access(id);
+            let provider_rw = provider_rw_paths(spec, &self.home);
+            workbench::cage::wrap_agent_command(cmd, &cwd, &dir, &access, &provider_rw)
+        } else {
+            cmd
+        };
         let launched = if warm_eligible && let Some(init_stdin) = input.clone() {
             let key = warm::WarmKey {
                 agent,
@@ -5360,7 +5608,8 @@ impl Session {
         let review = billing::for_review(&self.root, &effective_backend)?;
         let dir = self.next_dir()?;
         let pr = dir.join("pr.txt");
-        fs::write(&pr, &pr_body).map_err(|e| e.to_string())?;
+        state_file::replace(&pr, ringo_safety::secrets::without_secrets(&pr_body).as_bytes())
+            .map_err(|e| e.to_string())?;
         let args = self.review_args(&wt, &base, &head, &dir, Some(&pr), &review.backend);
         self.launch_ringo_as(
             "review",
@@ -5433,7 +5682,11 @@ impl Session {
     /// `/design TEXT`: Ringo's one-call design pipeline on the brief.
     pub fn design(&mut self, brief: &str) -> Result<usize, String> {
         let dir = self.next_dir()?;
-        fs::write(dir.join("brief.md"), brief).map_err(|e| e.to_string())?;
+        state_file::replace(
+            &dir.join("brief.md"),
+            ringo_safety::secrets::without_secrets(brief).as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
         let mut args: Vec<OsString> = vec!["design".into(), "--input".into(), dir.join("brief.md").into()];
         args.extend(["--backend", &self.backend, "--timeout", "180"].map(Into::into));
         args.extend([
@@ -5481,7 +5734,11 @@ impl Session {
         }
         material.push_str(&format!("Question: {question}\n"));
         let dir = self.next_dir()?;
-        fs::write(dir.join("ask.md"), &material).map_err(|e| e.to_string())?;
+        state_file::replace(
+            &dir.join("ask.md"),
+            ringo_safety::secrets::without_secrets(&material).as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
         let mut args: Vec<OsString> = vec![
             "design".into(),
             "--pipeline".into(),
@@ -5515,7 +5772,11 @@ impl Session {
             _ => topic,
         };
         let dir = self.next_dir()?;
-        fs::write(dir.join("brief.md"), topic).map_err(|e| e.to_string())?;
+        state_file::replace(
+            &dir.join("brief.md"),
+            ringo_safety::secrets::without_secrets(topic).as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
         let mut args: Vec<OsString> = vec!["research".into(), "--input".into(), dir.join("brief.md").into()];
         args.extend(["--backend", &self.backend].map(Into::into));
         for file in files {
@@ -5741,7 +6002,7 @@ impl Session {
                     {
                         gate.closed = true;
                         stdin_close_requested = close.send(None).is_ok();
-                        if style == Style::Acp && !parser.failed_explicitly() {
+                        if style == Style::Acp {
                             stop_later(watch.clone(), pid, stopped.clone());
                         }
                     }
@@ -6225,10 +6486,25 @@ impl Session {
             if let Some(base) = job.first_base {
                 record["ctx_first_base"] = base.into();
             }
+            record["base_formula"] = "v2".into();
+            if job.sent_bytes > 0 {
+                record["sent_bytes"] = job.sent_bytes.into();
+            }
+            if let Some(pb) = job.prefix_bytes {
+                record["prefix_bytes"] = (pb as u64).into();
+            }
+            if let Some(ref shape) = job.tool_shape {
+                record["tool_shape"] = shape.as_str().into();
+            }
+            if let Some(ref mcp_hash) = job.mcp_set_hash {
+                record["mcp_set_hash"] = mcp_hash.as_str().into();
+            }
             if let (Some(&first_in), Some((first_cr, first_cw))) = (job.call_inputs.first(), job.opening_cache) {
                 record["first_call_input"] = first_in.into();
                 record["first_call_cache_read"] = first_cr.into();
                 record["first_call_cache_write"] = first_cw.into();
+                let sent_est = job.sent_bytes / 4;
+                record["base_v2"] = first_in.saturating_sub(sent_est).into();
                 if first_in > 0 {
                     let hit_pct = ((first_cr.min(first_in) as f64 / first_in as f64) * 1000.0).round() / 10.0;
                     record["first_call_hit_pct"] = hit_pct.into();
@@ -6236,6 +6512,27 @@ impl Session {
                 if let Some((idle_s, _, _)) = job.opening_resumed {
                     record["first_call_idle_s"] = idle_s.into();
                 }
+            }
+            if let Some(e5m) = job.opening_ephemeral_5m {
+                record["first_call_ephemeral_5m"] = e5m.into();
+            }
+            if let Some(e1h) = job.opening_ephemeral_1h {
+                record["first_call_ephemeral_1h"] = e1h.into();
+            }
+            if let Some(n) = job.init_tools_count {
+                record["init_tools_count"] = (n as u64).into();
+            }
+            if let Some(n) = job.init_mcp_count {
+                record["init_mcp_count"] = (n as u64).into();
+            }
+            if let Some(n) = job.init_plugins_count {
+                record["init_plugins_count"] = (n as u64).into();
+            }
+            if let Some(ovg) = job.using_overage {
+                record["is_using_overage"] = ovg.into();
+            }
+            if let Some(ref st) = job.overage_status {
+                record["overage_status"] = st.as_str().into();
             }
             // Additive too: what the turn was sent, component by component (exact bytes; tokens only as an estimate),
             // and how often the provider compacted its conversation in place.
@@ -6306,6 +6603,9 @@ impl Session {
                 model: job.model.as_deref(),
                 cli_version: job.cli_version.as_deref(),
                 compactions: job.compactions,
+                ephemeral_5m: job.opening_ephemeral_5m,
+                ephemeral_1h: job.opening_ephemeral_1h,
+                is_using_overage: job.using_overage,
             });
         }
         // A turn that failed before its agent counted a token, took a step or said a word never took its message
@@ -6481,13 +6781,22 @@ impl Session {
                         }
                         changed = mine;
                     }
+                    let reported = self.reported(id);
+                    let unreported = outside::unreported(
+                        &self.repo,
+                        &changed,
+                        &reported,
+                        self.snapshot_store.as_ref(),
+                        &before,
+                        &after,
+                    );
                     let protected_note = if !changed.is_empty() {
                         match guardrails::Guardrails::load(&self.repo) {
                             Ok(Some(g)) => {
                                 let hits = g.protected_hits(&changed);
                                 (!hits.is_empty()).then(|| format!(
-                                    "⚠ guardrail: #{id} modified protected path(s): {} — inspect with /diff {id} or revert with /undo",
-                                    hits.join(", ")
+                                    "⚠ guardrail: #{id} modified protected path(s): {} — inspect with /diff {id} or revert with /undo{}",
+                                    hits.join(", "), if hits.iter().any(|f| unreported.contains(f)) { " all (includes other changes during the turn)" } else { "" }
                                 ))
                             }
                             Err(why) => Some(format!("⚠ guardrail: {why}")),
@@ -6496,9 +6805,8 @@ impl Session {
                     } else {
                         None
                     };
-                    let reported = self.reported(id);
                     let job = &mut self.jobs[id - 1];
-                    job.unreported = outside::unreported(&self.repo, &changed, &reported);
+                    job.unreported = unreported;
                     job.changed = changed;
                     job.after = Some(after);
                     if let Some(note) = protected_note {
@@ -7601,6 +7909,25 @@ impl Session {
                             job.opening_cache = read.zip(write);
                         }
                         Note::OpeningCache { .. } => {}
+                        Note::OpeningCacheTtl {
+                            ephemeral_5m,
+                            ephemeral_1h,
+                        } if job.calls == 0 => {
+                            job.opening_ephemeral_5m = ephemeral_5m;
+                            job.opening_ephemeral_1h = ephemeral_1h;
+                        }
+                        Note::OpeningCacheTtl { .. } => {}
+                        Note::InitMeta { tools, mcp, plugins } => {
+                            job.init_tools_count = tools;
+                            job.init_mcp_count = mcp;
+                            job.init_plugins_count = plugins;
+                        }
+                        Note::Overage { using_overage, status } => {
+                            job.using_overage = using_overage.or(job.using_overage);
+                            if status.is_some() {
+                                job.overage_status = status;
+                            }
+                        }
                         Note::Touched(path) => {
                             let cwd = copy.clone().unwrap_or_else(|| self.repo.clone());
                             let path = Path::new(&path);
@@ -8775,18 +9102,18 @@ impl Session {
             .filter(|_| job.running())
             .ok_or(format!("#{id} is not running"))?;
         job.request_cancel();
+        let speaks_acp = job.speaks_acp();
+        let acp_session = job.task_thread.clone().unwrap_or_default();
+        let acp_retry = job.retry.clone();
         let execution_target = job.execution_target.clone();
-        if job.speaks_acp() && let Some(input) = &job.input {
-            let retry = job.retry.clone();
-            let sent_cancel = job
-                .task_thread
-                .as_deref()
-                .is_some_and(|session| input.send(Some(parse::acp_cancel(session, job.asks.iter()))).is_ok());
-            if sent_cancel {
+        if speaks_acp && let Some(input) = &job.input {
+            // before its session is open an agent can still be waiting for an answer, which the cancel gives
+            let cancel = parse::acp_cancel(&acp_session, job.asks.iter());
+            if !cancel.is_empty() && input.send(Some(cancel)).is_ok() {
                 self.jobs[id - 1].asks.clear();
                 if remote_pgid.is_none() {
                     // the agent gets a moment to act on the cancel before the signal; its questions are answered by it
-                    stop_later(retry, pid, Default::default());
+                    stop_later(acp_retry, pid, Default::default());
                     return Ok(());
                 }
             } else {
@@ -8947,7 +9274,7 @@ impl Session {
             capture: "git".into(),
             reason: None,
             patch_sha256: None,
-            undone: job.undone,
+            undone: job.undone && job.left.is_empty(),
             applied: false,
             dropped: false,
         };
@@ -8992,7 +9319,7 @@ impl Session {
             capture: "unavailable".into(),
             reason: Some(reason),
             patch_sha256: None,
-            undone: job.undone,
+            undone: job.undone && job.left.is_empty(),
             applied: false,
             dropped: false,
         };
@@ -10144,7 +10471,7 @@ impl StdioRpcProbe {
                 }
             });
         }
-        let (tx, rx) = channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
         thread::spawn(move || {
             let mut frames = framing::FrameReader::new(BufReader::new(stdout), framing::MAX_FRAME);
             while let Some(frame) = frames.next_frame() {
@@ -10228,7 +10555,7 @@ impl Drop for StdioRpcProbe {
 }
 
 /// Writes `requests` to the program's stdin, one a line, and returns the first stdout line `wanted` accepts; the
-/// program is stopped then, or after `limit`.
+/// program is stopped then, or after `limit`. Uses bounded `framing::FrameReader` and captures stderr for diagnostics.
 fn ask_once(
     cmd: Command,
     requests: &[serde_json::Value],
@@ -10668,24 +10995,21 @@ fn acp_models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
         let deadline = Instant::now() + limit;
         // 1. Sequential initialize handshake (id: 1) + protocolVersion validation
         probe.send_line(&parse::acp_initialize())?;
-        let init = probe.recv_matching(|v| v.get("id").and_then(|id| id.as_u64()) == Some(1), deadline, limit)?;
+        let init = probe.recv_matching(
+            |v| v.get("method").is_none() && v.get("id").and_then(|id| id.as_u64()) == Some(1),
+            deadline,
+            limit,
+        )?;
         if let Some(e) = init.get("error") {
             return Err(rpc_error_message(e));
         }
         let version = &init["result"]["protocolVersion"];
         if version.as_u64() != Some(1) {
-            return Err(format!(
-                "acp: the agent speaks protocol version {version}, and Ringo 1"
-            ));
+            return Err(format!("acp: the agent speaks protocol version {version}, and Ringo 1"));
         }
-        let has_saved_login = init["result"]["authMethods"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|m| {
-                m["id"].as_str() == Some("cached_token")
-                    && matches!(m["type"].as_str().unwrap_or(""), "" | "agent")
-            });
+        let has_saved_login = init["result"]["authMethods"].as_array().into_iter().flatten().any(|m| {
+            m["id"].as_str() == Some("cached_token") && matches!(m["type"].as_str().unwrap_or(""), "" | "agent")
+        });
         // 2. session/new with monotonic integer id (2), handling -32000 cached_token authentication
         let mut next_id = 2u64;
         let mut tried_auth = false;
@@ -10700,7 +11024,7 @@ fn acp_models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
             });
             probe.send_json(&open)?;
             let resp = probe.recv_matching(
-                |v| v.get("id").and_then(|id| id.as_u64()) == Some(req_id),
+                |v| v.get("method").is_none() && v.get("id").and_then(|id| id.as_u64()) == Some(req_id),
                 deadline,
                 limit,
             )?;
@@ -10718,7 +11042,7 @@ fn acp_models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
                     });
                     probe.send_json(&auth)?;
                     let auth_resp = probe.recv_matching(
-                        |v| v.get("id").and_then(|id| id.as_u64()) == Some(auth_id),
+                        |v| v.get("method").is_none() && v.get("id").and_then(|id| id.as_u64()) == Some(auth_id),
                         deadline,
                         limit,
                     )?;
@@ -13366,6 +13690,65 @@ sleep 10 & wait $!"#;
     }
 
     #[test]
+    fn withheld_blocks_loader_shell_and_ringo_injection_vars() {
+        for var in [
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "BASH_ENV",
+            "ENV",
+            "ZDOTDIR",
+            "PYTHONSTARTUP",
+            "RUBYOPT",
+            "PERL5OPT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "RINGO_PROGRAM",
+            "RINGO_LOCAL_ALLOW_REMOTE",
+            "custom_api_key",
+            "custom_auth_token",
+        ] {
+            assert!(withheld(var), "expected {var} to be withheld");
+        }
+        assert!(!withheld("PATH"));
+        assert!(!withheld("SSH_AUTH_SOCK"));
+        assert!(!withheld("NODE_OPTIONS"));
+        assert!(!withheld("PYTHONPATH"));
+        assert!(!withheld("GIT_SSH_COMMAND"));
+    }
+
+    #[test]
+    fn agent_env_forces_vendor_autoupdate_and_telemetry_kill_switches() {
+        let mut cmd = Command::new("true");
+        agent_env(&mut cmd);
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("DISABLE_AUTOUPDATER").map(String::as_str), Some("1"));
+        assert_eq!(
+            envs.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(envs.get("DISABLE_TELEMETRY").map(String::as_str), Some("1"));
+        assert_eq!(envs.get("DO_NOT_TRACK").map(String::as_str), Some("1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_rejects_symlinks() {
+        let base = std::env::temp_dir().join(format!("ringo-privdir-{}", std::process::id()));
+        let target = base.join("real");
+        let link = base.join("link");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(private_dir(&link).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn the_local_worker_hears_the_sessions_real_mode_and_the_owners_ask_rules() {
         let mut s = record_session();
         let ollama = Agent::from_name("ollama").unwrap();
@@ -14146,8 +14529,9 @@ sleep 10 & wait $!"#;
 
     #[test]
     fn a_turn_signs_in_to_its_agents_account_and_agy_runs_the_chosen_model() {
+        let folder = std::env::temp_dir().join("accounts").join("turn-work");
         let entry = serde_json::json!({"name": "turn-work", "adapter": "claude", "program": "claude", "read": true,
-                                       "account": "/accounts/turn-work"});
+                                       "account": folder});
         let work = Agent::register(Spec::from_json(&entry, true).unwrap()).unwrap();
         let agy = Agent::from_name("agy").unwrap();
         for (agent, model) in [(work, None), (agy, Some("gemini-helium-high")), (agy, None)] {
@@ -14183,7 +14567,7 @@ sleep 10 & wait $!"#;
             let args: Vec<_> = prepared.cmd.get_args().map(|a| a.to_string_lossy()).collect();
             let has = |word: &str| args.iter().any(|a| a == word);
             assert_eq!(
-                account.is_some_and(|(_, v)| v == Some("/accounts/turn-work".as_ref())),
+                account.is_some_and(|(_, v)| v == Some(folder.as_os_str())),
                 agent == work
             );
             if agent == agy {
@@ -14634,6 +15018,28 @@ sleep 10 & wait $!"#;
         // it is dropped once old, as a shorter life makes sure no longer idle is ever resumed and seen to hit
         next.observed_cache_ttl.get_mut(&agent).unwrap().at -= context_policy::LEARN_TTL_LIFE_S;
         assert_eq!(next.effective_cache_ttl_s(agent), Some(default_s));
+    }
+
+    #[test]
+    fn keep_and_go_on_preserve_session_effort_and_ignore_unknown_values() {
+        let (mut s, _agent) = ctx_session("codex", 60_000);
+        s.effort = Some("ultra");
+        let kept = s.keep(None).unwrap();
+
+        let next_state = s.root.parent().unwrap().join("next-effort-state");
+        fs::create_dir_all(&next_state).unwrap();
+        let mut next = Session::with_state_home(&s.repo.clone(), &next_state, &s.home.clone()).unwrap();
+        assert!(next.go_on(&kept).is_some());
+        assert_eq!(next.effort, Some("ultra"));
+        assert_eq!(next.effort_for(Adapter::Codex), Some("ultra"));
+        assert_eq!(next.effort_for(Adapter::Claude), Some("max"));
+
+        // Unknown effort strings in resume.json are ignored rather than panicking or keeping stale state.
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&kept).unwrap()).unwrap();
+        raw["effort"] = serde_json::json!("not-a-real-effort");
+        fs::write(&kept, raw.to_string()).unwrap();
+        assert!(next.go_on(&kept).is_some());
+        assert_eq!(next.effort, None);
     }
 
     #[test]

@@ -35,7 +35,7 @@ pub enum Granularity {
 }
 
 impl Granularity {
-    pub fn from_name(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "hour" | "hourly" => Some(Self::Hourly),
             "day" | "daily" => Some(Self::Daily),

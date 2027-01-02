@@ -616,12 +616,12 @@ fn task_binding(cwd: &Path) -> (PathBuf, bool) {
 }
 
 fn is_openai_plan_spec(spec: &str) -> bool {
-    spec == "openai-plan" || spec.starts_with("openai-plan:")
+    spec == "openai-plan" || spec.starts_with("openai-plan:") || spec.starts_with("openai-plan@")
 }
 
-/// True when a pipeline invocation selects a Python-only backend (`openai-plan` / `openai-plan:*`)
-/// that the native Rust harness does not execute directly yet. A repeated flag counts only by its
-/// last value (argparse semantics), and `work` also checks the backends its `--spec` file names.
+/// True when a pipeline invocation selects a Python-only backend (`openai-plan`, `openai-plan:*`, or
+/// `openai-plan@MODEL/EFFORT`) that the native Rust harness does not execute directly yet. A repeated flag
+/// counts only by its last value (argparse semantics), and `work` also checks the backends its `--spec` file names.
 fn uses_python_only_backend(args: &[OsString]) -> bool {
     const BACKEND_FLAGS: &[&str] = &["--backend", "--checker-backend", "--builder", "--reviewer", "--planner"];
     let mut last: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
@@ -889,7 +889,7 @@ fn run_analytics_cli(args: &[OsString]) -> ExitCode {
             }
             other if !other.starts_with('-') => {
                 view = other.to_ascii_lowercase();
-                if let Some(g) = Granularity::from_name(&view) {
+                if let Some(g) = Granularity::parse(&view) {
                     query.granularity = g;
                 }
             }

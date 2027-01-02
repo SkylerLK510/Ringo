@@ -88,8 +88,15 @@ impl Parser {
                     }
                 }
                 notes.push(Note::Session(s(e, "session_id").to_string()));
-                if !s(e, "claude_code_version").is_empty() && parent.is_none() {
-                    notes.push(Note::CliVersion(s(e, "claude_code_version").to_string()));
+                if parent.is_none() {
+                    if !s(e, "claude_code_version").is_empty() {
+                        notes.push(Note::CliVersion(s(e, "claude_code_version").to_string()));
+                    }
+                    let count = |key: &str| e.get(key).and_then(Value::as_array).map(Vec::len);
+                    let (tools, mcp, plugins) = (count("tools"), count("mcp_servers"), count("plugins"));
+                    if tools.or(mcp).or(plugins).is_some() {
+                        notes.push(Note::InitMeta { tools, mcp, plugins });
+                    }
                 }
                 if !s(e, "model").is_empty() {
                     if parent.is_none() {
@@ -184,9 +191,16 @@ impl Parser {
             ("rate_limit_event", _) => {
                 if let Some(info) = e.get("rate_limit_info").filter(|i| i.is_object()) {
                     notes.push(Note::Limits(info.clone()));
-                    let overage = s(info, "overageStatus").starts_with("allowed")
-                        || info.get("isUsingOverage") == Some(&Value::Bool(true));
-                    if s(info, "status") == "rejected" && !overage {
+                    let status_raw = s(info, "overageStatus");
+                    let using_overage = info.get("isUsingOverage").and_then(Value::as_bool);
+                    let overage_allows = status_raw.starts_with("allowed") || using_overage == Some(true);
+                    if using_overage.is_some() || !status_raw.is_empty() {
+                        notes.push(Note::Overage {
+                            using_overage,
+                            status: (!status_raw.is_empty()).then(|| status_raw.to_string()),
+                        });
+                    }
+                    if s(info, "status") == "rejected" && !overage_allows {
                         notes.extend(self.claude_limit(
                             LimitKind::Usage,
                             info.get("resetsAt").and_then(Value::as_u64),
@@ -245,6 +259,19 @@ impl Parser {
                                         read: usage.get("cache_read_input_tokens").and_then(Value::as_u64),
                                         write: usage.get("cache_creation_input_tokens").and_then(Value::as_u64),
                                     });
+                                    let cc = usage.get("cache_creation");
+                                    let ephemeral_5m = cc
+                                        .and_then(|c| c.get("ephemeral_5m_input_tokens"))
+                                        .and_then(Value::as_u64);
+                                    let ephemeral_1h = cc
+                                        .and_then(|c| c.get("ephemeral_1h_input_tokens"))
+                                        .and_then(Value::as_u64);
+                                    if ephemeral_5m.is_some() || ephemeral_1h.is_some() {
+                                        notes.push(Note::OpeningCacheTtl {
+                                            ephemeral_5m,
+                                            ephemeral_1h,
+                                        });
+                                    }
                                 }
                                 notes.push(Note::Call);
                                 notes.push(Note::CallInput(t.input + t.cache_read + t.cache_write));
@@ -302,7 +329,8 @@ impl Parser {
                         notes.push(Note::SubagentEnd { id: id.to_string(), ok });
                     } else if let Some(at) = self.claude.calls.iter().position(|(call, ..)| call == id) {
                         let (_, tool, text, rows) = self.claude.calls.remove(at);
-                        if tool == "Bash"
+                        if matches!(tool.as_str(), "Bash" | "PowerShell")
+                            && !id.is_empty()
                             && let Some(command) = self.claude.pending_commands.remove(id)
                             && ok
                         {
@@ -316,7 +344,9 @@ impl Parser {
                             notes.extend(did);
                             continue;
                         }
-                        let shown = self.claude.shown_commands.remove(id);
+                        let shown = (!id.is_empty())
+                            .then(|| self.claude.shown_commands.remove(id))
+                            .flatten();
                         let text = format!("{text}{}", outcome(&tool, block, ok));
                         notes.extend(shown.map(|command| printed(&command, result_text(block))));
                         notes.push(match (ok, looked(&tool)) {
@@ -565,16 +595,17 @@ impl Parser {
                 notes.push(Note::Read(path.to_string()));
             }
         }
-        if name == "Bash" {
+        if matches!(name, "Bash" | "PowerShell") {
             notes.push(Note::Ran);
-            if self.show_output && parent.is_none() {
+            let id = s(block, "id");
+            if self.show_output && parent.is_none() && !id.is_empty() {
                 let command = s(input, "command").to_string();
-                self.claude.shown_commands.insert(s(block, "id").to_string(), command);
+                self.claude.shown_commands.insert(id.to_string(), command);
             }
-            if self.capture_commands && parent.is_none() && !s(block, "id").is_empty() {
+            if self.capture_commands && parent.is_none() && !id.is_empty() {
                 let command = crate::command_for_record(s(input, "command"));
                 if !command.is_empty() {
-                    self.claude.pending_commands.insert(s(block, "id").to_string(), command);
+                    self.claude.pending_commands.insert(id.to_string(), command);
                 }
             }
         }
@@ -603,8 +634,10 @@ impl Parser {
                 _ => String::new(),
             };
             let (text, rows) = match name {
-                "Bash" if !s(input, "description").is_empty() => (short(s(input, "description"), 120), String::new()),
-                "Bash" => (format!("$ {}", short(target, 300)), String::new()),
+                "Bash" | "PowerShell" if !s(input, "description").is_empty() => {
+                    (short(s(input, "description"), 120), String::new())
+                }
+                "Bash" | "PowerShell" => (format!("$ {}", short(target, 300)), String::new()),
                 "Edit" => edit_step(target, &edit_rows(s(input, "old_string"), s(input, "new_string"))),
                 "MultiEdit" => {
                     let edits = input

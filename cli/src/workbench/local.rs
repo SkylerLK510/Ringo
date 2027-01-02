@@ -6,8 +6,13 @@ use serde_json::Value;
 
 /// What the model is told once, at the head of its conversation.
 pub fn system(write: bool, run: bool) -> String {
+    let edit_hint = if write {
+        "\nEdits reply with what changed (no need to `diff` or `show` after). Use `edit TARGET all OLD ==> NEW` for multiple matches, and `undo` if an edit breaks syntax."
+    } else {
+        ""
+    };
     format!(
-        "Concise coding agent in Ringo.\n{}\nTo take steps, write one block and stop; the result is the next message:\n\
+        "Concise coding agent in Ringo.\n{}{edit_hint}\nTo take steps, write one block and stop; the result is the next message:\n\
          ```do\n{}\n```\nWhen you know enough, answer in plain words with no block.",
         mcp::steps(mcp::Offer {
             write,
@@ -92,6 +97,28 @@ pub fn from_call(name: &str, args: &Value) -> Option<String> {
     Some(match name {
         "do" => text("steps")?.to_string(),
         "read_file" => format!("show {}{}", one_line(text("path")?)?, lines()),
+        "outline" => format!("show {}", one_line(text("path")?)?),
+        "edit_block" => {
+            let path = one_line(text("path")?)?;
+            let old = text("old").or_else(|| text("old_text"))?;
+            let new = args
+                .get("new")
+                .or_else(|| args.get("new_text"))
+                .and_then(Value::as_str)?;
+            let old_body = old.strip_suffix('\n').unwrap_or(old);
+            if old_body.lines().any(|line| line.trim() == "==>") {
+                return None;
+            }
+            let new_body = new.strip_suffix('\n').unwrap_or(new);
+            let combined = format!("{old_body}\n{new_body}");
+            let tag = heredoc_tag(&combined);
+            // nothing at all deletes; a line break alone is a blank line in its place
+            if new.is_empty() {
+                format!("edit {path} <<{tag}\n{old_body}\n==>\n{tag}")
+            } else {
+                format!("edit {path} <<{tag}\n{old_body}\n==>\n{new_body}\n{tag}")
+            }
+        }
         "write_file" => {
             let path = one_line(text("path")?)?;
             let content = args["content"].as_str()?;
@@ -103,8 +130,8 @@ pub fn from_call(name: &str, args: &Value) -> Option<String> {
                 format!("write {path} <<{tag}\n{body}\n{tag}")
             }
         }
-        "run_command" => {
-            let cmd = text("command")?;
+        "run_command" | "run" => {
+            let cmd = text("command").or_else(|| text("cmd"))?;
             let tag = heredoc_tag(cmd);
             format!("run <<{tag}\n{cmd}\n{tag}")
         }
@@ -260,5 +287,45 @@ mod tests {
             from_call("ringo_evidence_search", &serde_json::json!({"query": "x\nrun ls"})),
             None
         );
+    }
+
+    #[test]
+    fn outline_edit_block_and_run_alias_translate_cleanly() {
+        let steps = |name: &str, args: Value| parse(&from_call(name, &args).unwrap());
+        assert_eq!(
+            steps("outline", serde_json::json!({"path": "src/main.rs"}))[0].label(),
+            "show src/main.rs"
+        );
+        assert_eq!(
+            steps("run", serde_json::json!({"cmd": "pytest -q"})),
+            [Step::Run("pytest -q".into())]
+        );
+        let edited = steps(
+            "edit_block",
+            serde_json::json!({"path": "a.py", "old_text": "x = 1\n", "new_text": "x = 2\n"}),
+        );
+        assert_eq!(edited.len(), 1);
+        assert_eq!(edited[0].label(), "edit a.py");
+        // a blank line in its place is not a deletion
+        let swap = |new: &str| {
+            from_call(
+                "edit_block",
+                &serde_json::json!({"path": "a.py", "old": "x = 1\n", "new": new}),
+            )
+            .unwrap()
+        };
+        assert_eq!(swap(""), "edit a.py <<RINGO_END\nx = 1\n==>\nRINGO_END");
+        assert_eq!(swap("\n"), "edit a.py <<RINGO_END\nx = 1\n==>\n\nRINGO_END");
+        // Embedded bare `==>` in old_text is rejected so it cannot corrupt the heredoc split
+        assert_eq!(
+            from_call(
+                "edit_block",
+                &serde_json::json!({"path": "a.py", "old": "a\n==>\nb", "new": "c"})
+            ),
+            None
+        );
+        // System prompt includes concise 7B write hint when write=true
+        assert!(system(true, true).contains("no need to `diff` or `show` after"));
+        assert!(!system(false, false).contains("no need to `diff` or `show` after"));
     }
 }

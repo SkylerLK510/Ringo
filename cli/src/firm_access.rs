@@ -773,7 +773,10 @@ fn what_grok_asks_is_answered_by_the_mode() {
     );
     let (what, rule) = shown(edit("src/a.rs"));
     assert!(
-        what.starts_with("Edit /work/src/a.rs") && rule == "Edit",
+        what.starts_with(&format!(
+            "Edit {}",
+            std::path::Path::new("/work").join("src/a.rs").display()
+        )) && rule == "Edit",
         "{what} {rule}"
     );
     let (what, rule) = shown(unknown());

@@ -1,0 +1,57 @@
+[package]
+name = "ringo-cli-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ringo-cli = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "fuzz_framing"
+path = "fuzz_targets/fuzz_framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_parser"
+path = "fuzz_targets/fuzz_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pyjson"
+path = "fuzz_targets/fuzz_pyjson.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_redactor"
+path = "fuzz_targets/fuzz_redactor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_copy_patch"
+path = "fuzz_targets/fuzz_copy_patch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_strip_ansi"
+path = "fuzz_targets/fuzz_strip_ansi.rs"
+test = false
+doc = false
+bench = false

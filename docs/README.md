@@ -50,6 +50,7 @@ Start with a task you want to do. The references and research notes can wait unt
 | [Coding app parity plan](architecture/CODING-APP-PARITY-PLAN.md) | What Ringo lacks next to other coding apps, checked against the code, and six numbered build briefs with their review checks |
 | [Task engine plan](architecture/RINGO-TASK-ENGINE-PLAN.md) | Phased plan for persistent tasks, cross-agent handoff and evidence-backed completion |
 | [Task checks handoff](architecture/OPENCODE-TASK-VERIFICATION-HANDOFF.md) | Implementation brief for durable checks and reviews within a task |
+| [GUI fuzz fix handoff](architecture/GUI-FUZZ-FIX-HANDOFF.md) | Findings from the interactive-UI fuzz pass, with repros, ignored tests and acceptance checks |
 | [Provider system prompts](architecture/PROVIDER-SYSTEM-PROMPTS.md) | Design proposal, tradeoffs, and evaluation gate for Ringo-owned per-provider shell prompts |
 
 ## Evaluation and improvement

@@ -3435,46 +3435,92 @@ fn cli_help_errors_and_refusals_match_ringo_py() {
             cases.push((argv.clone(), columns));
         }
     }
-    let run = |python: bool, argv: &[String], columns: &str| -> String {
-        let _ = fs::remove_file(work.join("f.json"));
-        let mut cmd = if python {
-            let mut c = Command::new(ringo_cli::python());
-            c.arg(root().join("ringo.py"));
-            c
-        } else {
-            Command::new(env!("CARGO_BIN_EXE_ringo"))
-        };
-        cmd.args(argv).current_dir(&work).stdin(Stdio::null());
-        cli_env(&mut cmd, &base, columns);
-        let out = cmd.output().unwrap();
-        // Only usage and parser diagnostic prefixes name a different executable.
-        let program_name = |text: &str| -> String {
-            text.split_inclusive('\n')
-                .map(|line| {
-                    if python {
-                        if let Some(tail) = line.strip_prefix("usage: ringo.py") {
-                            return format!("usage: ringo{tail}");
-                        }
-                        if let Some(tail) = line.strip_prefix("ringo.py") {
-                            return format!("ringo{tail}");
-                        }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 8)
+        .min(cases.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut results: Vec<Option<String>> = (0..cases.len()).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= cases.len() {
+                        break;
                     }
-                    line.to_string()
-                })
-                .collect()
-        };
-        pyjson::dumps(
-            &json!({"exit": out.status.code(), "stdout": program_name(&String::from_utf8_lossy(&out.stdout)),
-                              "stderr": program_name(&normalise_cli(&String::from_utf8_lossy(&out.stderr)))}),
-        )
-    };
-    let mut bad = vec![];
-    for (argv, columns) in &cases {
-        let (py, rs) = (run(true, argv, columns), run(false, argv, columns));
-        if py != rs {
-            bad.push(format!("{argv:?} COLUMNS={columns}\n{}", diff(&py, &rs)));
+                    let (argv, columns) = &cases[idx];
+                    // Give each case its own isolated scratch directory so concurrent runs never contend on f.json
+                    // or release state.
+                    let case_base = base.join(format!("c-{idx}"));
+                    let case_work = case_base.join("work");
+                    fs::create_dir_all(case_base.join("home")).unwrap();
+                    fs::create_dir_all(case_base.join("release-state")).unwrap();
+                    fs::create_dir_all(case_work.join("full")).unwrap();
+                    fs::write(case_work.join("bad.txt"), b"ok\xff\xfe").unwrap();
+                    fs::write(case_work.join("bad-plan.json"), "{\"version\": 2}").unwrap();
+                    fs::write(case_work.join("not-json.json"), "{").unwrap();
+                    fs::write(case_work.join("list.json"), "[1]").unwrap();
+                    fs::write(case_work.join("full/x"), "x").unwrap();
+                    let run_one = |python: bool| -> String {
+                        let _ = fs::remove_file(case_work.join("f.json"));
+                        let mut cmd = if python {
+                            let mut c = Command::new(ringo_cli::python());
+                            c.arg(root().join("ringo.py"));
+                            c
+                        } else {
+                            Command::new(env!("CARGO_BIN_EXE_ringo"))
+                        };
+                        cmd.args(argv).current_dir(&case_work).stdin(Stdio::null());
+                        cli_env(&mut cmd, &case_base, columns);
+                        let out = cmd.output().unwrap();
+                        // Only usage and parser diagnostic prefixes name a different executable.
+                        let program_name = |text: &str| -> String {
+                            text.split_inclusive('\n')
+                                .map(|line| {
+                                    if python {
+                                        if let Some(tail) = line.strip_prefix("usage: ringo.py") {
+                                            return format!("usage: ringo{tail}");
+                                        }
+                                        if let Some(tail) = line.strip_prefix("ringo.py") {
+                                            return format!("ringo{tail}");
+                                        }
+                                    }
+                                    line.to_string()
+                                })
+                                .collect()
+                        };
+                        pyjson::dumps(
+                            &json!({"exit": out.status.code(), "stdout": program_name(&String::from_utf8_lossy(&out.stdout)),
+                                      "stderr": program_name(&normalise_cli(&String::from_utf8_lossy(&out.stderr)))}),
+                        )
+                    };
+                    let (py, rs) = std::thread::scope(|pair| {
+                        let py_h = pair.spawn(|| run_one(true));
+                        let rs = run_one(false);
+                        (py_h.join().unwrap(), rs)
+                    });
+                    let _ = fs::remove_dir_all(&case_base);
+                    let mismatch = if py != rs {
+                        Some(format!("{argv:?} COLUMNS={columns}\n{}", diff(&py, &rs)))
+                    } else {
+                        None
+                    };
+                    local.push((idx, mismatch));
+                }
+                local
+            }));
         }
-    }
+        for handle in handles {
+            for (idx, mismatch) in handle.join().unwrap() {
+                results[idx] = mismatch;
+            }
+        }
+    });
+    let bad: Vec<String> = results.into_iter().flatten().collect();
     assert!(
         bad.is_empty(),
         "{} of {} command lines differ\n{}",

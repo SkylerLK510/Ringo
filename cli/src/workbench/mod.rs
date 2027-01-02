@@ -977,15 +977,16 @@ impl Workbench {
             self.state.shown(path, after, 1, after.lines().count().max(1));
         }
         let lang = code::Lang::of(path);
-        if lang.braces()
+        if lang.delimiters()
             && before.is_none_or(|b| code::unbalanced(&code::mask(b, lang)).is_none())
             && let Some((line, bracket, open)) = code::unbalanced(&code::mask(after, lang))
         {
             let how = if open { "is never closed" } else { "closes nothing" };
+            let snippet = clip(file.line(line).trim(), 80);
             self.state.shown(path, after, line, line);
-            reply
-                .text
-                .push_str(&format!("note: `{bracket}` on line {line} {how}\n"));
+            reply.text.push_str(&format!(
+                "note: `{bracket}` on line {line} {how}: `{snippet}` (fix it or `undo`)\n"
+            ));
         }
         for (_, note) in notes.iter().filter(|(p, _)| p == path) {
             reply.text.push_str(&format!("note: {note}\n"));
