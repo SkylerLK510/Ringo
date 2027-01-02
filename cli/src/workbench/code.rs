@@ -50,6 +50,11 @@ impl Lang {
         matches!(self, Self::Rust | Self::Js | Self::Go | Self::Classy | Self::C)
     }
 
+    /// Languages whose paired delimiters (`()`, `[]`, `{}`) can be balance-checked after an edit.
+    pub fn delimiters(self) -> bool {
+        self.braces() || matches!(self, Self::Python | Self::Ruby)
+    }
+
     pub fn is_code(self) -> bool {
         self.braces() || matches!(self, Self::Python | Self::Ruby | Self::Ocaml | Self::Shell)
     }
@@ -1020,5 +1025,13 @@ let last = 1
         assert_eq!(at("fn a() {\n  b(\"}\");\n}\n"), None);
         assert_eq!(at("fn a() {\n  if x {\n}\n"), Some((1, '{', true)));
         assert_eq!(at("fn a() {}\n}\n"), Some((2, '}', false)));
+
+        assert!(Lang::Python.delimiters());
+        assert!(Lang::Ruby.delimiters());
+        assert!(!Lang::Markdown.delimiters());
+        assert_eq!(
+            unbalanced(&mask("def f(x:\n    return 1\n", Lang::Python)),
+            Some((1, '(', true))
+        );
     }
 }

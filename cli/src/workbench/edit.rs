@@ -884,15 +884,16 @@ fn missing(file: &File, from: usize, to: usize, old: &str) -> Refused {
             .map(String::from)
             .collect()
     };
-    let piece = if let [one] = olds.as_slice() {
-        words(one)
-    } else {
-        Vec::new()
-    };
     let likeness = |a: &str, b: &str| -> f32 {
+        let want = words(a);
         let held = words(b);
-        let shared = piece.iter().filter(|w| held.contains(w)).count();
-        likeness(a, b).max(0.9 * shared as f32 / piece.len().max(1) as f32)
+        let word_score = if want.is_empty() {
+            0.0
+        } else {
+            let shared = want.iter().filter(|w| held.contains(w)).count();
+            0.9 * shared as f32 / want.len() as f32
+        };
+        likeness(a, b).max(word_score)
     };
     let mut best = (0.0f32, 0usize);
     if !olds.is_empty() {
@@ -910,18 +911,29 @@ fn missing(file: &File, from: usize, to: usize, old: &str) -> Refused {
             }
         }
     }
-    let place = if (from, to) == (1, file.len()) {
+    let scoped = (from, to) != (1, file.len());
+    let place = if !scoped {
         file.path.clone()
     } else {
         format!("{}:{from}-{to}", file.path)
     };
-    if best.0 < 0.5 {
+    let threshold = if scoped { 0.35 } else { 0.5 };
+    if best.0 < threshold {
         return format!("that text is not in {place}").into();
     }
     let until = (best.1 + olds.len().clamp(1, 8) - 1).min(file.len());
     let shown: Vec<String> = (best.1..=until).map(|n| format!("{n} {}", file.line(n))).collect();
+    let tab_mismatch = olds.iter().enumerate().any(|(k, a)| {
+        let b = file.line(best.1 + k);
+        a.split_whitespace().eq(b.split_whitespace()) && (a.contains('\t') != b.contains('\t'))
+    });
+    let tab_note = if tab_mismatch {
+        " (note: tabs vs spaces differ)"
+    } else {
+        ""
+    };
     let why = format!(
-        "that text is not in {place}. Closest, as it is now (edit {}:{}{} replaces it):\n{}",
+        "that text is not in {place}. Closest, as it is now{tab_note} (edit {}:{}{} replaces it):\n{}",
         file.path,
         best.1,
         if until > best.1 {
@@ -1437,5 +1449,28 @@ mod tests {
         // `wid` is there only as a part of `width`
         let part = edit("b.txt", "one\ntwo\nwidth\n", "edit b.txt:1 wid ==> hei").unwrap_err();
         assert!(part.contains("once, at b.txt:3"), "{part}");
+    }
+
+    #[test]
+    fn missing_shows_closest_multiline_scoped_and_tabs_vs_spaces_hint() {
+        let src = "fn f() {\n\tlet total = count + 1;\n\treturn total;\n}\n";
+        let err = edit(
+            "t.rs",
+            src,
+            "edit t.rs:1-4 <<E\n    let total = count + 1;\n    return total + 2;\n==>\n    return 0;\nE",
+        )
+        .unwrap_err();
+        assert!(err.contains("tabs vs spaces differ"), "{err}");
+        assert!(err.contains("edit t.rs:2-3"), "{err}");
+
+        // Multi-line scoped miss with partial word overlap still shows closest lines
+        let err2 = edit(
+            "t.rs",
+            src,
+            "edit t.rs:1-4 <<E\n\tlet total = items + 99;\n\treturn total + 99;\n==>\n\treturn 0;\nE",
+        )
+        .unwrap_err();
+        assert!(err2.contains("Closest, as it is now"), "{err2}");
+        assert!(err2.contains("let total = count + 1;"), "{err2}");
     }
 }
