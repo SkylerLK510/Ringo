@@ -5447,4 +5447,68 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), vec![(true, false), (false, true)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn nonce_framing_hybrid_protocol_and_strip_outer_fence() {
+        let spec = serde_json::json!({"brief": "B", "fixtures": {}});
+        let files = Files::from_iter([("a.py".to_string(), Value::String("=== FAKE ===\nbody\n".into()))]);
+        let msg = text_message(&spec, &files, &serde_json::json!({})).unwrap();
+        let first_line = msg.lines().next().unwrap();
+        assert_ne!(
+            first_line, "=== BRIEF ===",
+            "expected nonce-framed header: {first_line}"
+        );
+        assert!(first_line.contains(" BRIEF "), "{first_line}");
+
+        let reply_text = concat!(
+            "@@@deadbeef RATIONALE\n",
+            "preserve exact line endings\n",
+            "@@@deadbeef FILE a.py\n",
+            "line1\r\nline2\r\n\n",
+            "@@@deadbeef REPLACE b.py\n",
+            "old1\r\n\r\n",
+            "@@@deadbeef\n",
+            "new1\r\n\r\n",
+            "@@@deadbeef\n",
+        );
+        let parsed = parse_text_reply(reply_text).unwrap();
+        assert_eq!(parsed["files"]["a.py"], "line1\r\nline2\r\n\n");
+        assert_eq!(parsed["edits"][0]["old"], "old1\r\n");
+        assert_eq!(parsed["edits"][0]["new"], "new1\r\n");
+
+        let json_fallback = r#"{"rationale":"r","files":{"a.py":"x"},"script":"print(1)\n"}"#;
+        let parsed_json = parse_text_reply(json_fallback).unwrap();
+        assert_eq!(parsed_json["script"], "print(1)\n");
+
+        let two_fences = "```python\na = 1\n```\nmiddle\n```python\nb = 2\n```";
+        assert!(strip_outer_fence(two_fences).is_none());
+        let one_fence = "```json\n{\"a\": 1}\n```";
+        assert_eq!(strip_outer_fence(one_fence), Some("{\"a\": 1}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hybrid_protocol_and_warm_fanout_spec_validation() {
+        let dir = std::env::temp_dir().join(format!("ringo-hybrid-spec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("spec.json");
+        let spec = serde_json::json!({
+            "version": 1,
+            "brief": "b",
+            "files": {"a.py": ""},
+            "fixtures": {},
+            "checks": [{"name": "c", "argv": ["true"]}],
+            "writer": "claude",
+            "judge": "claude",
+            "allow_execution": true,
+            "protocol": "hybrid",
+            "warm_fanout": true
+        });
+        std::fs::write(&path, spec.to_string()).unwrap();
+        let loaded = load_spec(&path).unwrap();
+        assert_eq!(loaded["protocol"], "hybrid");
+        assert_eq!(loaded["warm_fanout"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -806,7 +806,13 @@ impl Session {
                 mono_idle_s: idle_meas.mono_idle_s,
                 idle_host_slept_s: idle_meas.idle_host_slept_s,
                 clock_jump: idle_meas.clock_jump,
+                ttl_source: self.effective_cache_ttl_source(agent),
             };
+            if idle_meas.clock_jump {
+                self.invalidate_sticky_tools(Some(agent), crate::sticky_tools::InvalidationReason::ClockJump);
+            } else if fresh.is_some() {
+                self.invalidate_sticky_tools(Some(agent), crate::sticky_tools::InvalidationReason::Handoff);
+            }
             let seen = decision_ledger::Observation::plan(&self.jobs[id - 1].dir, prior, plan);
             self.jobs[id - 1].decision = Some(seen);
         }

@@ -2655,6 +2655,13 @@ impl Plan<'_> {
         {
             g.wait(None);
         }
+        // Opt-in Arm B neutral-seed Codex fork primer (`RINGO_CODEX_FORK_PRIMER=1`, default-off):
+        // allocates a `0700` private CODEX_HOME (cleaned up on Drop) on the first call for a codex key.
+        let _primer_guard = if first && spec.style == "codex" && codex_fork_primer_enabled() {
+            CodexPrimerHome::create().ok()
+        } else {
+            None
+        };
         let result = self.attempts(label, p, message);
         if let Err(exc) = &result {
             let mut failures = lock(&self.failures);

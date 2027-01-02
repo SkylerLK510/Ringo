@@ -323,6 +323,83 @@ pub fn resolve_ttl_s(
     }
 }
 
+/// Default static TTLs per provider used as the PAV prior when ingesting `usage.jsonl`.
+fn default_prior_ttl_s(provider: &str) -> u64 {
+    match provider {
+        "claude" => crate::context_policy::CLAUDE_TTL_S,
+        "codex" => crate::context_policy::CODEX_TTL_S,
+        "local" => crate::context_policy::LOCAL_TTL_S,
+        _ => 1200,
+    }
+}
+
+/// Ingests `usage.jsonl` rows natively in Rust to estimate per-provider cache TTLs.
+pub fn ingest_usage_rows(rows: &[serde_json::Value], now_unix: u64) -> TtlEstimates {
+    let mut by_provider: BTreeMap<String, Vec<TtlObservation>> = BTreeMap::new();
+    for row in rows {
+        let Some(agent) = row.get("agent").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(idle_s) = row.get("first_call_idle_s").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        let Some(first_in) = row.get("first_call_input").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        if first_in == 0 {
+            continue;
+        }
+        let first_cr = row
+            .get("first_call_cache_read")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let ts = row
+            .get("at")
+            .or_else(|| row.get("ts"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(now_unix);
+        if ts > now_unix {
+            continue;
+        }
+        let age_s = now_unix.saturating_sub(ts) as f64;
+        if age_s > (MAX_ESTIMATE_AGE_S as f64) * 2.0 {
+            continue;
+        }
+        let overage = row
+            .get("is_using_overage")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let hit = first_cr.saturating_mul(2) >= first_in;
+        by_provider.entry(agent.to_string()).or_default().push(TtlObservation {
+            idle_s,
+            hit,
+            age_s,
+            overage,
+        });
+    }
+    let mut providers = BTreeMap::new();
+    for (provider, obs) in by_provider {
+        let est = estimate_provider_ttl(&provider, default_prior_ttl_s(&provider), &obs);
+        providers.insert(provider, est);
+    }
+    TtlEstimates {
+        version: 1,
+        generated_at: now_unix,
+        providers,
+    }
+}
+
+/// Refreshes `<root>/ttl-estimates.json` atomically (`0600`, `O_NOFOLLOW`) from `usage.jsonl` rows.
+pub fn refresh_from_usage_ledger(
+    root: &Path,
+    rows: &[serde_json::Value],
+    now_unix: u64,
+) -> std::io::Result<TtlEstimates> {
+    let est = ingest_usage_rows(rows, now_unix);
+    save_ttl_estimates(root, &est)?;
+    Ok(est)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,6 +495,31 @@ mod tests {
         // Stale (>14d) rejected.
         assert!(load_ttl_estimates(&dir, now + MAX_ESTIMATE_AGE_S + 100).is_none());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ingest_usage_rows_and_refresh_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("ringo-ttl-ingest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let now = 1_800_000_000u64;
+        let rows: Vec<serde_json::Value> = (0..30)
+            .map(|i| {
+                serde_json::json!({
+                    "agent": "codex",
+                    "at": now - (i * 10),
+                    "first_call_idle_s": 1700,
+                    "first_call_input": 10000,
+                    "first_call_cache_read": 9000,
+                    "is_using_overage": false
+                })
+            })
+            .collect();
+        let est = refresh_from_usage_ledger(&dir, &rows, now).unwrap();
+        assert_eq!(est.providers["codex"].ttl_s, 1800);
+        let loaded = load_ttl_estimates(&dir, now).expect("reloaded estimate");
+        assert_eq!(loaded.providers["codex"].ttl_s, 1800);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -971,8 +971,38 @@ impl Session {
                 // multi-agent workflows. With a permission host Claude Code also offers AskUserQuestion,
                 // EnterPlanMode and ExitPlanMode, which Ringo does not serve. A trivial turn (Claude Code 2.1.316):
                 // read 16,547 tokens before, 11,984 after; write 17,133 before, 12,570 after.
+                let sticky_mode = crate::sticky_tools::StickyMode::from_env();
+                let keep_sticky_tools = if sticky_mode.is_enabled() && resume.is_some() {
+                    let carried = self.context.get(&agent).copied().unwrap_or(0);
+                    let last_job = self.jobs[..id - 1]
+                        .iter()
+                        .rev()
+                        .find(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent));
+                    let idle_meas = self.idle_measurement(agent, last_job);
+                    let cold_idle = self
+                        .effective_cache_ttl_s(agent)
+                        .zip(idle_meas.wall_idle_s)
+                        .is_some_and(|(ttl, idle)| idle > ttl);
+                    let is_read_with_connectors = self.mode == Mode::Read && (connectors || !servers.is_empty());
+                    let cli_ver = last_job.and_then(|j| j.cli_version.as_deref());
+                    let st = self.sticky_tools.entry(agent).or_default();
+                    st.check_invariants(
+                        is_read_with_connectors,
+                        false,
+                        self.web_access,
+                        idle_meas.clock_jump,
+                        cold_idle,
+                        st.mcp_set_hash.clone().as_deref(),
+                        chosen_model,
+                        cli_ver,
+                        None,
+                    );
+                    st.should_keep_sticky(sticky_mode, carried)
+                } else {
+                    false
+                };
                 let mut deny: Vec<&str> = Vec::new();
-                if !edits {
+                if !edits && !(keep_sticky_tools && sticky_mode == crate::sticky_tools::StickyMode::All) {
                     deny.extend(["Bash", "Edit", "Write", "NotebookEdit"]);
                 }
                 if !self.web_access {
@@ -1151,6 +1181,24 @@ impl Session {
                     if !judged {
                         allowed.push(format!("mcp__{SERVER}__{TOOL}"));
                     }
+                }
+                let mcp_hash = crate::sticky_tools::hash_mcp_set(mcp_servers.keys().map(String::as_str));
+                let shape = if edits {
+                    if cli_tools { "edit_cli" } else { "edit_full" }
+                } else if keep_sticky_tools {
+                    "read_sticky"
+                } else {
+                    "read_lean"
+                };
+                self.jobs[id - 1].mcp_set_hash = Some(mcp_hash.clone());
+                self.jobs[id - 1].tool_shape = Some(shape.to_string());
+                self.jobs[id - 1].prefix_bytes = self
+                    .last_base_parts
+                    .get(&agent)
+                    .map(|b| b.rules_bytes + b.workspace_bytes);
+                if let Some(st) = self.sticky_tools.get_mut(&agent) {
+                    st.active_tool_shape = Some(shape.to_string());
+                    st.mcp_set_hash = Some(mcp_hash);
                 }
                 if !mcp_servers.is_empty() {
                     cmd.arg("--mcp-config")
@@ -2029,5 +2077,28 @@ mod orient_tests {
         prepend_orientation(&mut arr, "[Repo layout: src/]");
         assert_eq!(arr[0]["text"], "[Repo layout: src/]\n\nfix bug");
         assert_eq!(arr[1]["type"], "localImage");
+    }
+
+    #[test]
+    fn agy_slash_command_detection_and_small_wrapper_probe() {
+        assert!(agy_wants_slash_commands("/review the diff"));
+        assert!(agy_wants_slash_commands("please run /skill foo"));
+        assert!(!agy_wants_slash_commands("check /Users/alice/repo/src/main.rs"));
+        assert!(!agy_wants_slash_commands("GET /api/v1/health returns 200"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempdir("agy-help-probe");
+            let shim_yes = dir.join("agy-yes");
+            fs::write(&shim_yes, "#!/bin/sh\necho 'usage: agy --disable-slash-commands'\n").unwrap();
+            fs::set_permissions(&shim_yes, fs::Permissions::from_mode(0o755)).unwrap();
+            let shim_no = dir.join("agy-no");
+            fs::write(&shim_no, "#!/bin/sh\necho 'usage: agy --help'\n").unwrap();
+            fs::set_permissions(&shim_no, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(agy_supports_disable_slash_commands(&shim_yes.to_string_lossy()));
+            assert!(!agy_supports_disable_slash_commands(&shim_no.to_string_lossy()));
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

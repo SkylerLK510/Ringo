@@ -3325,6 +3325,7 @@ impl Session {
         }
         let next_uid = self.trace.turn_uid(self.jobs.len() + 1);
         self.record_trace_split(agent, prior_thread, None, next_uid, "manual_compact".into());
+        self.invalidate_sticky_tools(Some(agent), sticky_tools::InvalidationReason::Compact);
         self.compactions += 1;
         self.context_saved = self.context_saved.saturating_add(before_fill.saturating_sub(base));
         let fill_note = if before_fill > 0 {
@@ -3468,6 +3469,18 @@ impl Session {
         let mode = ttl_estimator::CacheTtlMode::from_env();
         let (resolved, _) = ttl_estimator::resolve_ttl_s(mode, agent.name(), base_s, self.ttl_estimates.as_ref());
         Some(resolved)
+    }
+
+    pub(crate) fn effective_cache_ttl_source(&self, agent: Agent) -> Option<&'static str> {
+        let default_s = agent.spec().adapter.protocol().cache_ttl_s()?;
+        let base_s = self
+            .observed_cache_ttl
+            .get(&agent)
+            .filter(|l| l.holds(default_s, limits::unix_now()))
+            .map_or(default_s, |l| l.ttl_s);
+        let mode = ttl_estimator::CacheTtlMode::from_env();
+        let (_, source) = ttl_estimator::resolve_ttl_s(mode, agent.name(), base_s, self.ttl_estimates.as_ref());
+        Some(source)
     }
 
     /// Mutable access to an agent's in-memory sticky tool-shape state (`RINGO_STICKY_TOOLS`).
@@ -3948,6 +3961,7 @@ impl Session {
         self.reasoning_so_far.clear();
         self.usage_synced.clear();
         self.context.clear();
+        self.invalidate_sticky_tools(None, sticky_tools::InvalidationReason::Clear);
         // `observed_cache_ttl` is provider-wide and persists across `/clear`, like `windows`.
         self.last_turn_wall.clear();
         self.heard.clear();
@@ -6299,6 +6313,20 @@ impl Session {
             }
             usage_row = Some(self.usage_ledger.append(&record));
         }
+        // Record observed signed Delta B_obs into StickyState on small completed turns.
+        if matches!(status, Status::Done)
+            && let Kind::Agent { agent, .. } = job.kind
+            && let Some(&first_in) = job.call_inputs.first()
+            && let Some(prev_base) = job.first_base
+        {
+            let sent_est = job.sent_bytes / 4;
+            let obs_base = first_in.saturating_sub(sent_est) as i64;
+            let delta_b = obs_base - (prev_base as i64);
+            self.sticky_tools
+                .entry(agent)
+                .or_default()
+                .record_delta_b(delta_b, job.sent_bytes as usize);
+        }
         if let Some(seen) = job.decision.as_mut() {
             seen.finish(decision_ledger::End {
                 status: match &status {
@@ -6317,6 +6345,9 @@ impl Session {
                 model: job.model.as_deref(),
                 cli_version: job.cli_version.as_deref(),
                 compactions: job.compactions,
+                ephemeral_5m: job.opening_ephemeral_5m,
+                ephemeral_1h: job.opening_ephemeral_1h,
+                is_using_overage: job.using_overage,
             });
         }
         // A turn that failed before its agent counted a token, took a step or said a word never took its message
