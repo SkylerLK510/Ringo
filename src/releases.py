@@ -632,6 +632,10 @@ def execute(bundle, metadata, argv):
                   'Ringo (or stage a new release, or roll back)', file=sys.stderr)
             return 2
         import research
+        if '--attach' in argv and not hasattr(research, 'read_attachments'):
+            print('ringo: research in the active release takes text only; /update in the shell moves the pipelines to '
+                  'this Ringo, which takes files', file=sys.stderr)
+            return 2
         return research.main(argv[1:])
     import harness
     return harness.main(argv, prog='ringo.py')

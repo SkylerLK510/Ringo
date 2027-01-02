@@ -5758,8 +5758,19 @@ impl Session {
     }
 
     /// `/research TOPIC`: Ringo's research role: one search call, sources fetched and every quote checked in code,
-    /// one write call citing only verified evidence (at most two calls).
+    /// one write call citing only verified evidence (at most two calls). Pictures in the line go along as files.
     pub fn research(&mut self, topic: &str) -> Result<usize, String> {
+        let (words, pictures) = images::split(topic);
+        self.research_with(&words, &pictures)
+    }
+
+    /// `research` about `files` too: pictures, PDFs, documents and text, which shape the question and are never cited.
+    pub fn research_with(&mut self, topic: &str, files: &[PathBuf]) -> Result<usize, String> {
+        let topic = match topic.trim() {
+            "" if files.is_empty() => return Err("say what to look up, or attach a file".into()),
+            "" => "Find out what the attached files show, and check what they say against primary sources.",
+            _ => topic,
+        };
         let dir = self.next_dir()?;
         state_file::replace(
             &dir.join("brief.md"),
@@ -5768,6 +5779,9 @@ impl Session {
         .map_err(|e| e.to_string())?;
         let mut args: Vec<OsString> = vec!["research".into(), "--input".into(), dir.join("brief.md").into()];
         args.extend(["--backend", &self.backend].map(Into::into));
+        for file in files {
+            args.extend(["--attach".into(), file.into()]);
+        }
         args.extend([
             "--trace".into(),
             dir.join("trace").into(),

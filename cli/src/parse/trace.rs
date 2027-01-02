@@ -10,7 +10,20 @@ impl Parser {
         match s(e, "status") {
             "started" | "reserved" => vec![Note::Activity {
                 node: None,
-                text: format!("{step}: calling {}", s(e, "backend")),
+                text: match step {
+                    // research's two calls
+                    "gather" => "Searching the web for sources".into(),
+                    "write" => "Writing the report from the quotes it found".into(),
+                    _ => format!("{step}: calling {}", s(e, "backend")),
+                },
+            }],
+            // between them research opens the pages itself
+            "checking" => vec![Note::Activity {
+                node: None,
+                text: match u(e, "sources") {
+                    1 => "Opening 1 source to check its quotes".into(),
+                    n => format!("Opening {n} sources to check their quotes"),
+                },
             }],
             status @ ("ok" | "malformed" | "error") => {
                 let usage = e.get("usage").unwrap_or(&NULL);
