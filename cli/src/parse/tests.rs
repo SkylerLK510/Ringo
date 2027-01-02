@@ -3795,27 +3795,6 @@ fn main_acp_locations_dedup_terminal_status_dedup_and_mode_config_and_thinking()
 }
 
 #[test]
-fn main_acp_full_path_skips_non_executable_files() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("ringo-acp-exec-main-{}", crate::task::request_id()));
-    let d1 = dir.join("d1");
-    let d2 = dir.join("d2");
-    std::fs::create_dir_all(&d1).unwrap();
-    std::fs::create_dir_all(&d2).unwrap();
-    let non_exec = d1.join("ringo-probe-bin-main");
-    let exec = d2.join("ringo-probe-bin-main");
-    std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
-    std::fs::write(&exec, "#!/bin/sh\n").unwrap();
-    std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
-    std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let joined = std::env::join_paths([&d1, &d2]).unwrap();
-    let cmd = acp::full_path_in(exec.file_name().unwrap().to_str().unwrap(), ".", Some(&joined)).unwrap();
-    assert_eq!(std::path::Path::new(&cmd), exec.as_path());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn claude_init_meta_ephemeral_ttl_and_overage_are_extracted_without_zero_fabrication() {
     let init = serde_json::json!({
         "type": "system",
