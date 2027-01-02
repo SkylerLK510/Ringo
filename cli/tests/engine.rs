@@ -1179,14 +1179,14 @@ say() { printf '%s\n' "$1"; }
 update() { say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"g1","update":'"$1"'}}'; }
 end() {
     update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"'"$1"'"}}'
-    say '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"usage":{"inputTokens":50,"outputTokens":5,"cachedReadTokens":20}}}}'
+    say '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","_meta":{"usage":{"inputTokens":50,"outputTokens":5,"cachedReadTokens":20}}}}'
 }
 while IFS= read -r line; do
     printf '%s\n' "$line" >> "$0.stdin"
     case "$line" in
     *'"method":"initialize"'*) say '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"grok","version":"1.0.0"}}}' ;;
-    *'"method":"session/new"'*) say '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"g1"}}' ;;
-    *'"method":"session/prompt"'*'out of plan'*) say '{"jsonrpc":"2.0","id":4,"error":{"code":-32003,"message":"Rate limited","data":"subscription:free-usage-exhausted: You have used all your free usage."}}' ;;
+    *'"method":"session/new"'*) say '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"g1"}}' ;;
+    *'"method":"session/prompt"'*'out of plan'*) say '{"jsonrpc":"2.0","id":3,"error":{"code":-32003,"message":"Rate limited","data":"subscription:free-usage-exhausted: You have used all your free usage."}}' ;;
     *'"method":"session/prompt"'*'ask first'*)
         update '{"sessionUpdate":"tool_call","toolCallId":"c","kind":"other","title":"run_terminal_command","status":"pending"}'
         say '{"jsonrpc":"2.0","id":"q1","method":"session/request_permission","params":{"sessionId":"g1","toolCall":{"toolCallId":"c","kind":"execute","title":"Execute `make it`","rawInput":{"variant":"Bash","command":"make it"}},"options":[{"optionId":"allow-always","kind":"allow_always","name":"a"},{"optionId":"allow-once","kind":"allow_once","name":"y"},{"optionId":"reject-once","kind":"reject_once","name":"n"}]}}' ;;

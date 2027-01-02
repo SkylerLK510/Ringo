@@ -1737,7 +1737,7 @@ impl Session {
                     "--epoch",
                     &self.trace.epoch.max(1).to_string(),
                 ]);
-                asks = self.firm_access && edits;
+                asks = self.firm_access && edits && !self.scheduled_closed;
                 if asks {
                     cmd.arg("--ask-owner");
                 }

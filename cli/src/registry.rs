@@ -455,24 +455,23 @@ mod tests {
 
     #[test]
     fn an_account_kept_apart_is_a_claude_or_codex_agents_and_goes_to_its_program() {
+        let path = std::env::temp_dir().join("accounts").join("work");
+        let folder = path.to_str().unwrap();
         let entry = |adapter: &str, folder: &str| {
             let read = !matches!(adapter, "plain" | "acp");
             serde_json::json!({"name": "work", "adapter": adapter, "read": read, "account": folder})
         };
         for (adapter, variable) in [("claude", "CLAUDE_CONFIG_DIR"), ("codex", "CODEX_HOME")] {
-            let spec = Spec::from_json(&entry(adapter, "/accounts/work"), true).unwrap();
+            let spec = Spec::from_json(&entry(adapter, folder), true).unwrap();
             let mut cmd = Command::new("x");
             spec.use_account(&mut cmd);
             let set: Vec<_> = cmd.get_envs().collect();
-            assert_eq!(set, [(variable.as_ref(), Some("/accounts/work".as_ref()))]);
+            assert_eq!(set, [(variable.as_ref(), Some(folder.as_ref()))]);
             assert!(Spec::from_json(&entry(adapter, "work"), true).is_err(), "a whole path");
-            assert!(Spec::from_json(&entry(adapter, "/accounts/work"), false).is_err());
+            assert!(Spec::from_json(&entry(adapter, folder), false).is_err());
         }
         for adapter in ["plain", "acp", "agy", "local"] {
-            assert!(
-                Spec::from_json(&entry(adapter, "/accounts/work"), true).is_err(),
-                "{adapter}"
-            );
+            assert!(Spec::from_json(&entry(adapter, folder), true).is_err(), "{adapter}");
         }
     }
 

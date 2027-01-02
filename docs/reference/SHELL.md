@@ -608,6 +608,7 @@ One switch sets how far every agent may act without asking; it applies to the tu
 |---|---|
 | Claude | Every action comes to Ringo first. Ringo lets edits in the folder through in ask mode and asks you for the rest |
 | Codex | A `*.rules` file of its own lets commands out of its sandbox unasked. Where one holds a rule, Codex loses its own shell and works through Ringo's tool. On another machine Ringo cannot do that, so the turn is refused |
+| Grok | Ringo checks tool requests against the current mode. If you decline a request, Grok can continue the turn |
 | Antigravity | It runs with a settings folder of Ringo's, so it asks. Your login and its conversations stay. After a no, it ends its turn |
 | `@ollama` | Ringo runs its tools, so nothing is saved elsewhere. It asks before a command |
 | Agents you add that speak ACP | Their questions come to you. An action their own settings let through is not asked about, and Ringo cannot stop it; the turn's log says so in ask mode |
@@ -1446,9 +1447,7 @@ before `turn/completed` is counted from its last `thread/tokenUsage/updated`, so
   see and answers anyway (checked live with agy 1.4.11: no file appeared). Checked live: asked in a read-only turn to
   create a file, Claude and Codex both refused and no file appeared, but trying cost Claude 98k tokens and Codex 40k.
 - **Copies** (`@agent!`, or several agents at once) run in a worktree under Ringo's private state folder, made from
-  the folder as it is (its files as a commit no branch points at), with the same settings as a turn in the folder,
-  and Grok with `--always-approve` (every tool call approved, so it is not contained; its flags come from xAI's
-  documentation and are untested here). A worktree keeps parallel edits apart; it is not a security boundary.
+  the folder as it is (its files as a commit no branch points at), with the same settings as a turn in the folder. A worktree keeps parallel edits apart; it is not a security boundary.
 - **Applying:** `/apply` needs a finished job, checks the patch first, and applies it with `git apply` onto your
   files as they are, without staging or committing; where that does not apply and your tree is clean (you committed
   since), with `git apply --3way`. A conflict leaves your files and the job untouched.

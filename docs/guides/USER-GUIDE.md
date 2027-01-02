@@ -130,8 +130,8 @@ agent's settings.
 Shift-Tab cycles the first three, `/mode ask|auto|read|full` sets one, and `/auto` turns auto on (never off: `/mode ask` does). A new mode
 applies to the turns started after it and is remembered for next time. This mode is the one that counts: what you
 allowed for good in an agent's own app does not carry over ([how, agent by
-agent](../reference/SHELL.md#modes-and-permissions)). Grok runs only as `@grok!` in `auto` mode. Its tools run
-with automatic approval inside the job's worktree.
+agent](../reference/SHELL.md#modes-and-permissions)). Grok works in both `ask` and `auto` modes. Ringo checks
+its tool requests against the current mode.
 
 `full` is never remembered and has to be typed. It works when Ringo was started with `RINGO_NATIVE_TOOLS=1`, where
 agents have Ringo's own tool beside theirs. The access is that tool's: Ringo passes each command, keeps a record of it, and

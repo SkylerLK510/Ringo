@@ -77,6 +77,9 @@ class BackendRuntimeTest(unittest.TestCase):
                     f'time.sleep(60)')
             with self.assertRaises(subprocess.TimeoutExpired):
                 backends.run_isolated([sys.executable, '-c', code], '', 2)
+            # POSIX waits for the direct child. Allow an in-flight grandchild write
+            # to settle before checking for continued ticks every 50 ms.
+            time.sleep(0.2)
             ticks = marker.stat().st_size
             time.sleep(0.5)
             self.assertEqual(marker.stat().st_size, ticks)  # the grandchild died with the call

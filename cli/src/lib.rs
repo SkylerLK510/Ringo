@@ -287,6 +287,21 @@ impl Tier {
     }
 }
 
+/// Validates a persisted reasoning-effort level back to its canonical `&'static str`.
+fn canonical_effort(raw: &str) -> Option<&'static str> {
+    match raw {
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        "ultra" => Some("ultra"),
+        "persistent" => Some("persistent"),
+        _ => None,
+    }
+}
+
 /// Whether this Claude Code takes `--system-prompt-snapshot` (2.1.257 on), cached for real binaries (>4 KiB)
 /// per (canonical path, mtime, len) so resumed turns do not spawn a synchronous `claude --version` subprocess on
 /// every turn while tiny test wrapper scripts are always probed fresh.
@@ -3049,6 +3064,7 @@ impl Session {
         self.about = kept["about"].as_str().unwrap_or_default().to_string();
         self.name = kept["name"].as_str().unwrap_or_default().to_string();
         self.separate = kept["separate"].as_bool().unwrap_or(false);
+        self.effort = kept["effort"].as_str().and_then(canonical_effort);
         self.reached_before = list_names(&kept["reached"]).filter_map(Agent::from_name).collect();
         self.windows.clear();
         let windows: Vec<(String, u64)> = kept
@@ -3371,7 +3387,7 @@ impl Session {
                                       "copies": copies, "cost": cost,
                                       "fork_turns": fork_turns, "pending_fork": pending_fork,
                                       "fork_notice": fork_notice, "unknown_usage_fork": unknown_usage_fork,
-                                      "talk": self.kept_talk});
+                                      "talk": self.kept_talk, "effort": self.effort});
         let path = self.dir.join(KEPT);
         // written whole with 0o600 and O_NOFOLLOW, then renamed: a crash mid-write leaves the last one
         state_file::replace(&path, kept.to_string().as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -5851,7 +5867,7 @@ impl Session {
                     {
                         gate.closed = true;
                         stdin_close_requested = close.send(None).is_ok();
-                        if style == Style::Acp && !parser.failed_explicitly() {
+                        if style == Style::Acp {
                             stop_later(watch.clone(), pid, stopped.clone());
                         }
                     }
@@ -10256,7 +10272,7 @@ impl StdioRpcProbe {
                 }
             });
         }
-        let (tx, rx) = channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
         thread::spawn(move || {
             let mut frames = framing::FrameReader::new(BufReader::new(stdout), framing::MAX_FRAME);
             while let Some(frame) = frames.next_frame() {
@@ -10780,7 +10796,11 @@ fn acp_models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
         let deadline = Instant::now() + limit;
         // 1. Sequential initialize handshake (id: 1) + protocolVersion validation
         probe.send_line(&parse::acp_initialize())?;
-        let init = probe.recv_matching(|v| v.get("id").and_then(|id| id.as_u64()) == Some(1), deadline, limit)?;
+        let init = probe.recv_matching(
+            |v| v.get("method").is_none() && v.get("id").and_then(|id| id.as_u64()) == Some(1),
+            deadline,
+            limit,
+        )?;
         if let Some(e) = init.get("error") {
             return Err(rpc_error_message(e));
         }
@@ -10805,7 +10825,7 @@ fn acp_models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
             });
             probe.send_json(&open)?;
             let resp = probe.recv_matching(
-                |v| v.get("id").and_then(|id| id.as_u64()) == Some(req_id),
+                |v| v.get("method").is_none() && v.get("id").and_then(|id| id.as_u64()) == Some(req_id),
                 deadline,
                 limit,
             )?;
@@ -10823,7 +10843,7 @@ fn acp_models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
                     });
                     probe.send_json(&auth)?;
                     let auth_resp = probe.recv_matching(
-                        |v| v.get("id").and_then(|id| id.as_u64()) == Some(auth_id),
+                        |v| v.get("method").is_none() && v.get("id").and_then(|id| id.as_u64()) == Some(auth_id),
                         deadline,
                         limit,
                     )?;
@@ -14310,8 +14330,9 @@ sleep 10 & wait $!"#;
 
     #[test]
     fn a_turn_signs_in_to_its_agents_account_and_agy_runs_the_chosen_model() {
+        let folder = std::env::temp_dir().join("accounts").join("turn-work");
         let entry = serde_json::json!({"name": "turn-work", "adapter": "claude", "program": "claude", "read": true,
-                                       "account": "/accounts/turn-work"});
+                                       "account": folder});
         let work = Agent::register(Spec::from_json(&entry, true).unwrap()).unwrap();
         let agy = Agent::from_name("agy").unwrap();
         for (agent, model) in [(work, None), (agy, Some("gemini-helium-high")), (agy, None)] {
@@ -14347,7 +14368,7 @@ sleep 10 & wait $!"#;
             let args: Vec<_> = prepared.cmd.get_args().map(|a| a.to_string_lossy()).collect();
             let has = |word: &str| args.iter().any(|a| a == word);
             assert_eq!(
-                account.is_some_and(|(_, v)| v == Some("/accounts/turn-work".as_ref())),
+                account.is_some_and(|(_, v)| v == Some(folder.as_os_str())),
                 agent == work
             );
             if agent == agy {
@@ -14798,6 +14819,28 @@ sleep 10 & wait $!"#;
         // it is dropped once old, as a shorter life makes sure no longer idle is ever resumed and seen to hit
         next.observed_cache_ttl.get_mut(&agent).unwrap().at -= context_policy::LEARN_TTL_LIFE_S;
         assert_eq!(next.effective_cache_ttl_s(agent), Some(default_s));
+    }
+
+    #[test]
+    fn keep_and_go_on_preserve_session_effort_and_ignore_unknown_values() {
+        let (mut s, _agent) = ctx_session("codex", 60_000);
+        s.effort = Some("ultra");
+        let kept = s.keep(None).unwrap();
+
+        let next_state = s.root.parent().unwrap().join("next-effort-state");
+        fs::create_dir_all(&next_state).unwrap();
+        let mut next = Session::with_state_home(&s.repo.clone(), &next_state, &s.home.clone()).unwrap();
+        assert!(next.go_on(&kept).is_some());
+        assert_eq!(next.effort, Some("ultra"));
+        assert_eq!(next.effort_for(Adapter::Codex), Some("ultra"));
+        assert_eq!(next.effort_for(Adapter::Claude), Some("max"));
+
+        // Unknown effort strings in resume.json are ignored rather than panicking or keeping stale state.
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&kept).unwrap()).unwrap();
+        raw["effort"] = serde_json::json!("not-a-real-effort");
+        fs::write(&kept, raw.to_string()).unwrap();
+        assert!(next.go_on(&kept).is_some());
+        assert_eq!(next.effort, None);
     }
 
     #[test]
