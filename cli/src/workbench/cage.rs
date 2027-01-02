@@ -260,9 +260,11 @@ pub fn wrap(_: &Path, _: &Path, _: &Access) -> Vec<String> {
 }
 
 /// Whether third-party provider CLI processes (`claude`, `codex`, `grok`, `agy`) should be launched inside an
-/// OS-enforced sandbox. Enabled by default whenever a sandbox is available unless `RINGO_UNSANDBOXED_AGENTS=1`.
+/// OS-enforced outer sandbox. Opt-in via `RINGO_SANDBOX_AGENTS=1` because macOS `sandbox-exec` cannot be nested
+/// (exit 71 `sandbox_apply: Operation not permitted`), which would break Codex's built-in sandbox, Ringo's
+/// per-command `workbench::cage`, and mid-turn permission expansions.
 pub fn agent_sandbox_enabled() -> bool {
-    available() && std::env::var_os("RINGO_UNSANDBOXED_AGENTS").is_none()
+    available() && std::env::var_os("RINGO_SANDBOX_AGENTS").is_some_and(|v| v != "0" && !v.is_empty())
 }
 
 /// Wraps a third-party provider `Command` inside a kernel-enforced sandbox (`sandbox-exec` on macOS, `bwrap` on Linux)

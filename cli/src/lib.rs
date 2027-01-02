@@ -2052,14 +2052,20 @@ fn provider_rw_paths(spec: &registry::Spec, home: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The agent child's environment: no API keys or endpoint overrides (subscription logins only), vendor auto-updater
-/// and telemetry kill-switches forced on, and RINGO_CHILD so an agent cannot start another shell.
-pub fn agent_env(cmd: &mut Command) {
+/// Removes sensitive API keys, endpoint overrides, and loader/shell injection variables from a child `Command`
+/// without setting agent-turn kill-switches (used for explicit owner-initiated commands like `/update`).
+pub fn scrub_env(cmd: &mut Command) {
     for (key, _) in std::env::vars_os() {
         if withheld(&key.to_string_lossy()) {
             cmd.env_remove(&key);
         }
     }
+}
+
+/// The agent child's environment: no API keys or endpoint overrides (subscription logins only), vendor auto-updater
+/// and telemetry kill-switches forced on, and RINGO_CHILD so an agent cannot start another shell.
+pub fn agent_env(cmd: &mut Command) {
+    scrub_env(cmd);
     for &(key, value) in AGENT_KILL_SWITCHES {
         cmd.env(key, value);
     }
@@ -2085,12 +2091,9 @@ fn withheld(name: &str) -> bool {
                 | "BASH_ENV"
                 | "ENV"
                 | "ZDOTDIR"
-                | "NODE_OPTIONS"
                 | "PYTHONSTARTUP"
-                | "PYTHONPATH"
                 | "RUBYOPT"
                 | "PERL5OPT"
-                | "GIT_SSH_COMMAND"
                 | "GIT_CONFIG_PARAMETERS"
                 | "GIT_CONFIG_COUNT"
                 | "RINGO_PROGRAM"
@@ -5239,6 +5242,7 @@ impl Session {
             });
         }
         let cmd = if !self.is_remote()
+            && self.mode != Mode::Full
             && !matches!(spec.adapter, Adapter::Local)
             && workbench::cage::agent_sandbox_enabled()
         {
@@ -13476,12 +13480,9 @@ sleep 10 & wait $!"#;
             "BASH_ENV",
             "ENV",
             "ZDOTDIR",
-            "NODE_OPTIONS",
             "PYTHONSTARTUP",
-            "PYTHONPATH",
             "RUBYOPT",
             "PERL5OPT",
-            "GIT_SSH_COMMAND",
             "GIT_CONFIG_PARAMETERS",
             "GIT_CONFIG_COUNT",
             "RINGO_PROGRAM",
@@ -13493,6 +13494,9 @@ sleep 10 & wait $!"#;
         }
         assert!(!withheld("PATH"));
         assert!(!withheld("SSH_AUTH_SOCK"));
+        assert!(!withheld("NODE_OPTIONS"));
+        assert!(!withheld("PYTHONPATH"));
+        assert!(!withheld("GIT_SSH_COMMAND"));
     }
 
     #[test]
