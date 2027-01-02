@@ -92,7 +92,7 @@ pub fn surface(backend: &str) -> &'static str {
         "cli:claude"
     } else if ["codex", "codex-chatgpt", "codex-search", "codex-api"].contains(&base) || backend.starts_with("codex:") {
         "cli:codex"
-    } else if backend == "openai-plan" || backend.starts_with("openai-plan:") {
+    } else if backend == "openai-plan" || backend.starts_with("openai-plan:") || backend.starts_with("openai-plan@") {
         "api:openai-plan"
     } else if backend.starts_with("ollama:") {
         "local:ollama"
@@ -108,7 +108,7 @@ pub fn billing(backend: &str) -> &'static str {
         "subscription"
     } else if ["claude-api", "codex-api"].contains(&base) {
         "api"
-    } else if backend == "openai-plan" || backend.starts_with("openai-plan:") {
+    } else if backend == "openai-plan" || backend.starts_with("openai-plan:") || backend.starts_with("openai-plan@") {
         "subscription_sharing"
     } else if backend.starts_with("ollama:") {
         "local"
@@ -1053,6 +1053,7 @@ pub fn tool_access(name: &str) -> &'static str {
         || name == "codex-api"
         || name.starts_with("ollama:")
         || name.starts_with("openai-plan:")
+        || name.starts_with("openai-plan@")
     {
         "none"
     } else if name == "codex" {
@@ -2160,12 +2161,41 @@ pub fn backend(spec: &str) -> Result<Backend> {
             vec![]
         });
         (argv, "codex")
-    } else if spec == "openai-plan" || spec.starts_with("openai-plan:") {
-        let model = spec.split_once(':').map(|(_, m)| m.trim()).unwrap_or("");
+    } else if spec == "openai-plan" || spec.starts_with("openai-plan:") || spec.starts_with("openai-plan@") {
+        const OPENAI_PLAN_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
         let mut argv = vec!["openai-plan".to_string()];
-        if !model.is_empty() {
-            argv.push("--model".into());
-            argv.push(model.to_string());
+        if let Some(chosen) = spec.strip_prefix("openai-plan@") {
+            let (model, effort, has_slash) = match chosen.rsplit_once('/') {
+                Some((m, e)) => (m.trim(), e.trim(), true),
+                None => (chosen.trim(), "", false),
+            };
+            if model.is_empty() && effort.is_empty() {
+                return Err(Error::value(format!(
+                    "backend {} names no model or effort after @",
+                    py::repr(spec)
+                )));
+            }
+            if has_slash && (effort.is_empty() || !OPENAI_PLAN_EFFORTS.contains(&effort)) {
+                return Err(Error::value(format!(
+                    "backend {}: the effort is one of {}",
+                    py::repr(spec),
+                    OPENAI_PLAN_EFFORTS.join(", ")
+                )));
+            }
+            if !model.is_empty() {
+                argv.push("--model".into());
+                argv.push(model.to_string());
+            }
+            if !effort.is_empty() {
+                argv.push("--effort".into());
+                argv.push(effort.to_string());
+            }
+        } else {
+            let model = spec.split_once(':').map(|(_, m)| m.trim()).unwrap_or("");
+            if !model.is_empty() {
+                argv.push("--model".into());
+                argv.push(model.to_string());
+            }
         }
         subscription_auth = Some(true);
         (argv, "openai-plan")
@@ -2517,6 +2547,28 @@ fn with(rec: &Map<String, Value>, fields: &[(&str, Value)]) -> Map<String, Value
 // ---------------------------------------------------------------------------------------------------------------
 // run_plan
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarmGateMode {
+    On,
+    Off,
+    Auto,
+}
+
+/// Reads `RINGO_WARM_GATE=on|off|auto` (default: `On`).
+pub fn warm_gate_mode() -> WarmGateMode {
+    match std::env::var("RINGO_WARM_GATE")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("off" | "0" | "false" | "no") => WarmGateMode::Off,
+        Some("auto") => WarmGateMode::Auto,
+        _ => WarmGateMode::On,
+    }
+}
+
 /// The shared state of one run_plan: replies, skipped passes, the warm-up gates and the stop after a failure.
 struct Plan<'p> {
     plan: &'p Value,
@@ -2549,15 +2601,34 @@ impl Plan<'_> {
 
     /// One call with its retry, behind the warm-up gate of its backend and model.
     fn one(&self, label: &str, p: &Value, message: &str) -> Result<String> {
-        let model = p.get("model").and_then(Value::as_str).map(str::to_string);
-        let key = (self.spec_for(p).name.clone(), model); // each backend and model warms its own cache once
-        let (first, gate) = {
+        let spec = self.spec_for(p);
+        let use_gate = match warm_gate_mode() {
+            WarmGateMode::On => true,
+            WarmGateMode::Off => false,
+            WarmGateMode::Auto => matches!(surface(&spec.name), "cli:claude" | "cli:codex" | "api:openai-plan"),
+        };
+        let (first, gate) = if use_gate {
+            let model = p.get("model").and_then(Value::as_str).map(str::to_string);
+            let key = (spec.name.clone(), model); // each backend and model warms its own cache once
             let mut gates = lock(&self.gates);
             let first = !gates.contains_key(&key);
-            (first, gates.entry(key).or_default().clone())
+            (first, Some(gates.entry(key).or_default().clone()))
+        } else {
+            (false, None)
         };
-        if !first {
-            gate.wait(None);
+        struct GateGuard<'a>(Option<&'a Event>);
+        impl Drop for GateGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(g) = self.0 {
+                    g.set();
+                }
+            }
+        }
+        let _gate_guard = GateGuard(if first { gate.as_ref() } else { None });
+        if let Some(ref g) = gate
+            && !first
+        {
+            g.wait(None);
         }
         let result = self.attempts(label, p, message);
         if let Err(exc) = &result {
@@ -2566,9 +2637,6 @@ impl Plan<'_> {
                 failures.push(exc.clone());
             }
             self.stop.set();
-        }
-        if first {
-            gate.set();
         }
         result
     }
@@ -4129,6 +4197,16 @@ mod tests {
         for (spec, expected_argv) in [
             ("openai-plan", vec!["openai-plan"]),
             ("openai-plan:gpt-5", vec!["openai-plan", "--model", "gpt-5"]),
+            ("openai-plan@gpt-5", vec!["openai-plan", "--model", "gpt-5"]),
+            (
+                "openai-plan@gpt-5/high",
+                vec!["openai-plan", "--model", "gpt-5", "--effort", "high"],
+            ),
+            ("openai-plan@/none", vec!["openai-plan", "--effort", "none"]),
+            (
+                "openai-plan@gpt-5/minimal",
+                vec!["openai-plan", "--model", "gpt-5", "--effort", "minimal"],
+            ),
         ] {
             assert_eq!(surface(spec), "api:openai-plan");
             assert_eq!(billing(spec), "subscription_sharing");
@@ -4142,5 +4220,7 @@ mod tests {
             assert_eq!(err.exc, Exc::Value);
             assert!(err.msg.contains("Python runtime"));
         }
+        assert!(backend("openai-plan@").is_err());
+        assert!(backend("openai-plan@gpt-5/bogus").is_err());
     }
 }

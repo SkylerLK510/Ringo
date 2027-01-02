@@ -104,6 +104,29 @@ impl Parser {
                     msg.to_string()
                 });
             }
+            "route" => {
+                let route = s(event, "route");
+                let reason = s(event, "reason");
+                if !route.is_empty() {
+                    let msg = if reason.is_empty() {
+                        format!("local route: {route}")
+                    } else {
+                        format!("local route: {route} ({reason})")
+                    };
+                    notes.push(Note::Log(msg));
+                }
+            }
+            "inference" => {
+                let route = s(event, "route");
+                let calls = u(event, "calls");
+                let leaked = event["protocol_leakage"].as_bool().unwrap_or(false);
+                if !route.is_empty() || calls > 0 {
+                    let leak = if leaked { ", protocol_leakage=true" } else { "" };
+                    notes.push(Note::Log(format!(
+                        "local inference: route={route}, calls={calls}{leak}"
+                    )));
+                }
+            }
             _ => {}
         }
         notes
