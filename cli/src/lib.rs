@@ -1877,7 +1877,29 @@ pub fn installed(program: &Path) -> bool {
 }
 
 pub(crate) fn private_dir(path: &Path) -> Result<(), String> {
-    fs::create_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "{}: refusing to use symlink as private directory",
+            path.display()
+        ));
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if fs::symlink_metadata(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(format!(
+            "{}: refusing to use symlink as private directory",
+            path.display()
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1991,19 +2013,35 @@ pub fn agent_env(cmd: &mut Command) {
 
 /// Whether a variable is kept from every agent (`agent_env`).
 fn withheld(name: &str) -> bool {
-    name.ends_with("API_KEY")
-        || name.ends_with("AUTH_TOKEN")
-        || [
-            "OPENAI_BASE_URL",
-            "OPENAI_API_BASE",
-            "OPENAI_ACCESS_TOKEN",
-            "ANTHROPIC_BASE_URL",
-            "OPENAI_IDENTITY_TOKEN_FILE",
-            "OPENAI_WORKLOAD_IDENTITY_PROVIDER_ID",
-            "CLAUDE_CODE_USE_BEDROCK",
-            "CLAUDE_CODE_USE_VERTEX",
-        ]
-        .contains(&name)
+    let upper = name.to_ascii_uppercase();
+    upper.ends_with("API_KEY")
+        || upper.ends_with("AUTH_TOKEN")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("LD_")
+        || matches!(
+            upper.as_str(),
+            "OPENAI_BASE_URL"
+                | "OPENAI_API_BASE"
+                | "OPENAI_ACCESS_TOKEN"
+                | "ANTHROPIC_BASE_URL"
+                | "OPENAI_IDENTITY_TOKEN_FILE"
+                | "OPENAI_WORKLOAD_IDENTITY_PROVIDER_ID"
+                | "CLAUDE_CODE_USE_BEDROCK"
+                | "CLAUDE_CODE_USE_VERTEX"
+                | "BASH_ENV"
+                | "ENV"
+                | "ZDOTDIR"
+                | "NODE_OPTIONS"
+                | "PYTHONSTARTUP"
+                | "PYTHONPATH"
+                | "RUBYOPT"
+                | "PERL5OPT"
+                | "GIT_SSH_COMMAND"
+                | "GIT_CONFIG_PARAMETERS"
+                | "GIT_CONFIG_COUNT"
+                | "RINGO_PROGRAM"
+                | "RINGO_LOCAL_ALLOW_REMOTE"
+        )
 }
 
 /// The variables a command of Ringo's tool gets under Codex, which gives an MCP server only a dozen of its own unless
@@ -2128,7 +2166,7 @@ impl Session {
         // state, even with `git add -A`.
         let ignore = resolved(root).join(".gitignore");
         if !ignore.exists() {
-            fs::write(&ignore, "# Ringo's private state: never commit it\n*\n")
+            state_file::replace(&ignore, b"# Ringo's private state: never commit it\n*\n")
                 .map_err(|e| format!("{}: {e}", ignore.display()))?;
         }
         // create_dir claims a name atomically, so two sessions never share a folder
@@ -2755,7 +2793,9 @@ impl Session {
                 }
                 let (record, whole) = self.fresh_record(agent, &lane, 0);
                 let file = self.dir.join(format!("record-{}.md", agent.name()));
-                let record = match record.is_empty() || fs::write(&file, whole).is_err() {
+                let record = match record.is_empty()
+                    || state_file::replace(&file, ringo_safety::secrets::without_secrets(&whole).as_bytes()).is_err()
+                {
                     true => record,
                     false => {
                         let pointer = format!("\n(these turns uncut: {})", file.display());
@@ -3275,11 +3315,9 @@ impl Session {
                                       "fork_turns": fork_turns, "pending_fork": pending_fork,
                                       "fork_notice": fork_notice, "unknown_usage_fork": unknown_usage_fork,
                                       "talk": self.kept_talk});
-        let (path, part) = (self.dir.join(KEPT), self.dir.join(format!("{KEPT}.part")));
-        // written whole, then renamed: a crash mid-write leaves the last one
-        fs::write(&part, kept.to_string())
-            .and_then(|_| fs::rename(&part, &path))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let path = self.dir.join(KEPT);
+        // written whole with 0o600 and O_NOFOLLOW, then renamed: a crash mid-write leaves the last one
+        state_file::replace(&path, kept.to_string().as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
         if let Some(from) = self.source.as_deref().and_then(Path::parent).filter(|d| *d != self.dir) {
             let old_kept = from.join(KEPT);
             if old_kept.exists()
@@ -4478,7 +4516,9 @@ impl Session {
         // A schedule's text is the owner's words. A helper or peer in a closed run is marked scheduled too, and its
         // prompt is an agent's.
         let schedules_text = matches!(by, By::Scheduled);
-        if owner_words.as_deref().is_some_and(billing::typed_key) {
+        if (matches!(by, By::Owner | By::Scheduled) && billing::typed_key(prompt))
+            || owner_words.as_deref().is_some_and(billing::typed_key)
+        {
             return Err(billing::NOT_SENT.into());
         }
         // a password manager could ask to be unlocked with nobody there, and a yes to a cost was given in the shell
@@ -4648,14 +4688,17 @@ impl Session {
         };
         self.jobs[id - 1].planning = is_planning;
         let dir = self.jobs[id - 1].dir.clone();
-        if let Err(e) = fs::write(dir.join("prompt.txt"), prompt) {
+        if let Err(e) = state_file::replace(
+            &dir.join("prompt.txt"),
+            ringo_safety::secrets::without_secrets(prompt).as_bytes(),
+        ) {
             self.record_diagnostic(
                 "job-prompt",
                 format!("could not write {}: {e}", dir.join("prompt.txt").display()),
             );
         }
         if let Some(own) = &own
-            && let Err(e) = fs::write(dir.join("agent.md"), own)
+            && let Err(e) = state_file::replace(&dir.join("agent.md"), own)
         {
             let e = format!("{name}'s instructions could not be kept for its turn: {e}");
             self.end(id, Status::Failed(e.clone()));
@@ -5360,7 +5403,8 @@ impl Session {
         let review = billing::for_review(&self.root, &effective_backend)?;
         let dir = self.next_dir()?;
         let pr = dir.join("pr.txt");
-        fs::write(&pr, &pr_body).map_err(|e| e.to_string())?;
+        state_file::replace(&pr, ringo_safety::secrets::without_secrets(&pr_body).as_bytes())
+            .map_err(|e| e.to_string())?;
         let args = self.review_args(&wt, &base, &head, &dir, Some(&pr), &review.backend);
         self.launch_ringo_as(
             "review",
@@ -5433,7 +5477,11 @@ impl Session {
     /// `/design TEXT`: Ringo's one-call design pipeline on the brief.
     pub fn design(&mut self, brief: &str) -> Result<usize, String> {
         let dir = self.next_dir()?;
-        fs::write(dir.join("brief.md"), brief).map_err(|e| e.to_string())?;
+        state_file::replace(
+            &dir.join("brief.md"),
+            ringo_safety::secrets::without_secrets(brief).as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
         let mut args: Vec<OsString> = vec!["design".into(), "--input".into(), dir.join("brief.md").into()];
         args.extend(["--backend", &self.backend, "--timeout", "180"].map(Into::into));
         args.extend([
@@ -5481,7 +5529,11 @@ impl Session {
         }
         material.push_str(&format!("Question: {question}\n"));
         let dir = self.next_dir()?;
-        fs::write(dir.join("ask.md"), &material).map_err(|e| e.to_string())?;
+        state_file::replace(
+            &dir.join("ask.md"),
+            ringo_safety::secrets::without_secrets(&material).as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
         let mut args: Vec<OsString> = vec![
             "design".into(),
             "--pipeline".into(),
@@ -5504,7 +5556,11 @@ impl Session {
     /// one write call citing only verified evidence (at most two calls).
     pub fn research(&mut self, topic: &str) -> Result<usize, String> {
         let dir = self.next_dir()?;
-        fs::write(dir.join("brief.md"), topic).map_err(|e| e.to_string())?;
+        state_file::replace(
+            &dir.join("brief.md"),
+            ringo_safety::secrets::without_secrets(topic).as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
         let mut args: Vec<OsString> = vec!["research".into(), "--input".into(), dir.join("brief.md").into()];
         args.extend(["--backend", &self.backend].map(Into::into));
         args.extend([
@@ -8762,7 +8818,9 @@ impl Session {
             .ok_or(format!("#{id} is not running"))?;
         job.request_cancel();
         let execution_target = job.execution_target.clone();
-        if job.speaks_acp() && let Some(input) = &job.input {
+        if job.speaks_acp()
+            && let Some(input) = &job.input
+        {
             let retry = job.retry.clone();
             let sent_cancel = job
                 .task_thread
@@ -10660,18 +10718,11 @@ fn acp_models(agent: Agent, program: &Path) -> Result<Vec<Model>, String> {
         }
         let version = &init["result"]["protocolVersion"];
         if version.as_u64() != Some(1) {
-            return Err(format!(
-                "acp: the agent speaks protocol version {version}, and Ringo 1"
-            ));
+            return Err(format!("acp: the agent speaks protocol version {version}, and Ringo 1"));
         }
-        let has_saved_login = init["result"]["authMethods"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|m| {
-                m["id"].as_str() == Some("cached_token")
-                    && matches!(m["type"].as_str().unwrap_or(""), "" | "agent")
-            });
+        let has_saved_login = init["result"]["authMethods"].as_array().into_iter().flatten().any(|m| {
+            m["id"].as_str() == Some("cached_token") && matches!(m["type"].as_str().unwrap_or(""), "" | "agent")
+        });
         // 2. session/new with monotonic integer id (2), handling -32000 cached_token authentication
         let mut next_id = 2u64;
         let mut tried_auth = false;
@@ -13349,6 +13400,48 @@ sleep 10 & wait $!"#;
             "all but the API key: {:?}",
             env(true)
         );
+    }
+
+    #[test]
+    fn withheld_blocks_loader_shell_and_ringo_injection_vars() {
+        for var in [
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "BASH_ENV",
+            "ENV",
+            "ZDOTDIR",
+            "NODE_OPTIONS",
+            "PYTHONSTARTUP",
+            "PYTHONPATH",
+            "RUBYOPT",
+            "PERL5OPT",
+            "GIT_SSH_COMMAND",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "RINGO_PROGRAM",
+            "RINGO_LOCAL_ALLOW_REMOTE",
+            "custom_api_key",
+            "custom_auth_token",
+        ] {
+            assert!(withheld(var), "expected {var} to be withheld");
+        }
+        assert!(!withheld("PATH"));
+        assert!(!withheld("SSH_AUTH_SOCK"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_rejects_symlinks() {
+        let base = std::env::temp_dir().join(format!("ringo-privdir-{}", std::process::id()));
+        let target = base.join("real");
+        let link = base.join("link");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(private_dir(&link).is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

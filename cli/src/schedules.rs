@@ -568,19 +568,28 @@ pub fn runner_alive(state_root: &Path, pid: u32) -> bool {
 
 fn open_lock(path: &Path) -> std::io::Result<File> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        crate::private_dir(parent).map_err(std::io::Error::other)?;
     }
-    fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
 }
 
 /// Whether anyone holds this lock file. One that cannot be read counts as held: a run is then left alone.
 fn is_locked(path: &Path) -> bool {
-    match fs::OpenOptions::new().read(true).write(true).open(path) {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    match opts.open(path) {
         Ok(file) => file.try_lock().is_err(),
         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
@@ -1613,13 +1622,13 @@ pub fn notification_text(agent: &str, verb: &str, repo: &Path) -> String {
 pub fn notify_desktop(text: &str) {
     #[cfg(target_os = "macos")]
     {
-        let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!("display notification \"{escaped}\" with title \"Ringo\"");
-        let _ = Command::new("osascript")
-            .args(["-e", &script])
+        const SCRIPT: &str = "on run argv\ndisplay notification (item 1 of argv) with title \"Ringo\"\nend run";
+        let mut cmd = Command::new("/usr/bin/osascript");
+        cmd.args(["-e", SCRIPT, "--", text])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        crate::agent_env(&mut cmd);
+        let _ = cmd.status();
     }
     #[cfg(target_os = "linux")]
     {
@@ -2804,5 +2813,25 @@ mod tests {
             }
             _ => panic!("expected create"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_lock_enforces_private_modes_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("ringo-sched-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let lock_path = base.join("sub").join("state.lock");
+        let file = open_lock(&lock_path).unwrap();
+        drop(file);
+        let dir_mode = fs::metadata(lock_path.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+        let file_mode = fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+
+        let link_path = base.join("sub").join("link.lock");
+        std::os::unix::fs::symlink(&lock_path, &link_path).unwrap();
+        assert!(open_lock(&link_path).is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 }
