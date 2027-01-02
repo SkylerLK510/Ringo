@@ -61,8 +61,10 @@ pub mod alerts;
 pub mod images;
 pub mod mentions;
 pub mod snapshot;
+pub mod sticky_tools;
 pub mod trace;
 mod trace_bridge;
+pub mod ttl_estimator;
 pub mod turn_patch;
 pub mod turn_policy;
 pub mod usage_ledger;
@@ -676,6 +678,20 @@ pub struct Job {
     call_inputs: Vec<u64>,
     /// Reported cache reads and writes on the turn's first call, if both counts were available.
     pub opening_cache: Option<(u64, u64)>,
+    /// Optional 5m / 1h ephemeral cache creation token breakdown on the opening call (`None` when absent).
+    pub opening_ephemeral_5m: Option<u64>,
+    pub opening_ephemeral_1h: Option<u64>,
+    /// Counts from Claude `system/init` (`tools`, `mcp_servers`, `plugins`).
+    init_tools_count: Option<usize>,
+    init_mcp_count: Option<usize>,
+    init_plugins_count: Option<usize>,
+    /// Provider overage state from `rate_limit_event`.
+    using_overage: Option<bool>,
+    overage_status: Option<String>,
+    /// Optional prefix byte size, tool shape label, and sorted MCP-set hash for usage telemetry.
+    prefix_bytes: Option<usize>,
+    tool_shape: Option<String>,
+    mcp_set_hash: Option<String>,
     /// A resumed turn, as it started: how long the agent had been idle, how full its conversation was, and its
     /// measured fixed base. What `learn_cache_ttl` reads the opening call against.
     opening_resumed: Option<(u64, u64, u64)>,
@@ -1017,6 +1033,15 @@ pub struct CacheWarmth {
     pub measured: bool,
 }
 
+/// Wall-clock vs. monotonic idle measurement since an agent's last turn ended.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IdleMeasurement {
+    pub wall_idle_s: Option<u64>,
+    pub mono_idle_s: Option<u64>,
+    pub idle_host_slept_s: Option<u64>,
+    pub clock_jump: bool,
+}
+
 /// Formats remaining cache-warmth seconds for `/context` and the TUI (`"18m left"`, or `"<1m left"` under 60s).
 pub fn format_cache_remaining(remaining_s: u64) -> String {
     if remaining_s >= 60 {
@@ -1081,6 +1106,10 @@ pub struct Session {
     /// What resumed turns told of how long each agent's prompt cache really lives (`context_policy::learn_cache_ttl`),
     /// kept in `resume.json`.
     observed_cache_ttl: HashMap<Agent, context_policy::LearnedTtl>,
+    /// Startup-loaded PAV isotonic TTL estimates (`ttl-estimates.json`), used only when `RINGO_CACHE_TTL=auto`.
+    ttl_estimates: Option<ttl_estimator::TtlEstimates>,
+    /// In-memory per-agent sticky tool-shape state (`RINGO_STICKY_TOOLS=0|lean|all`, default `0`).
+    sticky_tools: HashMap<Agent, sticky_tools::StickyState>,
     /// Wall-clock end time of each agent's latest completed turn, persisted in `resume.json` so
     /// cache-warmth / idle compaction stays accurate across `/restart` and `ringo --resume`.
     last_turn_wall: HashMap<Agent, SystemTime>,
@@ -2156,6 +2185,12 @@ impl Session {
             reached_before: HashSet::new(),
             context: HashMap::new(),
             observed_cache_ttl: load_global_cache_ttl(&resolved(root)),
+            ttl_estimates: ttl_estimator::at_startup(
+                ttl_estimator::CacheTtlMode::from_env(),
+                &resolved(root),
+                limits::unix_now(),
+            ),
+            sticky_tools: HashMap::new(),
             last_turn_wall: HashMap::new(),
             windows: HashMap::new(),
             heard: HashMap::new(),
@@ -3294,6 +3329,7 @@ impl Session {
         }
         let next_uid = self.trace.turn_uid(self.jobs.len() + 1);
         self.record_trace_split(agent, prior_thread, None, next_uid, "manual_compact".into());
+        self.invalidate_sticky_tools(Some(agent), sticky_tools::InvalidationReason::Compact);
         self.compactions += 1;
         self.context_saved = self.context_saved.saturating_add(before_fill.saturating_sub(base));
         let fill_note = if before_fill > 0 {
@@ -3429,12 +3465,52 @@ impl Session {
     /// the adapter's assumption. Returns `None` for adapters without a measured or defined cache TTL.
     pub(crate) fn effective_cache_ttl_s(&self, agent: Agent) -> Option<u64> {
         let default_s = agent.spec().adapter.protocol().cache_ttl_s()?;
-        Some(
-            self.observed_cache_ttl
-                .get(&agent)
-                .filter(|l| l.holds(default_s, limits::unix_now()))
-                .map_or(default_s, |l| l.ttl_s),
-        )
+        let base_s = self
+            .observed_cache_ttl
+            .get(&agent)
+            .filter(|l| l.holds(default_s, limits::unix_now()))
+            .map_or(default_s, |l| l.ttl_s);
+        let mode = ttl_estimator::CacheTtlMode::from_env();
+        let (resolved, _) = ttl_estimator::resolve_ttl_s(mode, agent.name(), base_s, self.ttl_estimates.as_ref());
+        Some(resolved)
+    }
+
+    pub(crate) fn effective_cache_ttl_source(&self, agent: Agent) -> Option<&'static str> {
+        let default_s = agent.spec().adapter.protocol().cache_ttl_s()?;
+        let base_s = self
+            .observed_cache_ttl
+            .get(&agent)
+            .filter(|l| l.holds(default_s, limits::unix_now()))
+            .map_or(default_s, |l| l.ttl_s);
+        let mode = ttl_estimator::CacheTtlMode::from_env();
+        let (_, source) = ttl_estimator::resolve_ttl_s(mode, agent.name(), base_s, self.ttl_estimates.as_ref());
+        Some(source)
+    }
+
+    /// Mutable access to an agent's in-memory sticky tool-shape state (`RINGO_STICKY_TOOLS`).
+    pub fn sticky_state_mut(&mut self, agent: Agent) -> &mut sticky_tools::StickyState {
+        self.sticky_tools.entry(agent).or_default()
+    }
+
+    /// Invalidates an agent's sticky tool-shape state (or all agents if `agent` is `None`).
+    pub fn invalidate_sticky_tools(&mut self, agent: Option<Agent>, reason: sticky_tools::InvalidationReason) {
+        match agent {
+            Some(a) => {
+                if let Some(st) = self.sticky_tools.get_mut(&a) {
+                    st.invalidate(reason);
+                }
+            }
+            None => {
+                for st in self.sticky_tools.values_mut() {
+                    st.invalidate(reason);
+                }
+            }
+        }
+    }
+
+    /// Sets an agent's reported context fill tokens (used by `scenariorun` `set_context` to test handoff/refill).
+    pub fn set_agent_context(&mut self, agent: Agent, tokens: u64) {
+        self.context.insert(agent, tokens);
     }
 
     /// What the opening call of a resumed turn that finished says about how long the agent's cache lives. Only a call
@@ -3566,22 +3642,47 @@ impl Session {
         })
     }
 
-    /// Wall-clock seconds since `agent`'s last completed turn ended, surviving Mac sleep and `/restart`.
-    /// Prefers the in-session `Job::wall_end`, then persisted `last_turn_wall` from `resume.json`;
-    /// falls back to monotonic elapsed if `wall_end` is unset or the system wall clock moved backwards.
-    pub(crate) fn idle_secs(&self, agent: Agent, last: Option<&Job>) -> Option<u64> {
+    /// Wall-clock and monotonic idle measurement since `agent`'s last completed turn ended.
+    /// On a backward wall-clock jump (NTP step), returns `wall_idle_s = None` and `clock_jump = true`
+    /// rather than silently substituting monotonic elapsed time.
+    pub(crate) fn idle_measurement(&self, agent: Agent, last: Option<&Job>) -> IdleMeasurement {
         if last.is_some_and(|j| j.running()) {
-            return None;
+            return IdleMeasurement::default();
         }
+        let mono_dur = last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e)));
+        let mono_idle_s = mono_dur.map(|d| d.as_secs());
         let ended = last
             .and_then(|j| j.wall_end)
             .or_else(|| self.last_turn_wall.get(&agent).copied());
-        if let Some(ended) = ended
-            && let Ok(d) = SystemTime::now().duration_since(ended)
-        {
-            return Some(d.as_secs());
+        if let Some(ended) = ended {
+            match SystemTime::now().duration_since(ended) {
+                Ok(wall_dur) => IdleMeasurement {
+                    wall_idle_s: Some(wall_dur.as_secs()),
+                    mono_idle_s,
+                    idle_host_slept_s: mono_dur.and_then(|m| awake::slept_secs(m, wall_dur)),
+                    clock_jump: false,
+                },
+                Err(_) => IdleMeasurement {
+                    wall_idle_s: None,
+                    mono_idle_s,
+                    idle_host_slept_s: None,
+                    clock_jump: true,
+                },
+            }
+        } else {
+            IdleMeasurement {
+                wall_idle_s: mono_idle_s,
+                mono_idle_s,
+                idle_host_slept_s: None,
+                clock_jump: false,
+            }
         }
-        last.and_then(|j| j.elapsed.map(|e| j.started.elapsed().saturating_sub(e).as_secs()))
+    }
+
+    /// Wall-clock seconds since `agent`'s last completed turn ended, surviving Mac sleep and `/restart`.
+    /// Returns `None` on a backward wall-clock jump instead of silently falling back to monotonic elapsed.
+    pub(crate) fn idle_secs(&self, agent: Agent, last: Option<&Job>) -> Option<u64> {
+        self.idle_measurement(agent, last).wall_idle_s
     }
 
     /// Whether Claude and Codex read turns get the session-scoped `ringo context-server` MCP tools. Opt-in with
@@ -3864,6 +3965,7 @@ impl Session {
         self.reasoning_so_far.clear();
         self.usage_synced.clear();
         self.context.clear();
+        self.invalidate_sticky_tools(None, sticky_tools::InvalidationReason::Clear);
         // `observed_cache_ttl` is provider-wide and persists across `/clear`, like `windows`.
         self.last_turn_wall.clear();
         self.heard.clear();
@@ -4254,6 +4356,16 @@ impl Session {
             started_fresh: false,
             call_inputs: Vec::new(),
             opening_cache: None,
+            opening_ephemeral_5m: None,
+            opening_ephemeral_1h: None,
+            init_tools_count: None,
+            init_mcp_count: None,
+            init_plugins_count: None,
+            using_overage: None,
+            overage_status: None,
+            prefix_bytes: None,
+            tool_shape: None,
+            mcp_set_hash: None,
             opening_resumed: None,
             record_bytes: None,
             archive: None,
@@ -6106,10 +6218,25 @@ impl Session {
             if let Some(base) = job.first_base {
                 record["ctx_first_base"] = base.into();
             }
+            record["base_formula"] = "v2".into();
+            if job.sent_bytes > 0 {
+                record["sent_bytes"] = job.sent_bytes.into();
+            }
+            if let Some(pb) = job.prefix_bytes {
+                record["prefix_bytes"] = (pb as u64).into();
+            }
+            if let Some(ref shape) = job.tool_shape {
+                record["tool_shape"] = shape.as_str().into();
+            }
+            if let Some(ref mcp_hash) = job.mcp_set_hash {
+                record["mcp_set_hash"] = mcp_hash.as_str().into();
+            }
             if let (Some(&first_in), Some((first_cr, first_cw))) = (job.call_inputs.first(), job.opening_cache) {
                 record["first_call_input"] = first_in.into();
                 record["first_call_cache_read"] = first_cr.into();
                 record["first_call_cache_write"] = first_cw.into();
+                let sent_est = job.sent_bytes / 4;
+                record["base_v2"] = first_in.saturating_sub(sent_est).into();
                 if first_in > 0 {
                     let hit_pct = ((first_cr.min(first_in) as f64 / first_in as f64) * 1000.0).round() / 10.0;
                     record["first_call_hit_pct"] = hit_pct.into();
@@ -6117,6 +6244,27 @@ impl Session {
                 if let Some((idle_s, _, _)) = job.opening_resumed {
                     record["first_call_idle_s"] = idle_s.into();
                 }
+            }
+            if let Some(e5m) = job.opening_ephemeral_5m {
+                record["first_call_ephemeral_5m"] = e5m.into();
+            }
+            if let Some(e1h) = job.opening_ephemeral_1h {
+                record["first_call_ephemeral_1h"] = e1h.into();
+            }
+            if let Some(n) = job.init_tools_count {
+                record["init_tools_count"] = (n as u64).into();
+            }
+            if let Some(n) = job.init_mcp_count {
+                record["init_mcp_count"] = (n as u64).into();
+            }
+            if let Some(n) = job.init_plugins_count {
+                record["init_plugins_count"] = (n as u64).into();
+            }
+            if let Some(ovg) = job.using_overage {
+                record["is_using_overage"] = ovg.into();
+            }
+            if let Some(ref st) = job.overage_status {
+                record["overage_status"] = st.as_str().into();
             }
             // Additive too: what the turn was sent, component by component (exact bytes; tokens only as an estimate),
             // and how often the provider compacted its conversation in place.
@@ -6187,6 +6335,9 @@ impl Session {
                 model: job.model.as_deref(),
                 cli_version: job.cli_version.as_deref(),
                 compactions: job.compactions,
+                ephemeral_5m: job.opening_ephemeral_5m,
+                ephemeral_1h: job.opening_ephemeral_1h,
+                is_using_overage: job.using_overage,
             });
         }
         // A turn that failed before its agent counted a token, took a step or said a word never took its message
@@ -7446,6 +7597,25 @@ impl Session {
                             job.opening_cache = read.zip(write);
                         }
                         Note::OpeningCache { .. } => {}
+                        Note::OpeningCacheTtl {
+                            ephemeral_5m,
+                            ephemeral_1h,
+                        } if job.calls == 0 => {
+                            job.opening_ephemeral_5m = ephemeral_5m;
+                            job.opening_ephemeral_1h = ephemeral_1h;
+                        }
+                        Note::OpeningCacheTtl { .. } => {}
+                        Note::InitMeta { tools, mcp, plugins } => {
+                            job.init_tools_count = tools;
+                            job.init_mcp_count = mcp;
+                            job.init_plugins_count = plugins;
+                        }
+                        Note::Overage { using_overage, status } => {
+                            job.using_overage = using_overage.or(job.using_overage);
+                            if status.is_some() {
+                                job.overage_status = status;
+                            }
+                        }
                         Note::Touched(path) => {
                             let cwd = copy.clone().unwrap_or_else(|| self.repo.clone());
                             let path = Path::new(&path);

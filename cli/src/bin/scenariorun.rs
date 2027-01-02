@@ -186,7 +186,8 @@ fn run() -> Result<Value, String> {
         let op = action["op"].as_str().ok_or("action needs op")?;
         let keys: &[&str] = match op {
             "turn" => &["op", "message"],
-            "clear" | "restart" | "start_over" => &["op"],
+            "clear" | "restart" | "start_over" | "handoff" => &["op"],
+            "set_context" => &["op", "tokens"],
             "compact" if agent.name() == "claude" => &["op"],
             "seed" => &["op", "threads", "records"],
             _ => return Err(format!("unsupported action {op}")),
@@ -196,6 +197,9 @@ fn run() -> Result<Value, String> {
         }
         if op == "turn" && !action["message"].is_string() {
             return Err("turn needs message text".into());
+        }
+        if op == "set_context" && action["tokens"].as_u64().is_none() {
+            return Err("set_context needs integer tokens".into());
         }
         if op == "seed" {
             let threads = serde_json::from_value::<Vec<(String, String)>>(action["threads"].clone())
@@ -258,6 +262,15 @@ fn run() -> Result<Value, String> {
             let mut event = json!({"op": op, "before": before});
             match op {
                 "clear" => session.forget(),
+                "set_context" => {
+                    let tokens = action["tokens"].as_u64().unwrap();
+                    session.set_agent_context(agent, tokens);
+                    event["context_tokens"] = json!(tokens);
+                }
+                "handoff" => {
+                    let preview = session.adaptive_preview(agent).map(|v| format!("{:?}", v.action));
+                    event["preview_action"] = json!(preview);
+                }
                 "start_over" => {
                     if !session.start_over(agent) {
                         return Err("start_over requires an existing conversation".into());

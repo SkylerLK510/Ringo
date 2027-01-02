@@ -121,7 +121,7 @@ impl Action {
 
 /// Names this formula, its guards and its assumed parameters in what is recorded of a decision. Raise it with any change
 /// to one of them, so rows of two policies are never pooled. A label only, not evidence for either.
-pub const REVISION: u64 = 5;
+pub const REVISION: u64 = 6;
 
 /// Estimated share of the carried context (fills minus the fixed base) a fresh agent avoids reading back.
 const RHO_PERCENT_KEPT: u64 = 75; // 1 - RHO, with RHO = 0.25

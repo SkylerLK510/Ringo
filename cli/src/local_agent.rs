@@ -126,6 +126,9 @@ struct ThreadState {
     /// The conversation was told of the native steps, not of the JSON tools.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     native: bool,
+    /// The conversation began on the answer-only route and must swap its system prompt on interactive resume.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    answer_only: bool,
 }
 
 /// Entry point for `ringo local-worker [OPTIONS]`.
@@ -390,8 +393,13 @@ pub fn run_worker_with(
                 .and_then(|s| serde_json::from_str::<ThreadState>(&s).ok())
             {
                 Some(mut state) => {
-                    // a conversation begun with the other set of tools is told of this one
-                    if state.native != cfg.native_tools && !state.messages.is_empty() {
+                    // a conversation begun with answer-only or the other set of tools gets this route's system prompt
+                    if (state.native != cfg.native_tools || state.answer_only)
+                        && state
+                            .messages
+                            .first()
+                            .is_some_and(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+                    {
                         state.messages.splice(..1, system_messages(cfg));
                     }
                     (state.id, state.messages)
@@ -781,9 +789,12 @@ pub fn run_worker_with(
         model: cfg.model.clone(),
         messages,
         native: cfg.native_tools,
+        answer_only: false,
     };
     let path = threads_dir.join(format!("{thread_id}.json"));
-    let _ = fs::write(&path, serde_json::to_string(&state).unwrap_or_else(|_| "{}".into()));
+    if let Ok(payload) = serde_json::to_string(&state) {
+        let _ = crate::state_file::replace(&path, payload.as_bytes());
+    }
 
     let _ = emit(
         out,
@@ -1436,15 +1447,31 @@ fn is_workspace_exploration_prompt(prompt: &str) -> bool {
         "across the repo",
         "across the codebase",
         "across files",
+        "git status",
+        "git diff",
+        "git log",
+        "git blame",
+        "commit",
+        "branch",
+        "pytest",
+        "cargo test",
+        "run tests",
+        "ci fail",
+        "build",
+        "lint",
+        "typecheck",
+        "logs",
+        "what changed",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
 }
 
 const KNOWN_FILE_EXTS: &[&str] = &[
-    "py", "rs", "js", "ts", "jsx", "tsx", "json", "jsonl", "toml", "yaml", "yml", "md", "txt", "csv", "tsv", "log",
-    "sh", "bash", "zsh", "go", "c", "h", "cpp", "hpp", "cc", "java", "kt", "rb", "php", "sql", "html", "htm", "css",
-    "scss", "xml", "ini", "cfg", "conf", "env", "lock", "diff", "patch",
+    "py", "rs", "js", "ts", "jsx", "tsx", "mjs", "cjs", "mts", "cts", "json", "jsonl", "toml", "yaml", "yml", "md",
+    "txt", "csv", "tsv", "log", "sh", "bash", "zsh", "go", "c", "h", "cpp", "hpp", "cc", "java", "kt", "cs", "swift",
+    "scala", "zig", "lua", "ex", "exs", "rb", "php", "sql", "proto", "tf", "hcl", "vue", "svelte", "html", "htm",
+    "css", "scss", "xml", "ini", "cfg", "conf", "env", "lock", "diff", "patch",
 ];
 
 /// File names that carry no extension but are common enough to name in prose ("the Dockerfile", "the Makefile").
@@ -1798,7 +1825,10 @@ fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool
         .to_ascii_lowercase();
     let is_python = ext == "py";
     let is_rust = ext == "rs";
-    let js_like = matches!(ext.as_str(), "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs");
+    let js_like = matches!(
+        ext.as_str(),
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "vue" | "svelte"
+    );
     let parent = cwd
         .join(rel_path)
         .parent()
@@ -1813,8 +1843,34 @@ fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool
             _ => true,
         }
     };
+    // pytest test files implicitly depend on sibling or ancestor `conftest.py` inside the workspace.
+    if is_python {
+        let fname = Path::new(rel_path).file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if fname.starts_with("test_") || fname.ends_with("_test.py") {
+            let mut dir = Some(parent.as_path());
+            let root_canon = fs::canonicalize(cwd).ok();
+            while let Some(d) = dir {
+                let d_canon = fs::canonicalize(d).ok();
+                if let (Some(r), Some(dc)) = (root_canon.as_ref(), d_canon.as_ref())
+                    && !dc.starts_with(r)
+                {
+                    break;
+                }
+                if is_other_file(d.join("conftest.py")) {
+                    return true;
+                }
+                if root_canon.as_ref().is_some_and(|r| d_canon.as_ref() == Some(r)) {
+                    break;
+                }
+                dir = d.parent();
+            }
+        }
+    }
     let py_module_exists = |mod_name: &str, base: &Path| -> bool {
-        let rel = mod_name.trim_start_matches('.').replace('.', "/");
+        let rel = mod_name
+            .trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ' ' | '\t'))
+            .trim_start_matches('.')
+            .replace('.', "/");
         if rel.is_empty() {
             return false;
         }
@@ -1827,6 +1883,24 @@ fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool
     let is_workspace_dir = |cand: &Path| -> bool {
         cand.is_dir() && fs::canonicalize(cand).ok().is_some_and(|c| Some(&c) != root.as_ref())
     };
+    const JS_EXTS: &[&str] = &[
+        "",
+        ".js",
+        ".ts",
+        ".tsx",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".mts",
+        ".cts",
+        ".json",
+        "/index.js",
+        "/index.ts",
+        "/index.tsx",
+        "/index.jsx",
+        "/index.mjs",
+        "/index.mts",
+    ];
     let names_workspace_dependency = |lit: &str| -> bool {
         let lit = lit.trim();
         if lit.is_empty() || lit.len() > 255 || lit.starts_with('/') || lit.contains("://") || lit.contains('\0') {
@@ -1847,21 +1921,33 @@ fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool
             return true;
         }
         if (lit.starts_with("./") || lit.starts_with("../"))
-            && [
-                ".js",
-                ".ts",
-                ".tsx",
-                ".jsx",
-                ".mjs",
-                ".cjs",
-                ".json",
-                "/index.js",
-                "/index.ts",
-            ]
-            .iter()
-            .any(|ext| is_other_file(parent.join(format!("{lit}{ext}"))))
+            && JS_EXTS
+                .iter()
+                .any(|ext| is_other_file(parent.join(format!("{lit}{ext}"))))
         {
             return true;
+        }
+        // JS/TS path aliases (`@/...`, `~/...`) and workspace scoped packages (`@org/pkg`).
+        if js_like {
+            if let Some(alias_rel) = lit.strip_prefix("@/").or_else(|| lit.strip_prefix("~/")) {
+                for base_dir in [cwd.to_path_buf(), cwd.join("src")] {
+                    if JS_EXTS
+                        .iter()
+                        .any(|ext| is_other_file(base_dir.join(format!("{alias_rel}{ext}"))))
+                    {
+                        return true;
+                    }
+                }
+            } else if lit.starts_with('@') && lit.contains('/') {
+                let pkg_tail = lit.split_once('/').map(|(_, rest)| rest).unwrap_or("");
+                if !pkg_tail.is_empty()
+                    && [cwd.join("packages").join(pkg_tail), cwd.join("libs").join(pkg_tail)]
+                        .iter()
+                        .any(|cand| is_workspace_dir(cand))
+                {
+                    return true;
+                }
+            }
         }
         is_python
             && lit.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -1869,8 +1955,27 @@ fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool
             && py_module_exists(lit, &parent)
     };
 
+    let mut py_multiline_base: Option<PathBuf> = None;
     for raw_line in content.lines() {
         let line = raw_line.trim();
+        // Continuation of Python multiline `from . import (\n helper,\n)`
+        if let Some(base) = py_multiline_base.clone() {
+            let code_part = line.split('#').next().unwrap_or("");
+            for item in code_part.split(',') {
+                let name = item
+                    .trim_matches(|c: char| matches!(c, '(' | ')' | ' ' | '\t'))
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                if !name.is_empty() && py_module_exists(name, &base) {
+                    return true;
+                }
+            }
+            if code_part.contains(')') {
+                py_multiline_base = None;
+            }
+            continue;
+        }
         // Python: `import a, b as c`
         if let Some(rest) = line.strip_prefix("import ") {
             for part in rest.split(',') {
@@ -1880,7 +1985,7 @@ fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool
                 }
             }
         }
-        // Python: `from pkg import x, y`, `from . import helper`, `from .. import helper`, `from ..pkg import x`
+        // Python: `from pkg import x, y`, `from . import helper`, `from . import (\n helper,\n)`
         if let Some(rest) = line.strip_prefix("from ")
             && let Some((module, imported)) = rest.split_once(" import ")
         {
@@ -1894,18 +1999,27 @@ fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool
             }
             let remainder = &module[leading_dots..];
             if remainder.is_empty() && leading_dots > 0 {
-                for item in imported.split(',') {
-                    let name = item.split_whitespace().next().unwrap_or("");
-                    if py_module_exists(name, &base) {
+                let code_part = imported.split('#').next().unwrap_or("");
+                for item in code_part.split(',') {
+                    let name = item
+                        .trim_matches(|c: char| matches!(c, '(' | ')' | ' ' | '\t'))
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("");
+                    if !name.is_empty() && py_module_exists(name, &base) {
                         return true;
                     }
+                }
+                if code_part.contains('(') && !code_part.contains(')') {
+                    py_multiline_base = Some(base);
                 }
             } else if py_module_exists(remainder, &base) {
                 return true;
             }
         }
-        // Rust: `mod foo;`, `pub mod foo;`, `pub(crate) mod foo;`, found beside the file or in its own module dir.
-        let mod_decl = line.strip_prefix("pub").map_or(line, |r| {
+        // Rust: `mod foo;`, `pub mod foo;`, `pub(crate) mod foo; // comment`, found beside the file or in its own module dir.
+        let line_no_comment = line.split("//").next().unwrap_or(line).trim_end();
+        let mod_decl = line_no_comment.strip_prefix("pub").map_or(line_no_comment, |r| {
             let r = r.trim_start();
             if r.starts_with('(') {
                 r.split_once(')').map_or(r, |(_, rest)| rest.trim_start())
@@ -1926,21 +2040,57 @@ fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool
                 return true;
             }
         }
-        // Rust: a top-level `use crate::...` or `use super::...` reaches into another module's file.
+        // Rust: any `use crate::...`, `use super::...`, `pub(crate) use ...`, or inline `crate::`/`super::` reference.
         if is_rust
-            && !raw_line.starts_with(char::is_whitespace)
-            && ["use crate::", "use super::", "pub use crate::", "pub use super::"]
-                .iter()
-                .any(|p| line.starts_with(p))
+            && (mod_decl.starts_with("use crate::")
+                || mod_decl.starts_with("use super::")
+                || line_no_comment.contains("crate::")
+                || line_no_comment.contains("super::"))
         {
             return true;
         }
-        // C/C++: `#include "foo.h"` or a workspace header in `#include <foo.h>`
-        for (open, close) in [("#include \"", '"'), ("#include <", '>')] {
-            if let Some(rest) = line.strip_prefix(open)
-                && let Some((hdr, _)) = rest.split_once(close)
-                && (is_other_file(parent.join(hdr)) || is_other_file(cwd.join(hdr)))
-            {
+        // C/C++: `#include "foo.h"`, `#  include "foo.h"`, or a workspace header in `#include <foo.h>`
+        if let Some(after_hash) = line.strip_prefix('#') {
+            let after_inc = after_hash.trim_start().strip_prefix("include").map(str::trim_start);
+            if let Some(after_inc) = after_inc {
+                for (open, close) in [("\"", '"'), ("<", '>')] {
+                    if let Some(rest) = after_inc.strip_prefix(open)
+                        && let Some((hdr, _)) = rest.split_once(close)
+                        && !hdr.is_empty()
+                        && !hdr.starts_with('/')
+                        && !Path::new(hdr).components().any(|c| {
+                            matches!(
+                                c,
+                                std::path::Component::ParentDir
+                                    | std::path::Component::RootDir
+                                    | std::path::Component::Prefix(_)
+                            )
+                        })
+                        && (is_other_file(parent.join(hdr)) || is_other_file(cwd.join(hdr)))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        // Ruby `require_relative`, PHP `require`/`include`, Shell `source`/`. ./`, SQL `\i`/`SOURCE`
+        if matches!(ext.as_str(), "rb" | "php" | "sh" | "bash" | "zsh" | "sql") {
+            let lower_line = line.to_ascii_lowercase();
+            let starts_kw = |kw: &str| {
+                lower_line
+                    .strip_prefix(kw)
+                    .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '('))
+            };
+            let matched = match ext.as_str() {
+                "rb" => starts_kw("require_relative"),
+                "php" => ["require", "require_once", "include", "include_once"]
+                    .iter()
+                    .any(|kw| starts_kw(kw)),
+                "sh" | "bash" | "zsh" => starts_kw("source") || line.starts_with(". ./") || line.starts_with(". ../"),
+                "sql" => starts_kw("source") || line.starts_with("\\i "),
+                _ => false,
+            };
+            if matched {
                 return true;
             }
         }
@@ -1964,7 +2114,7 @@ fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool
                     &parent
                 };
                 if let Some((spec, _)) = after.split_once(quote) {
-                    for ext in ["", ".js", ".ts", ".tsx", ".jsx", ".json", "/index.js", "/index.ts"] {
+                    for ext in JS_EXTS {
                         if is_other_file(base.join(format!("{spec}{ext}"))) {
                             return true;
                         }
@@ -2040,7 +2190,7 @@ fn run_answer_only_route(
                 "full_read": true
             }),
         );
-        let tag = if file.content.contains("</file>") {
+        let tag = if file.content.to_ascii_lowercase().contains("</file") {
             format!("file_{}", &digest[..8])
         } else {
             "file".to_string()
@@ -2182,9 +2332,12 @@ fn run_answer_only_route(
         model: cfg.model.clone(),
         messages: messages.clone(),
         native: false,
+        answer_only: true,
     };
     let path = threads_dir.join(format!("{thread_id}.json"));
-    let _ = fs::write(&path, serde_json::to_string(&state).unwrap_or_else(|_| "{}".into()));
+    if let Ok(payload) = serde_json::to_string(&state) {
+        let _ = crate::state_file::replace(&path, payload.as_bytes());
+    }
 
     let _ = emit(
         out,

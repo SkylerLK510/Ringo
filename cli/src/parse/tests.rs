@@ -3197,3 +3197,94 @@ fn acp_full_path_skips_non_executable_files() {
     assert_eq!(std::path::Path::new(&cmd), exec.as_path());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn claude_init_meta_ephemeral_ttl_and_overage_are_extracted_without_zero_fabrication() {
+    let init = serde_json::json!({
+        "type": "system",
+        "subtype": "init",
+        "session_id": "s1",
+        "claude_code_version": "2.1.360",
+        "model": "claude-sonnet-4-6",
+        "tools": ["Read", "Edit", "Bash"],
+        "mcp_servers": ["ringo_tools"],
+        "plugins": ["p1", "p2"]
+    })
+    .to_string();
+    let rl = serde_json::json!({
+        "type": "rate_limit_event",
+        "rate_limit_info": {
+            "status": "allowed",
+            "isUsingOverage": true,
+            "overageStatus": "allowed_overage"
+        }
+    })
+    .to_string();
+    let a1 = serde_json::json!({
+        "type": "assistant",
+        "message": {
+            "id": "m1",
+            "model": "claude-sonnet-4-6",
+            "usage": {
+                "input_tokens": 100,
+                "cache_read_input_tokens": 5000,
+                "cache_creation_input_tokens": 200,
+                "output_tokens": 10,
+                "cache_creation": { "ephemeral_5m_input_tokens": 200 }
+            },
+            "content": [{"type": "text", "text": "ok"}]
+        }
+    })
+    .to_string();
+    let a2 = serde_json::json!({
+        "type": "assistant",
+        "message": {
+            "id": "m2",
+            "model": "claude-sonnet-4-6",
+            "usage": {
+                "input_tokens": 50,
+                "cache_read_input_tokens": 5200,
+                "cache_creation_input_tokens": 100,
+                "output_tokens": 5,
+                "cache_creation": { "ephemeral_1h_input_tokens": 100 }
+            },
+            "content": [{"type": "text", "text": "done"}]
+        }
+    })
+    .to_string();
+    let notes = run(Style::Claude, &[&init, &rl, &a1, &a2]).1;
+    assert!(notes.contains(&Note::InitMeta {
+        tools: Some(3),
+        mcp: Some(1),
+        plugins: Some(2)
+    }));
+    assert!(notes.contains(&Note::Overage {
+        using_overage: Some(true),
+        status: Some("allowed_overage".into())
+    }));
+    // what an event leaves out stays unknown, and an empty list is a real zero
+    let sparse = r#"{"type":"system","subtype":"init","session_id":"s2","tools":[]}"#;
+    let allowed = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","overageStatus":"allowed"}}"#;
+    let quiet = run(Style::Claude, &[sparse, allowed]).1;
+    assert!(quiet.contains(&Note::InitMeta {
+        tools: Some(0),
+        mcp: None,
+        plugins: None
+    }));
+    assert!(quiet.contains(&Note::Overage {
+        using_overage: None,
+        status: Some("allowed".into())
+    }));
+    let ttl_notes: Vec<_> = notes
+        .iter()
+        .filter(|n| matches!(n, Note::OpeningCacheTtl { .. }))
+        .collect();
+    assert_eq!(ttl_notes.len(), 1);
+    assert_eq!(
+        ttl_notes[0],
+        &Note::OpeningCacheTtl {
+            ephemeral_5m: Some(200),
+            ephemeral_1h: None
+        }
+    );
+}
