@@ -1,4 +1,8 @@
-//! Opt-in sticky tool-shape retention (`RINGO_STICKY_TOOLS=0|lean|all`, default `0`).
+//! Groundwork for sticky tool-shape retention (`RINGO_STICKY_TOOLS=0|lean|all`, default `0`).
+//!
+//! Not in effect yet: a turn's tools never depend on this, and no turn records a sample, as one turn alone cannot tell
+//! what another tool shape would have cost. Whatever comes of it, a turn that may not edit is always denied the tools
+//! that do.
 //!
 //! Switching tool declarations (e.g., dropping or adding MCP / edit tools between adjacent turns
 //! on the same resumed conversation) invalidates the provider's prompt-cache prefix. When enabled,

@@ -767,7 +767,8 @@ pub fn parse_text_reply(text: &str) -> Result<Value> {
         }
     }
     // Check whether the reply uses nonce-framed `@@@<hex>` markers.
-    let strict_body = strip_outer_fence(stripped).unwrap_or(stripped);
+    // Read from the reply as it came: the last block may end in blank lines that are the file's own.
+    let strict_body = strip_outer_fence(text).unwrap_or_else(|| text.trim_start());
     let strict_lines: Vec<&str> = strict_body.split_inclusive('\n').collect();
     let active_mark = detect_reply_marker(&strict_lines);
     let nonce_framed = active_mark != "@@@";
@@ -4470,17 +4471,15 @@ impl Work<'_> {
                     let this = &*self;
                     let judge_ref = &judge;
                     let stop = std::sync::atomic::AtomicBool::new(false);
-                    let fan_results: Vec<Result<String>> = std::thread::scope(|s| {
+                    // None for a judge not called, as another had failed by then
+                    let fan_results: Vec<Option<Result<String>>> = std::thread::scope(|s| {
                         let handles: Vec<_> = rest
                             .iter()
                             .map(|&(idx, prompt)| {
                                 let stop = &stop;
                                 s.spawn(move || {
                                     if stop.load(std::sync::atomic::Ordering::Acquire) {
-                                        return Err(Error::new(
-                                            Exc::Budget,
-                                            "council judge fan-out stopped after another judge failed",
-                                        ));
+                                        return None;
                                     }
                                     let res = this.call(
                                         &format!("judge-{n}-{}", idx + 1),
@@ -4492,7 +4491,7 @@ impl Work<'_> {
                                     if res.is_err() {
                                         stop.store(true, std::sync::atomic::Ordering::Release);
                                     }
-                                    res
+                                    Some(res)
                                 })
                             })
                             .collect();
@@ -4501,7 +4500,7 @@ impl Work<'_> {
                             .map(|h| h.join().expect("a judge call does not panic"))
                             .collect()
                     });
-                    for r in fan_results {
+                    for r in fan_results.into_iter().flatten() {
                         new.push(r?);
                     }
                 }
@@ -5478,6 +5477,9 @@ mod tests {
         assert_eq!(parsed["files"]["a.py"], "line1\r\nline2\r\n\n");
         assert_eq!(parsed["edits"][0]["old"], "old1\r\n");
         assert_eq!(parsed["edits"][0]["new"], "new1\r\n");
+
+        let open_ended = parse_text_reply("@@@deadbeef FILE a.py\nx = 1\r\n\r\n").unwrap();
+        assert_eq!(open_ended["files"]["a.py"], "x = 1\r\n\r\n");
 
         let json_fallback = r#"{"rationale":"r","files":{"a.py":"x"},"script":"print(1)\n"}"#;
         let parsed_json = parse_text_reply(json_fallback).unwrap();

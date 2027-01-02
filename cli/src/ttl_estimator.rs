@@ -25,6 +25,10 @@ pub const DECAY_TAU_S: f64 = 14.0 * 86_400.0;
 pub const MAX_ESTIMATE_AGE_S: u64 = 14 * 86_400;
 /// Bounded read cap for `ttl-estimates.json`.
 pub const MAX_ESTIMATE_FILE_BYTES: u64 = 256 * 1024;
+/// Turns (effective) below which an estimate is the assumption it started from and is not used.
+pub const MIN_N_EFF: f64 = 8.0;
+/// How old saved estimates may be before a session works them out again.
+pub const REFRESH_AFTER_S: u64 = 86_400;
 /// Empirical-Bayes prior pseudo-count `m_0`.
 pub const EB_M0: f64 = 10.0;
 
@@ -286,7 +290,8 @@ pub fn load_ttl_estimates(root: &Path, now_unix: u64) -> Option<TtlEstimates> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        // O_NONBLOCK: opening a FIFO of this name would otherwise wait for a writer
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(&path).ok()?;
     let meta = file.metadata().ok()?;
@@ -325,7 +330,11 @@ pub fn resolve_ttl_s(
         CacheTtlMode::Static => (static_or_learned_s, "static"),
         CacheTtlMode::Fixed(secs) => (clamp_ttl_s(provider, secs), "env_fixed"),
         CacheTtlMode::Auto => {
-            if let Some(est) = estimates.and_then(|e| e.providers.get(provider)) {
+            // too few turns to have moved it from the assumption say nothing against what was learned
+            if let Some(est) = estimates
+                .and_then(|e| e.providers.get(provider))
+                .filter(|e| e.n_eff >= MIN_N_EFF)
+            {
                 (clamp_ttl_s(provider, est.ttl_s), "auto_pav")
             } else {
                 (static_or_learned_s, "auto_fallback")
@@ -360,10 +369,10 @@ pub fn ingest_usage_rows(rows: &[serde_json::Value], now_unix: u64) -> TtlEstima
         if first_in == 0 {
             continue;
         }
-        let first_cr = row
-            .get("first_call_cache_read")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
+        // a count that was not reported is no miss
+        let Some(first_cr) = row.get("first_call_cache_read").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
         let ts = row
             .get("at")
             .or_else(|| row.get("ts"))
@@ -411,10 +420,89 @@ pub fn refresh_from_usage_ledger(
     Ok(est)
 }
 
+/// The estimates a session starts with: none unless `RINGO_CACHE_TTL=auto`, else the saved ones, worked out again from
+/// `usage.jsonl` once they are a day old.
+pub(crate) fn at_startup(mode: CacheTtlMode, root: &Path, now_unix: u64) -> Option<TtlEstimates> {
+    if mode != CacheTtlMode::Auto {
+        return None;
+    }
+    load_ttl_estimates(root, now_unix)
+        .filter(|e| now_unix.saturating_sub(e.generated_at) < REFRESH_AFTER_S)
+        .or_else(|| {
+            let rows = crate::usage_ledger::read_usage_rows(&root.join("usage.jsonl"));
+            let estimates = ingest_usage_rows(&rows.0, now_unix);
+            let _ = save_ttl_estimates(root, &estimates); // kept for the next session; this one has them either way
+            Some(estimates)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn estimates_are_used_only_when_asked_for_and_backed_by_turns() {
+        let dir = std::env::temp_dir().join(format!("ringo-ttl-startup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let now = 1_800_000_000u64;
+        let row = |agent: &str, read: Option<u64>| {
+            let mut row = serde_json::json!({
+                "agent": agent, "at": now - 60, "first_call_idle_s": 1700, "first_call_input": 10_000,
+            });
+            if let Some(read) = read {
+                row["first_call_cache_read"] = read.into();
+            }
+            format!("{row}\n")
+        };
+        let rows: String = (0..30)
+            .map(|_| row("codex", Some(9_000)) + &row("claude", None))
+            .collect();
+        fs::write(dir.join("usage.jsonl"), rows).unwrap();
+
+        assert!(at_startup(CacheTtlMode::Static, &dir, now).is_none());
+        assert!(!dir.join(TTL_ESTIMATES_FILE).exists());
+
+        let est = at_startup(CacheTtlMode::Auto, &dir, now).unwrap();
+        assert_eq!(load_ttl_estimates(&dir, now).as_ref(), Some(&est));
+        let resolve = |provider: &str| resolve_ttl_s(CacheTtlMode::Auto, provider, 300, Some(&est));
+        assert_eq!(resolve("codex"), (1800, "auto_pav"));
+        // rows without a cache count are no misses, and nothing measured leaves what was learned alone
+        assert_eq!(resolve("claude"), (300, "auto_fallback"));
+        let paid = ingest_usage_rows(
+            &(0..30)
+                .map(|_| {
+                    serde_json::json!({
+                        "agent": "claude", "at": now - 60, "first_call_idle_s": 200, "first_call_input": 10_000,
+                        "first_call_cache_read": 0, "is_using_overage": true,
+                    })
+                })
+                .collect::<Vec<_>>(),
+            now,
+        );
+        assert_eq!(
+            resolve_ttl_s(CacheTtlMode::Auto, "claude", 300, Some(&paid)),
+            (300, "auto_fallback")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_place_of_the_estimates_is_not_waited_for() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("ringo-ttl-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = std::ffi::CString::new(dir.join(TTL_ESTIMATES_FILE).as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let (done, wait) = std::sync::mpsc::channel();
+        let folder = dir.clone();
+        std::thread::spawn(move || done.send(load_ttl_estimates(&folder, 1_800_000_000).is_none()));
+        assert_eq!(wait.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn pav_enforces_non_increasing_order() {

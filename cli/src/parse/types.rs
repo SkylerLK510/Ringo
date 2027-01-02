@@ -251,15 +251,16 @@ pub enum Note {
         ephemeral_5m: Option<u64>,
         ephemeral_1h: Option<u64>,
     },
-    /// Counts reported in Claude's `system/init` event (`tools`, `mcp_servers`, `plugins`).
+    /// Counts reported in Claude's `system/init` event (`tools`, `mcp_servers`, `plugins`); `None` for one not reported.
     InitMeta {
-        tools: usize,
-        mcp: usize,
-        plugins: usize,
+        tools: Option<usize>,
+        mcp: Option<usize>,
+        plugins: Option<usize>,
     },
     /// Provider overage billing status from `rate_limit_event` (`isUsingOverage`, `overageStatus`).
     Overage {
-        using_overage: bool,
+        /// Whether the turn is paid from it, when the event says so: that it would be allowed is not that.
+        using_overage: Option<bool>,
         status: Option<String>,
     },
     /// The agent is editing this file (as the agent reported it, usually an absolute path).

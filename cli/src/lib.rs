@@ -2185,7 +2185,11 @@ impl Session {
             reached_before: HashSet::new(),
             context: HashMap::new(),
             observed_cache_ttl: load_global_cache_ttl(&resolved(root)),
-            ttl_estimates: ttl_estimator::load_ttl_estimates(&resolved(root), limits::unix_now()),
+            ttl_estimates: ttl_estimator::at_startup(
+                ttl_estimator::CacheTtlMode::from_env(),
+                &resolved(root),
+                limits::unix_now(),
+            ),
             sticky_tools: HashMap::new(),
             last_turn_wall: HashMap::new(),
             windows: HashMap::new(),
@@ -6313,23 +6317,6 @@ impl Session {
             }
             usage_row = Some(self.usage_ledger.append(&record));
         }
-        // Record observed signed Delta B_obs into StickyState on small completed turns.
-        if matches!(status, Status::Done)
-            && job.sent_bytes > 0
-            && let Kind::Agent { agent, .. } = job.kind
-            && let Some(&first_in) = job.call_inputs.first()
-            && let Some(prev_base) = job.first_base
-        {
-            let sent_est = (job.sent_bytes / 4) as i128;
-            let obs_base = (first_in as i128) - sent_est;
-            let delta_b_wide = obs_base - (prev_base as i128);
-            if let Ok(delta_b) = i64::try_from(delta_b_wide) {
-                self.sticky_tools
-                    .entry(agent)
-                    .or_default()
-                    .record_delta_b(delta_b, job.sent_bytes as usize);
-            }
-        }
         if let Some(seen) = job.decision.as_mut() {
             seen.finish(decision_ledger::End {
                 status: match &status {
@@ -7619,12 +7606,12 @@ impl Session {
                         }
                         Note::OpeningCacheTtl { .. } => {}
                         Note::InitMeta { tools, mcp, plugins } => {
-                            job.init_tools_count = Some(tools);
-                            job.init_mcp_count = Some(mcp);
-                            job.init_plugins_count = Some(plugins);
+                            job.init_tools_count = tools;
+                            job.init_mcp_count = mcp;
+                            job.init_plugins_count = plugins;
                         }
                         Note::Overage { using_overage, status } => {
-                            job.using_overage = Some(using_overage);
+                            job.using_overage = using_overage.or(job.using_overage);
                             if status.is_some() {
                                 job.overage_status = status;
                             }

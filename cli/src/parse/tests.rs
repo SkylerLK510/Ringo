@@ -3254,13 +3254,26 @@ fn claude_init_meta_ephemeral_ttl_and_overage_are_extracted_without_zero_fabrica
     .to_string();
     let notes = run(Style::Claude, &[&init, &rl, &a1, &a2]).1;
     assert!(notes.contains(&Note::InitMeta {
-        tools: 3,
-        mcp: 1,
-        plugins: 2
+        tools: Some(3),
+        mcp: Some(1),
+        plugins: Some(2)
     }));
     assert!(notes.contains(&Note::Overage {
-        using_overage: true,
+        using_overage: Some(true),
         status: Some("allowed_overage".into())
+    }));
+    // what an event leaves out stays unknown, and an empty list is a real zero
+    let sparse = r#"{"type":"system","subtype":"init","session_id":"s2","tools":[]}"#;
+    let allowed = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","overageStatus":"allowed"}}"#;
+    let quiet = run(Style::Claude, &[sparse, allowed]).1;
+    assert!(quiet.contains(&Note::InitMeta {
+        tools: Some(0),
+        mcp: None,
+        plugins: None
+    }));
+    assert!(quiet.contains(&Note::Overage {
+        using_overage: None,
+        status: Some("allowed".into())
     }));
     let ttl_notes: Vec<_> = notes
         .iter()

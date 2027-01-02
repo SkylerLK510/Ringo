@@ -988,8 +988,7 @@ impl Session {
                     }
                     crate::sticky_tools::hash_mcp_set(names)
                 };
-                let keep_sticky_tools = if sticky_mode.is_enabled() && resume.is_some() {
-                    let carried = self.context.get(&agent).copied().unwrap_or(0);
+                if sticky_mode.is_enabled() && resume.is_some() {
                     let last_job = self.jobs[..id - 1]
                         .iter()
                         .rev()
@@ -1014,15 +1013,10 @@ impl Session {
                         cli_ver,
                         None,
                     );
-                    st.should_keep_sticky(sticky_mode, carried)
-                } else {
-                    false
-                };
+                }
                 let mut deny: Vec<&str> = Vec::new();
-                if !edits
-                    && (self.mode == Mode::Read
-                        || !(keep_sticky_tools && sticky_mode == crate::sticky_tools::StickyMode::All))
-                {
+                // never loosened for the cache: what a turn may do is not a matter of cost
+                if !edits {
                     deny.extend(["Bash", "Edit", "Write", "NotebookEdit"]);
                 }
                 if !self.web_access {
@@ -1205,8 +1199,6 @@ impl Session {
                 let mcp_hash = crate::sticky_tools::hash_mcp_set(mcp_servers.keys().map(String::as_str));
                 let shape = if edits {
                     if cli_tools { "edit_cli" } else { "edit_full" }
-                } else if keep_sticky_tools {
-                    "read_sticky"
                 } else {
                     "read_lean"
                 };
@@ -1962,6 +1954,13 @@ fn resolve_program_path(program: &str) -> Option<std::path::PathBuf> {
         if candidate.is_file() {
             return Some(candidate);
         }
+        // as Windows itself looks a bare name up
+        if cfg!(windows) {
+            let exe = dir.join(format!("{program}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
     }
     None
 }
@@ -1980,49 +1979,36 @@ fn probe_agy_help_disable_slash(program: &str) -> bool {
     else {
         return false;
     };
-    // Drain stdout and stderr concurrently before waiting so large `--help` output cannot fill OS pipe buffers.
-    let stdout_handle = child.stdout.take().map(|mut s| {
+    // Both pipes are drained as the program runs, so a long help text cannot fill one, and read only until the
+    // deadline: something the program left running may hold them open long after it ended.
+    let (said, hear) = std::sync::mpsc::channel();
+    let pipes: [Option<Box<dyn Read + Send>>; 2] = [
+        child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+    ];
+    for mut pipe in pipes.into_iter().flatten() {
+        let said = said.clone();
         std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = s.read_to_string(&mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = s.read_to_string(&mut buf);
-            buf
-        })
-    });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut timed_out = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    timed_out = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                timed_out = true;
-                break;
-            }
-        }
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            let _ = said.send(String::from_utf8_lossy(&bytes).contains("--disable-slash-commands"));
+        });
     }
-    let out_a = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    let out_b = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    if timed_out {
+    drop(said);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut supported = false;
+    while let Ok(found) = hear.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        supported |= found;
+    }
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+        let _ = child.wait();
         return false;
     }
-    out_a.contains("--disable-slash-commands") || out_b.contains("--disable-slash-commands")
+    supported
 }
 
 /// Probes `agy --help` for literal `--disable-slash-commands`. Caches real binaries by
@@ -2162,6 +2148,13 @@ mod orient_tests {
             fs::set_permissions(&shim_no, fs::Permissions::from_mode(0o755)).unwrap();
             assert!(agy_supports_disable_slash_commands(&shim_yes.to_string_lossy()));
             assert!(!agy_supports_disable_slash_commands(&shim_no.to_string_lossy()));
+            // one that leaves something running with its output open is not waited for past the deadline
+            let lingering = dir.join("agy-lingering");
+            fs::write(&lingering, "#!/bin/sh\nsleep 30 &\necho 'usage: agy'\n").unwrap();
+            fs::set_permissions(&lingering, fs::Permissions::from_mode(0o755)).unwrap();
+            let asked = std::time::Instant::now();
+            assert!(!agy_supports_disable_slash_commands(&lingering.to_string_lossy()));
+            assert!(asked.elapsed() < std::time::Duration::from_secs(15));
             let _ = fs::remove_dir_all(&dir);
         }
     }

@@ -2569,41 +2569,6 @@ pub fn warm_gate_mode() -> WarmGateMode {
     }
 }
 
-/// Opt-in Arm B neutral-seed Codex fork primer (`RINGO_CODEX_FORK_PRIMER=0|1`, default `false`).
-pub fn codex_fork_primer_enabled() -> bool {
-    std::env::var("RINGO_CODEX_FORK_PRIMER")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-}
-
-/// RAII `0700` private `CODEX_HOME` directory for Arm B neutral-seed priming, cleaned up on Drop.
-pub struct CodexPrimerHome {
-    dir: std::path::PathBuf,
-}
-
-impl CodexPrimerHome {
-    pub fn create() -> Result<Self> {
-        let dir = py::mkdtemp("ringo-codex-primer-")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                .map_err(|e| Error::os(format!("chmod primer CODEX_HOME {}: {e}", dir.display())))?;
-        }
-        Ok(Self { dir })
-    }
-
-    pub fn path(&self) -> &std::path::Path {
-        &self.dir
-    }
-}
-
-impl Drop for CodexPrimerHome {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
 /// The shared state of one run_plan: replies, skipped passes, the warm-up gates and the stop after a failure.
 struct Plan<'p> {
     plan: &'p Value,
@@ -2665,13 +2630,6 @@ impl Plan<'_> {
         {
             g.wait(None);
         }
-        // Opt-in Arm B neutral-seed Codex fork primer (`RINGO_CODEX_FORK_PRIMER=1`, default-off):
-        // allocates a `0700` private CODEX_HOME (cleaned up on Drop) on the first call for a codex key.
-        let _primer_guard = if first && spec.style == "codex" && codex_fork_primer_enabled() {
-            CodexPrimerHome::create().ok()
-        } else {
-            None
-        };
         let result = self.attempts(label, p, message);
         if let Err(exc) = &result {
             let mut failures = lock(&self.failures);
@@ -4264,10 +4222,5 @@ mod tests {
         }
         assert!(backend("openai-plan@").is_err());
         assert!(backend("openai-plan@gpt-5/bogus").is_err());
-        let primer = CodexPrimerHome::create().expect("create 0700 primer home");
-        let p = primer.path().to_path_buf();
-        assert!(p.is_dir());
-        drop(primer);
-        assert!(!p.exists(), "CodexPrimerHome must clean up on Drop");
     }
 }

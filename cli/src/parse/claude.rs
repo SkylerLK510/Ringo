@@ -89,10 +89,9 @@ impl Parser {
                     if !s(e, "claude_code_version").is_empty() {
                         notes.push(Note::CliVersion(s(e, "claude_code_version").to_string()));
                     }
-                    let tools = e.get("tools").and_then(Value::as_array).map_or(0, Vec::len);
-                    let mcp = e.get("mcp_servers").and_then(Value::as_array).map_or(0, Vec::len);
-                    let plugins = e.get("plugins").and_then(Value::as_array).map_or(0, Vec::len);
-                    if tools > 0 || mcp > 0 || plugins > 0 {
+                    let count = |key: &str| e.get(key).and_then(Value::as_array).map(Vec::len);
+                    let (tools, mcp, plugins) = (count("tools"), count("mcp_servers"), count("plugins"));
+                    if tools.or(mcp).or(plugins).is_some() {
                         notes.push(Note::InitMeta { tools, mcp, plugins });
                     }
                 }
@@ -190,12 +189,9 @@ impl Parser {
                 if let Some(info) = e.get("rate_limit_info").filter(|i| i.is_object()) {
                     notes.push(Note::Limits(info.clone()));
                     let status_raw = s(info, "overageStatus");
-                    let using_overage = info
-                        .get("isUsingOverage")
-                        .and_then(Value::as_bool)
-                        .unwrap_or_else(|| status_raw.starts_with("allowed"));
-                    let overage_allows = status_raw.starts_with("allowed") || using_overage;
-                    if info.get("isUsingOverage").is_some() || !status_raw.is_empty() {
+                    let using_overage = info.get("isUsingOverage").and_then(Value::as_bool);
+                    let overage_allows = status_raw.starts_with("allowed") || using_overage == Some(true);
+                    if using_overage.is_some() || !status_raw.is_empty() {
                         notes.push(Note::Overage {
                             using_overage,
                             status: (!status_raw.is_empty()).then(|| status_raw.to_string()),
