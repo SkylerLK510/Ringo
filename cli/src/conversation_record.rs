@@ -351,7 +351,23 @@ impl Session {
         // The agent's measured base (what the cost model uses too), and what a conversation being replaced lets its
         // record add: a brand-new conversation saves nothing, so its record stays lean.
         let base = self.base_median(agent);
-        let mut cap = if resume.is_some() { record_cap(fills, base) } else { 0 };
+        let extra = if resume.is_some() {
+            self.assignment_extra(agent, resume.as_deref())
+        } else {
+            0
+        };
+        let extra_tokens = (extra as u64).div_ceil(4);
+        let mut cap = if resume.is_some() {
+            record_cap(fills, base).saturating_sub(extra)
+        } else {
+            0
+        };
+        let last_mine = lane
+            .iter()
+            .rev()
+            .find(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
+            .copied();
+        let idle_meas = self.idle_measurement(agent, last_mine);
         struct Candidate {
             fresh: bool,
             text: String,
@@ -381,6 +397,21 @@ impl Session {
                 || self.native_strict
                 || !command_outputs::read_rules(&outputs_file).is_empty());
         let brief = self.epoch_brief_enabled(agent.spec().adapter);
+        // Pre-render `<ringo_epoch_brief>` before candidate sizing so `record_est`, `half_size`, and rich refill
+        // all account for its exact byte cost.
+        let epoch_brief_data = if brief {
+            let ev_count = crate::session_evidence::SessionEvidenceStore::open(&self.dir).count_entries();
+            if !state_ledger.is_empty() || ev_count > 0 {
+                let tools = agent.spec().adapter.capabilities().native_tools_without_mcp || self.context_mcp_enabled();
+                let mut rendered = state_ledger.render_epoch_brief(id as u32, ev_count, Some(&self.repo), tools);
+                let receipt = state_ledger.verify_and_sign(&mut rendered, ev_count, Some(&self.repo));
+                Some((rendered.xml, receipt))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let build = |fresh: bool, rich: usize, limit: usize| -> Option<Candidate> {
             let turns = if fresh { &lane[..] } else { &unheard[..] };
             let restarted = fresh && self.carried(agent).is_some();
@@ -453,6 +484,9 @@ impl Session {
             if !self.turn_policy.handoff_instruction.is_empty() {
                 text = format!("{}\n\n{text}", self.turn_policy.handoff_instruction);
             }
+            if fresh && let Some((brief_xml, _)) = epoch_brief_data.as_ref() {
+                text = format!("{brief_xml}\n\n{text}");
+            }
             let about = (text.len() as u64).div_ceil(4); // the owner's message goes either way
             // a complete record rebuilt shorter names the whole one, and may be picked
             let notices = pointer.len() + if self.select_record { SELECT_NOTICE.len() } else { 0 };
@@ -503,12 +537,8 @@ impl Session {
         } else if !eligible {
             fills > threshold
         } else {
-            let mine: Vec<&&Job> = lane
-                .iter()
-                .filter(|j| matches!(j.kind, Kind::Agent { agent: a, .. } if a == agent))
-                .collect();
-            let last = mine.last();
-            let idle_s = self.idle_secs(agent, last.map(|j| **j));
+            let last = last_mine;
+            let idle_s = idle_meas.wall_idle_s;
             let ttl_s = self.effective_cache_ttl_s(agent).unwrap_or(u64::MAX);
             let open_edit_tx = self.edit_tx_guard && last.is_some_and(|j| !j.touched.is_empty() && !j.ran);
             let price = self.price_of(agent);
@@ -531,20 +561,13 @@ impl Session {
             {
                 fresh_built = build(true, 0, RECORD_BYTES);
             }
-            // With a task selected, a fresh start also carries the complete task assignment, where resuming
-            // carries only a delta (or nothing): the difference is part of what a fresh start sends, never a
-            // free suffix. Measured exactly (rendered, not persisted); an estimate only in its /4 token form.
-            let extra = fresh_built
-                .as_ref()
-                .map_or(0, |_| self.assignment_extra(agent, resume.as_deref()));
-            if extra > 0 {
+            if fresh_built.is_some() && extra > 0 {
                 notes.push(format!(
                     "ctx {}: a fresh start also sends the full task assignment, {extra} bytes more \
                                     than resuming (counted in the record estimate)",
                     agent.name()
                 ));
             }
-            let extra_tokens = (extra as u64).div_ceil(4);
             record_est = fresh_built.as_ref().map(|b| b.tokens + extra_tokens);
             signals.record = record_est.or(signals.record);
             let window = self.windows.get(&agent).copied().unwrap_or(0);
@@ -560,7 +583,7 @@ impl Session {
                 cap = adaptive_cap;
             }
             if let Some(standard) = fresh_built.as_ref()
-                && (v.action == context_policy::Action::Resume || standard.tokens > fills / 2)
+                && (v.action == context_policy::Action::Resume || (standard.tokens + extra_tokens) * 2 > fills)
             {
                 let limit = adaptive_cap.saturating_sub(standard.envelope_bytes);
                 if (MIN_ADAPTIVE_RECORD_BYTES..RECORD_BYTES).contains(&limit)
@@ -573,7 +596,7 @@ impl Session {
                     };
                     let compact_verdict =
                         context_policy::decide_with_edit_tx(&compact, threshold, window, open_edit_tx);
-                    if compact_verdict.action == context_policy::Action::Fresh && candidate.tokens <= fills / 2 {
+                    if compact_verdict.action == context_policy::Action::Fresh && size * 2 <= fills {
                         record_est = Some(size);
                         signals = compact;
                         v = compact_verdict;
@@ -598,7 +621,10 @@ impl Session {
             }
         };
         // the half-size guard below applies to any fresh start, so a verdict is compared after it, like the rule's
-        let fits = shortened_fits || fresh_built.as_ref().is_some_and(|b| b.tokens * 2 <= fills);
+        let fits = shortened_fits
+            || fresh_built
+                .as_ref()
+                .is_some_and(|b| (b.tokens + extra_tokens) * 2 <= fills);
         let proposal_fits = fresh_built.as_ref().map(|_| fits);
         let mut refused = None; // why a wanted fresh start was not picked, for the observation alone
         let picked = [want, false].into_iter().find_map(|fresh| {
@@ -611,7 +637,7 @@ impl Session {
                 refused = Some("no_record");
             }
             let built = built?;
-            let ok = !fresh || resume.is_none() || built.tokens * 2 <= fills;
+            let ok = !fresh || resume.is_none() || (built.tokens + extra_tokens) * 2 <= fills;
             if !ok {
                 refused = Some("half_size");
             }
@@ -622,14 +648,27 @@ impl Session {
         // `record_cap` (3/8 of fills less base, in tokens) and can neither undo the decision nor trip the half-size
         // guard, which the verdict and shadow lines above saw on the lean size.
         let mut picked = picked;
+        let refill_mode = std::env::var("RINGO_RECORD_REFILL")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase());
         if !shortened
             && resume.is_some()
+            && refill_mode.as_deref() != Some("lean")
             && let Some(candidate) = picked.as_ref().filter(|p| p.fresh)
             && cap > candidate.envelope_bytes
         {
             let lean = candidate.tokens;
-            if let Some(rich) = build(true, cap - candidate.envelope_bytes, RECORD_BYTES)
-                .filter(|r| r.tokens >= lean && r.tokens * 4 <= cap as u64 && r.tokens * 2 <= fills)
+            let rich_cap = if refill_mode.as_deref() == Some("half") {
+                cap.saturating_sub(candidate.envelope_bytes)
+                    .min(RECORD_BYTES.saturating_sub(128))
+                    / 2
+            } else {
+                cap - candidate.envelope_bytes
+            };
+            if rich_cap > 0
+                && let Some(rich) = build(true, rich_cap, RECORD_BYTES).filter(|r| {
+                    r.tokens >= lean && r.tokens * 4 <= cap as u64 && (r.tokens + extra_tokens) * 2 <= fills
+                })
             {
                 picked = Some(rich);
             }
@@ -639,49 +678,41 @@ impl Session {
         if let Some(candidate) = &mut picked {
             // Mirror the uncut record at `<session_dir>/record.md` so `ringo_hydrate(id="record.md")` works across turns.
             let _ = fs::write(self.dir.join("record.md"), &candidate.whole);
-            // On a fresh handoff, prepend the deterministic `<ringo_epoch_brief>` + ECC receipt whenever the session
-            // has recorded constraints, refuted hypotheses, or folded evidence (see `epoch_brief_enabled`).
-            if candidate.fresh && brief {
-                let ev_count = crate::session_evidence::SessionEvidenceStore::open(&self.dir).count_entries();
-                if !state_ledger.is_empty() || ev_count > 0 {
-                    // The local worker has the lookup tools built in; Claude and Codex only when they are mounted.
-                    let tools =
-                        agent.spec().adapter.capabilities().native_tools_without_mcp || self.context_mcp_enabled();
-                    let mut brief = state_ledger.render_epoch_brief(id as u32, ev_count, Some(&self.repo), tools);
-                    let receipt = state_ledger.verify_and_sign(&mut brief, ev_count, Some(&self.repo));
-                    let mut chain = crate::trace::TraceChain::open(&self.dir);
-                    let _ = chain.record(
-                        None,
-                        &format!("e{}-#{id}", self.trace.epoch.max(1)),
-                        0,
-                        crate::trace::SpanKind::EpochBriefFingerprinted,
-                        agent.name(),
-                        None,
-                        &format!(
-                            "fingerprinted <ringo_epoch_brief> constraints={} superseded={} refuted={} ev={}",
-                            receipt.active_constraints,
-                            receipt.superseded_listed,
-                            receipt.refuted_hypotheses,
-                            receipt.evidence_handles
-                        ),
-                        Vec::new(),
-                        Some(receipt.brief_sha256.clone()),
-                        None,
-                        Some(brief.xml.len()),
-                        None,
-                    );
-                    candidate.text = format!("{}\n\n{}", brief.xml, candidate.text);
-                    notes.push(format!(
-                        "ctx {}: attached <ringo_epoch_brief> (constraints={} superseded={} refuted={} ev={} ecc={} sha256={})",
-                        agent.name(),
+            // Record the trace span and note for the already-folded `<ringo_epoch_brief>` on a fresh handoff.
+            if candidate.fresh
+                && let Some((brief_xml, receipt)) = epoch_brief_data.as_ref()
+            {
+                let mut chain = crate::trace::TraceChain::open(&self.dir);
+                let _ = chain.record(
+                    None,
+                    &format!("e{}-#{id}", self.trace.epoch.max(1)),
+                    0,
+                    crate::trace::SpanKind::EpochBriefFingerprinted,
+                    agent.name(),
+                    None,
+                    &format!(
+                        "fingerprinted <ringo_epoch_brief> constraints={} superseded={} refuted={} ev={}",
                         receipt.active_constraints,
                         receipt.superseded_listed,
                         receipt.refuted_hypotheses,
-                        receipt.evidence_handles,
-                        if receipt.ecc_passed { "ok" } else { "fail" },
-                        &receipt.brief_sha256[..12.min(receipt.brief_sha256.len())]
-                    ));
-                }
+                        receipt.evidence_handles
+                    ),
+                    Vec::new(),
+                    Some(receipt.brief_sha256.clone()),
+                    None,
+                    Some(brief_xml.len()),
+                    None,
+                );
+                notes.push(format!(
+                    "ctx {}: attached <ringo_epoch_brief> (constraints={} superseded={} refuted={} ev={} ecc={} sha256={})",
+                    agent.name(),
+                    receipt.active_constraints,
+                    receipt.superseded_listed,
+                    receipt.refuted_hypotheses,
+                    receipt.evidence_handles,
+                    if receipt.ecc_passed { "ok" } else { "fail" },
+                    &receipt.brief_sha256[..12.min(receipt.brief_sha256.len())]
+                ));
             }
             if candidate.pins > 0 {
                 notes.push(format!(
@@ -771,6 +802,10 @@ impl Session {
                 record_estimate: record_est,
                 record_bytes: fresh.map(|p| (p.inline_bytes as u64, p.whole.len() as u64)),
                 previous,
+                wall_idle_s: idle_meas.wall_idle_s,
+                mono_idle_s: idle_meas.mono_idle_s,
+                idle_host_slept_s: idle_meas.idle_host_slept_s,
+                clock_jump: idle_meas.clock_jump,
             };
             let seen = decision_ledger::Observation::plan(&self.jobs[id - 1].dir, prior, plan);
             self.jobs[id - 1].decision = Some(seen);
@@ -1041,7 +1076,7 @@ impl Session {
             }
         }
         let bounded = limit < RECORD_BYTES;
-        let limit = limit - anchor.len();
+        let limit = limit.saturating_sub(anchor.len());
         let prepend = |text: String| {
             if anchor.is_empty() {
                 text
@@ -1069,7 +1104,7 @@ impl Session {
         } else {
             0
         };
-        let (lean, whole, lean_complete) = render(0, limit - older_room);
+        let (lean, whole, lean_complete) = render(0, limit.saturating_sub(older_room));
         let join = |a: &str, b: &str| match (a.is_empty(), b.is_empty()) {
             (true, _) => b.to_string(),
             (_, true) => a.trim_end().to_string(),
@@ -1078,13 +1113,17 @@ impl Session {
         // The turns before the restart keep the room the lean record leaves them (the owner's earlier words are
         // worth more than the later paragraphs of newer replies); the rich tier gets only what is left of the cap.
         let kept = carried_excerpt(before, limit.saturating_sub(lean.len() + separator.len()));
-        let reserved = anchor.len()
-            + if kept.trim_end().is_empty() {
-                0
-            } else {
-                kept.trim_end().len() + separator.len()
-            };
-        let rich = cap.min(RECORD_BYTES - 128).saturating_sub(reserved);
+        let kept_reserved = if kept.trim_end().is_empty() {
+            0
+        } else {
+            kept.trim_end().len() + separator.len()
+        };
+        // `cap` is already scoped to the record body (including anchor), while `limit` already had `anchor.len()`
+        // subtracted: avoid double-subtracting `anchor.len()` against `limit`.
+        let rich = cap
+            .min(RECORD_BYTES - 128)
+            .saturating_sub(anchor.len() + kept_reserved)
+            .min(limit.saturating_sub(kept_reserved));
         let (record, complete) = if rich > lean.len() {
             let (record, _, complete) = render(rich, limit);
             (record, complete)

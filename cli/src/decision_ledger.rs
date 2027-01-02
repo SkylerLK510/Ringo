@@ -57,6 +57,14 @@ pub(crate) struct Plan {
     pub record_bytes: Option<(u64, u64)>,
     /// Whether the agent has a previous read turn in this lane: without one, what the previous turn did is unknown.
     pub previous: bool,
+    /// Wall-clock idle seconds since the previous turn ended (None on backward clock jump or unknown).
+    pub wall_idle_s: Option<u64>,
+    /// Monotonic idle seconds since the previous turn ended (in-process only).
+    pub mono_idle_s: Option<u64>,
+    /// Estimated host sleep seconds during the idle gap (`awake::slept_secs`).
+    pub idle_host_slept_s: Option<u64>,
+    /// True when the system wall clock stepped backward since the previous turn ended.
+    pub clock_jump: bool,
 }
 
 /// How the job ended, from what the session already holds.
@@ -119,6 +127,10 @@ impl Observation {
                 "context_fill": plan.context_fill, "threshold": plan.threshold, "base_est": plan.base,
                 "record_est": plan.record_estimate,
                 "idle_s": s.and_then(|s| s.idle_s),
+                "wall_idle_s": plan.wall_idle_s,
+                "mono_idle_s": plan.mono_idle_s,
+                "idle_host_slept_s": plan.idle_host_slept_s,
+                "clock_jump": plan.clock_jump,
                 "cache_ttl_assumed_s": s.map(|s| s.ttl_s),
                 "cache_read_permille_assumed": s.map(|s| s.price.read_permille),
                 "rebuild_permille_assumed": s.map(|s| s.price.write_permille),
@@ -341,6 +353,10 @@ mod tests {
             record_estimate: None,
             record_bytes: None,
             previous: false,
+            wall_idle_s: None,
+            mono_idle_s: None,
+            idle_host_slept_s: None,
+            clock_jump: false,
         }
     }
 

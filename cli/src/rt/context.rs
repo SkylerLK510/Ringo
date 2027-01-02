@@ -620,6 +620,8 @@ pub fn changes(repo: &Path, mb: &str, head: &str) -> Result<Vec<Pair>> {
     let out = git(
         repo,
         &[
+            "-c",
+            "core.quotePath=false",
             "diff",
             "--no-ext-diff",
             "--no-textconv",
@@ -2511,10 +2513,30 @@ pub fn build_mode(
         window: changed_window,
         auto_need,
     };
+    let auto_dedupe_min = std::env::var("RINGO_AUTO_DEDUPE_MIN_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(1024);
+    let auto_post_dedupe = std::env::var("RINGO_AUTO_POST_DEDUPE_NEED")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
     if mode == "auto" {
         let (material, need) = _build(&repo, base, head, pr_text, budget, &mut objects, how(false, None))?;
         if need <= budget {
             return Ok(material);
+        }
+        if auto_post_dedupe && auto_dedupe_min > 0 {
+            let compact_how = How {
+                windowed: false,
+                structured: false,
+                compact: true,
+                window: changed_window,
+                auto_need: None,
+            };
+            let (deduped, deduped_need) = _build(&repo, base, head, pr_text, budget, &mut objects, compact_how)?;
+            if deduped_need <= budget && material.len().saturating_sub(deduped.len()) >= auto_dedupe_min {
+                return Ok(deduped);
+            }
         }
         let windowed = _build(&repo, base, head, pr_text, budget, &mut objects, how(true, Some(need)))?.0;
         if windowed.len() as i64 <= budget {

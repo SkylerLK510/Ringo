@@ -1449,6 +1449,12 @@ impl Session {
                 if let Some(conversation) = resume {
                     cmd.args(["--conversation", conversation]);
                 }
+                if agy_disable_slash_commands_enabled()
+                    && !agy_wants_slash_commands(&sent)
+                    && agy_supports_disable_slash_commands(&self.program(agent).to_string_lossy())
+                {
+                    cmd.arg("--disable-slash-commands");
+                }
                 input = Some(format!(
                     "{}\n",
                     serde_json::json!({"event": "user", "message": {"content": sent}})
@@ -1490,6 +1496,9 @@ impl Session {
                 }
                 if raw_owner_turn {
                     cmd.arg("--raw-user-prompt");
+                }
+                if local_answer_only_enabled() && !edits && resume.is_none() && raw_owner_turn {
+                    cmd.arg("--answer-only");
                 }
                 if self.native_tools {
                     cmd.arg("--native-tools");
@@ -1816,6 +1825,126 @@ impl Session {
         }
         Ok(Some(args))
     }
+}
+
+fn local_answer_only_enabled() -> bool {
+    std::env::var("RINGO_LOCAL_ANSWER_ONLY")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+fn agy_disable_slash_commands_enabled() -> bool {
+    std::env::var("RINGO_AGY_DISABLE_SLASH_COMMANDS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// True when the prompt invokes an agy slash command (e.g. `/review`, `/skill`, `/help`) so
+/// `--disable-slash-commands` must NOT be passed. Ignores filesystem paths like `/Users/...` or `/tmp/foo`.
+fn agy_wants_slash_commands(sent: &str) -> bool {
+    for line in sent.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix('/') {
+            let token = rest.split_whitespace().next().unwrap_or("");
+            if !token.is_empty()
+                && token.as_bytes()[0].is_ascii_alphabetic()
+                && !token.contains('/')
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+            {
+                return true;
+            }
+        }
+        for tok in trimmed.split_whitespace() {
+            if let Some(rest) = tok.strip_prefix('/')
+                && !rest.is_empty()
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && !rest.contains('/')
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+                && matches!(
+                    rest,
+                    "skill" | "skills" | "help" | "review" | "commit" | "compact" | "clear" | "plan"
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_program_path(program: &str) -> Option<std::path::PathBuf> {
+    let p = std::path::Path::new(program);
+    if p.components().count() > 1 || p.is_absolute() {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn probe_agy_help_disable_slash(program: &str) -> bool {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let Ok(mut child) = Command::new(program)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut s) = child.stdout.take() {
+        let _ = s.read_to_string(&mut out);
+    }
+    if let Some(mut s) = child.stderr.take() {
+        let _ = s.read_to_string(&mut out);
+    }
+    out.contains("--disable-slash-commands")
+}
+
+/// Probes `agy --help` for literal `--disable-slash-commands`. Caches real binaries in `OnceLock`,
+/// skipping the cache for small (`<= 4096 B`) wrapper scripts / test shims.
+fn agy_supports_disable_slash_commands(program: &str) -> bool {
+    static AGY_HELP_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let is_small_wrapper = resolve_program_path(program)
+        .and_then(|p| fs::metadata(p).ok())
+        .is_some_and(|m| m.len() <= 4096);
+    if is_small_wrapper {
+        return probe_agy_help_disable_slash(program);
+    }
+    *AGY_HELP_PROBE.get_or_init(|| probe_agy_help_disable_slash(program))
 }
 
 #[cfg(test)]

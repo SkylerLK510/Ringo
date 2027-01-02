@@ -85,8 +85,16 @@ impl Parser {
                     }
                 }
                 notes.push(Note::Session(s(e, "session_id").to_string()));
-                if !s(e, "claude_code_version").is_empty() && parent.is_none() {
-                    notes.push(Note::CliVersion(s(e, "claude_code_version").to_string()));
+                if parent.is_none() {
+                    if !s(e, "claude_code_version").is_empty() {
+                        notes.push(Note::CliVersion(s(e, "claude_code_version").to_string()));
+                    }
+                    let tools = e.get("tools").and_then(Value::as_array).map_or(0, Vec::len);
+                    let mcp = e.get("mcp_servers").and_then(Value::as_array).map_or(0, Vec::len);
+                    let plugins = e.get("plugins").and_then(Value::as_array).map_or(0, Vec::len);
+                    if tools > 0 || mcp > 0 || plugins > 0 {
+                        notes.push(Note::InitMeta { tools, mcp, plugins });
+                    }
                 }
                 if !s(e, "model").is_empty() {
                     if parent.is_none() {
@@ -181,8 +189,15 @@ impl Parser {
             ("rate_limit_event", _) => {
                 if let Some(info) = e.get("rate_limit_info").filter(|i| i.is_object()) {
                     notes.push(Note::Limits(info.clone()));
-                    let overage = s(info, "overageStatus").starts_with("allowed")
-                        || info.get("isUsingOverage") == Some(&Value::Bool(true));
+                    let status_raw = s(info, "overageStatus");
+                    let overage =
+                        status_raw.starts_with("allowed") || info.get("isUsingOverage") == Some(&Value::Bool(true));
+                    if info.get("isUsingOverage").is_some() || !status_raw.is_empty() {
+                        notes.push(Note::Overage {
+                            using_overage: overage,
+                            status: (!status_raw.is_empty()).then(|| status_raw.to_string()),
+                        });
+                    }
                     if s(info, "status") == "rejected" && !overage {
                         notes.extend(self.claude_limit(
                             LimitKind::Usage,
@@ -242,6 +257,19 @@ impl Parser {
                                         read: usage.get("cache_read_input_tokens").and_then(Value::as_u64),
                                         write: usage.get("cache_creation_input_tokens").and_then(Value::as_u64),
                                     });
+                                    let cc = usage.get("cache_creation");
+                                    let ephemeral_5m = cc
+                                        .and_then(|c| c.get("ephemeral_5m_input_tokens"))
+                                        .and_then(Value::as_u64);
+                                    let ephemeral_1h = cc
+                                        .and_then(|c| c.get("ephemeral_1h_input_tokens"))
+                                        .and_then(Value::as_u64);
+                                    if ephemeral_5m.is_some() || ephemeral_1h.is_some() {
+                                        notes.push(Note::OpeningCacheTtl {
+                                            ephemeral_5m,
+                                            ephemeral_1h,
+                                        });
+                                    }
                                 }
                                 notes.push(Note::Call);
                                 notes.push(Note::CallInput(t.input + t.cache_read + t.cache_write));

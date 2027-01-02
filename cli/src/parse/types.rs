@@ -246,6 +246,22 @@ pub enum Note {
         read: Option<u64>,
         write: Option<u64>,
     },
+    /// Optional 5m / 1h ephemeral cache creation token breakdown on the opening top-level assistant event (`None` when absent).
+    OpeningCacheTtl {
+        ephemeral_5m: Option<u64>,
+        ephemeral_1h: Option<u64>,
+    },
+    /// Counts reported in Claude's `system/init` event (`tools`, `mcp_servers`, `plugins`).
+    InitMeta {
+        tools: usize,
+        mcp: usize,
+        plugins: usize,
+    },
+    /// Provider overage billing status from `rate_limit_event` (`isUsingOverage`, `overageStatus`).
+    Overage {
+        using_overage: bool,
+        status: Option<String>,
+    },
     /// The agent is editing this file (as the agent reported it, usually an absolute path).
     Touched(String),
     /// The agent read this file (as the agent reported it, usually an absolute path): the working set of the turn.
