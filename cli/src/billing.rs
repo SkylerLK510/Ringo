@@ -811,11 +811,29 @@ fn has_credential_url(text: &str) -> bool {
             && !host.is_empty()
             && let Some((_, pass)) = userinfo.split_once(':')
             && !pass.is_empty()
+            && !stands_for_one(pass)
         {
             return true;
         }
     }
     false
+}
+
+/// Whether this is where a password goes, and not one: `${DB_PASS}`, `$DB_PASS`, `{password}` or `[REDACTED]`.
+fn stands_for_one(password: &str) -> bool {
+    let inside = |open: &str, close: char| {
+        password
+            .strip_prefix(open)
+            .and_then(|p| p.strip_suffix(close))
+            .is_some()
+    };
+    let variable = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    };
+    inside("${", '}') || inside("{", '}') || inside("[", ']') || password.strip_prefix('$').is_some_and(variable)
 }
 
 #[cfg(test)]
@@ -1061,6 +1079,11 @@ mod tests {
         assert!(typed_key("export DB_URL=\"mongodb+srv://me:s3cr3tPass@db.internal\""));
         assert!(!typed_key("DATABASE_URL=postgres://localhost:5432/development"));
         assert!(!typed_key("connect to postgres://db.internal:5432/prod"));
+        for written in ["${DB_PASS}", "$DB_PASS", "{password}", "[REDACTED]", "<password>"] {
+            let url = format!("postgres://app:{written}@localhost:5432/app");
+            assert!(!typed_key(&url), "{url}");
+        }
+        assert!(typed_key("postgres://app:$ecret@localhost:5432/app"));
         assert!(!typed_key("Authorization: Bearer short"));
         assert!(!typed_key("AKIA is the AWS prefix"));
         assert!(!typed_key(
