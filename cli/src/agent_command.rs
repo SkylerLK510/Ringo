@@ -972,6 +972,22 @@ impl Session {
                 // EnterPlanMode and ExitPlanMode, which Ringo does not serve. A trivial turn (Claude Code 2.1.316):
                 // read 16,547 tokens before, 11,984 after; write 17,133 before, 12,570 after.
                 let sticky_mode = crate::sticky_tools::StickyMode::from_env();
+                let planned_mcp_hash = {
+                    let mut names: Vec<&str> = servers.iter().map(|(name, _)| name.as_str()).collect();
+                    if can_ask {
+                        names.push("ringo");
+                    }
+                    if mount_ctx {
+                        names.push("ringo_ctx");
+                    }
+                    if mount_tools_mcp {
+                        names.push("ringo_tools");
+                    }
+                    if native_tools.is_some() {
+                        names.push(workbench::mcp::SERVER);
+                    }
+                    crate::sticky_tools::hash_mcp_set(names)
+                };
                 let keep_sticky_tools = if sticky_mode.is_enabled() && resume.is_some() {
                     let carried = self.context.get(&agent).copied().unwrap_or(0);
                     let last_job = self.jobs[..id - 1]
@@ -985,14 +1001,15 @@ impl Session {
                         .is_some_and(|(ttl, idle)| idle > ttl);
                     let is_read_with_connectors = self.mode == Mode::Read && (connectors || !servers.is_empty());
                     let cli_ver = last_job.and_then(|j| j.cli_version.as_deref());
+                    let connectors_paused = !self.paused_connectors.is_empty();
                     let st = self.sticky_tools.entry(agent).or_default();
                     st.check_invariants(
                         is_read_with_connectors,
-                        false,
+                        connectors_paused,
                         self.web_access,
                         idle_meas.clock_jump,
                         cold_idle,
-                        st.mcp_set_hash.clone().as_deref(),
+                        Some(planned_mcp_hash.as_str()),
                         chosen_model,
                         cli_ver,
                         None,
@@ -1002,7 +1019,10 @@ impl Session {
                     false
                 };
                 let mut deny: Vec<&str> = Vec::new();
-                if !edits && !(keep_sticky_tools && sticky_mode == crate::sticky_tools::StickyMode::All) {
+                if !edits
+                    && (self.mode == Mode::Read
+                        || !(keep_sticky_tools && sticky_mode == crate::sticky_tools::StickyMode::All))
+                {
                     deny.extend(["Bash", "Edit", "Write", "NotebookEdit"]);
                 }
                 if !self.web_access {
@@ -1192,13 +1212,12 @@ impl Session {
                 };
                 self.jobs[id - 1].mcp_set_hash = Some(mcp_hash.clone());
                 self.jobs[id - 1].tool_shape = Some(shape.to_string());
-                self.jobs[id - 1].prefix_bytes = self
-                    .last_base_parts
-                    .get(&agent)
-                    .map(|b| b.rules_bytes + b.workspace_bytes);
-                if let Some(st) = self.sticky_tools.get_mut(&agent) {
-                    st.active_tool_shape = Some(shape.to_string());
-                    st.mcp_set_hash = Some(mcp_hash);
+                let st = self.sticky_tools.entry(agent).or_default();
+                st.active_tool_shape = Some(shape.to_string());
+                st.mcp_set_hash = Some(mcp_hash);
+                st.web_access = Some(self.web_access);
+                if let Some(m) = chosen_model {
+                    st.model = Some(m.to_string());
                 }
                 if !mcp_servers.is_empty() {
                     cmd.arg("--mcp-config")
@@ -1362,6 +1381,7 @@ impl Session {
                 breakdown.rules_bytes = rules.as_ref().map_or(0, Vec::len);
                 let ws_bytes = ws_in_prefix.then(|| ws_ctx.map(|s| s.trim().as_bytes())).flatten();
                 breakdown.workspace_bytes = ws_bytes.map_or(0, |b| b.len());
+                self.jobs[id - 1].prefix_bytes = Some(breakdown.rules_bytes + breakdown.workspace_bytes);
                 self.last_base_parts.insert(agent, breakdown);
                 let cli_bytes = cli_hint.map(str::as_bytes);
                 let append = match (rules, &own, doc, ws_bytes, cli_bytes) {
@@ -1545,7 +1565,14 @@ impl Session {
                 if raw_owner_turn {
                     cmd.arg("--raw-user-prompt");
                 }
-                if local_answer_only_enabled() && !edits && resume.is_none() && raw_owner_turn {
+                if local_answer_only_enabled()
+                    && !edits
+                    && resume.is_none()
+                    && raw_owner_turn
+                    && !connectors
+                    && servers.is_empty()
+                    && !self.web_access
+                {
                     cmd.arg("--answer-only");
                 }
                 if self.native_tools {
@@ -1953,7 +1980,23 @@ fn probe_agy_help_disable_slash(program: &str) -> bool {
     else {
         return false;
     };
+    // Drain stdout and stderr concurrently before waiting so large `--help` output cannot fill OS pipe buffers.
+    let stdout_handle = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = s.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = s.read_to_string(&mut buf);
+            buf
+        })
+    });
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut timed_out = false;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -1961,38 +2004,59 @@ fn probe_agy_help_disable_slash(program: &str) -> bool {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return false;
+                    timed_out = true;
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return false;
+                timed_out = true;
+                break;
             }
         }
     }
-    let mut out = String::new();
-    if let Some(mut s) = child.stdout.take() {
-        let _ = s.read_to_string(&mut out);
+    let out_a = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let out_b = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    if timed_out {
+        return false;
     }
-    if let Some(mut s) = child.stderr.take() {
-        let _ = s.read_to_string(&mut out);
-    }
-    out.contains("--disable-slash-commands")
+    out_a.contains("--disable-slash-commands") || out_b.contains("--disable-slash-commands")
 }
 
-/// Probes `agy --help` for literal `--disable-slash-commands`. Caches real binaries in `OnceLock`,
-/// skipping the cache for small (`<= 4096 B`) wrapper scripts / test shims.
+/// Probes `agy --help` for literal `--disable-slash-commands`. Caches real binaries by
+/// `(resolved_path, len, mtime)`, bypassing the cache for small (`<= 4096 B`) wrapper scripts / test shims
+/// or when metadata is unavailable.
 fn agy_supports_disable_slash_commands(program: &str) -> bool {
-    static AGY_HELP_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let is_small_wrapper = resolve_program_path(program)
-        .and_then(|p| fs::metadata(p).ok())
-        .is_some_and(|m| m.len() <= 4096);
-    if is_small_wrapper {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::SystemTime;
+
+    type CacheKey = (PathBuf, u64, Option<SystemTime>);
+    static AGY_HELP_PROBE: OnceLock<Mutex<HashMap<CacheKey, bool>>> = OnceLock::new();
+
+    let Some(resolved) = resolve_program_path(program) else {
+        return probe_agy_help_disable_slash(program);
+    };
+    let Ok(meta) = fs::metadata(&resolved) else {
+        return probe_agy_help_disable_slash(program);
+    };
+    if meta.len() <= 4096 {
         return probe_agy_help_disable_slash(program);
     }
-    *AGY_HELP_PROBE.get_or_init(|| probe_agy_help_disable_slash(program))
+    let key: CacheKey = (resolved, meta.len(), meta.modified().ok());
+    let cache = AGY_HELP_PROBE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&cached) = guard.get(&key)
+    {
+        return cached;
+    }
+    let supported = probe_agy_help_disable_slash(program);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, supported);
+    }
+    supported
 }
 
 #[cfg(test)]

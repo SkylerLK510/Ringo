@@ -190,15 +190,18 @@ impl Parser {
                 if let Some(info) = e.get("rate_limit_info").filter(|i| i.is_object()) {
                     notes.push(Note::Limits(info.clone()));
                     let status_raw = s(info, "overageStatus");
-                    let overage =
-                        status_raw.starts_with("allowed") || info.get("isUsingOverage") == Some(&Value::Bool(true));
+                    let using_overage = info
+                        .get("isUsingOverage")
+                        .and_then(Value::as_bool)
+                        .unwrap_or_else(|| status_raw.starts_with("allowed"));
+                    let overage_allows = status_raw.starts_with("allowed") || using_overage;
                     if info.get("isUsingOverage").is_some() || !status_raw.is_empty() {
                         notes.push(Note::Overage {
-                            using_overage: overage,
+                            using_overage,
                             status: (!status_raw.is_empty()).then(|| status_raw.to_string()),
                         });
                     }
-                    if s(info, "status") == "rejected" && !overage {
+                    if s(info, "status") == "rejected" && !overage_allows {
                         notes.extend(self.claude_limit(
                             LimitKind::Usage,
                             info.get("resetsAt").and_then(Value::as_u64),

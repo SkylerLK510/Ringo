@@ -130,6 +130,8 @@ impl StickyState {
     }
 
     /// Checks all session-level invariants and invalidates if any changed.
+    /// Always updates all tracked state fields even when an invariant trips so subsequent turns do not
+    /// spuriously re-invalidate on stale state.
     #[allow(clippy::too_many_arguments)]
     pub fn check_invariants(
         &mut self,
@@ -143,60 +145,55 @@ impl StickyState {
         cli_version: Option<&str>,
         skills_hash: Option<&str>,
     ) {
+        let mut first_reason: Option<InvalidationReason> = None;
+        let mut trip = |reason: InvalidationReason| {
+            if first_reason.is_none() {
+                first_reason = Some(reason);
+            }
+        };
+
         if is_claude_read_with_connectors {
-            self.invalidate(InvalidationReason::ReadModeConnectors);
-            return;
+            trip(InvalidationReason::ReadModeConnectors);
         }
+        self.connectors_paused = connectors_paused;
         if connectors_paused {
-            self.connectors_paused = true;
-            self.invalidate(InvalidationReason::ConnectPause);
-            return;
+            trip(InvalidationReason::ConnectPause);
         }
-        self.connectors_paused = false;
         if let Some(prev_web) = self.web_access
             && prev_web != web_access
         {
-            self.web_access = Some(web_access);
-            self.invalidate(InvalidationReason::WebAccessFlip);
-            return;
+            trip(InvalidationReason::WebAccessFlip);
         }
         self.web_access = Some(web_access);
         if clock_jump {
-            self.invalidate(InvalidationReason::ClockJump);
-            return;
+            trip(InvalidationReason::ClockJump);
         }
         if cold_idle {
-            self.invalidate(InvalidationReason::ColdIdle);
-            return;
+            trip(InvalidationReason::ColdIdle);
         }
         if self.mcp_set_hash.as_deref() != mcp_set_hash {
             self.mcp_set_hash = mcp_set_hash.map(str::to_string);
-            self.invalidate(InvalidationReason::McpSetChanged);
-            return;
-        }
-        if let Some(m) = model
-            && self.model.as_deref().is_some_and(|prev| prev != m)
-        {
-            self.model = Some(m.to_string());
-            self.invalidate(InvalidationReason::ModelChanged);
-            return;
+            trip(InvalidationReason::McpSetChanged);
         }
         if let Some(m) = model {
+            if self.model.as_deref().is_some_and(|prev| prev != m) {
+                trip(InvalidationReason::ModelChanged);
+            }
             self.model = Some(m.to_string());
         }
-        if let Some(v) = cli_version
-            && self.cli_version.as_deref().is_some_and(|prev| prev != v)
-        {
-            self.cli_version = Some(v.to_string());
-            self.invalidate(InvalidationReason::CliVersionChanged);
-            return;
-        }
         if let Some(v) = cli_version {
+            if self.cli_version.as_deref().is_some_and(|prev| prev != v) {
+                trip(InvalidationReason::CliVersionChanged);
+            }
             self.cli_version = Some(v.to_string());
         }
         if self.skills_hash.as_deref() != skills_hash {
             self.skills_hash = skills_hash.map(str::to_string);
-            self.invalidate(InvalidationReason::SkillsChanged);
+            trip(InvalidationReason::SkillsChanged);
+        }
+
+        if let Some(reason) = first_reason {
+            self.invalidate(reason);
         }
     }
 }

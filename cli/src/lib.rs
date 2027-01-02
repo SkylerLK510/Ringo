@@ -6315,17 +6315,20 @@ impl Session {
         }
         // Record observed signed Delta B_obs into StickyState on small completed turns.
         if matches!(status, Status::Done)
+            && job.sent_bytes > 0
             && let Kind::Agent { agent, .. } = job.kind
             && let Some(&first_in) = job.call_inputs.first()
             && let Some(prev_base) = job.first_base
         {
-            let sent_est = job.sent_bytes / 4;
-            let obs_base = first_in.saturating_sub(sent_est) as i64;
-            let delta_b = obs_base - (prev_base as i64);
-            self.sticky_tools
-                .entry(agent)
-                .or_default()
-                .record_delta_b(delta_b, job.sent_bytes as usize);
+            let sent_est = (job.sent_bytes / 4) as i128;
+            let obs_base = (first_in as i128) - sent_est;
+            let delta_b_wide = obs_base - (prev_base as i128);
+            if let Ok(delta_b) = i64::try_from(delta_b_wide) {
+                self.sticky_tools
+                    .entry(agent)
+                    .or_default()
+                    .record_delta_b(delta_b, job.sent_bytes as usize);
+            }
         }
         if let Some(seen) = job.decision.as_mut() {
             seen.finish(decision_ledger::End {

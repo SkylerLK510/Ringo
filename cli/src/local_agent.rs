@@ -394,7 +394,12 @@ pub fn run_worker_with(
             {
                 Some(mut state) => {
                     // a conversation begun with answer-only or the other set of tools gets this route's system prompt
-                    if (state.native != cfg.native_tools || state.answer_only) && !state.messages.is_empty() {
+                    if (state.native != cfg.native_tools || state.answer_only)
+                        && state
+                            .messages
+                            .first()
+                            .is_some_and(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+                    {
                         state.messages.splice(..1, system_messages(cfg));
                     }
                     (state.id, state.messages)
@@ -787,8 +792,9 @@ pub fn run_worker_with(
         answer_only: false,
     };
     let path = threads_dir.join(format!("{thread_id}.json"));
-    let payload = serde_json::to_string(&state).unwrap_or_else(|_| "{}".into());
-    let _ = crate::state_file::replace(&path, payload.as_bytes());
+    if let Ok(payload) = serde_json::to_string(&state) {
+        let _ = crate::state_file::replace(&path, payload.as_bytes());
+    }
 
     let _ = emit(
         out,
@@ -1844,13 +1850,16 @@ fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool
             let mut dir = Some(parent.as_path());
             let root_canon = fs::canonicalize(cwd).ok();
             while let Some(d) = dir {
+                let d_canon = fs::canonicalize(d).ok();
+                if let (Some(r), Some(dc)) = (root_canon.as_ref(), d_canon.as_ref())
+                    && !dc.starts_with(r)
+                {
+                    break;
+                }
                 if is_other_file(d.join("conftest.py")) {
                     return true;
                 }
-                if root_canon
-                    .as_ref()
-                    .is_some_and(|r| fs::canonicalize(d).ok().as_ref() == Some(r))
-                {
+                if root_canon.as_ref().is_some_and(|r| d_canon.as_ref() == Some(r)) {
                     break;
                 }
                 dir = d.parent();
@@ -2047,6 +2056,16 @@ fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool
                 for (open, close) in [("\"", '"'), ("<", '>')] {
                     if let Some(rest) = after_inc.strip_prefix(open)
                         && let Some((hdr, _)) = rest.split_once(close)
+                        && !hdr.is_empty()
+                        && !hdr.starts_with('/')
+                        && !Path::new(hdr).components().any(|c| {
+                            matches!(
+                                c,
+                                std::path::Component::ParentDir
+                                    | std::path::Component::RootDir
+                                    | std::path::Component::Prefix(_)
+                            )
+                        })
                         && (is_other_file(parent.join(hdr)) || is_other_file(cwd.join(hdr)))
                     {
                         return true;
@@ -2057,16 +2076,21 @@ fn has_local_workspace_import(cwd: &Path, rel_path: &str, content: &str) -> bool
         // Ruby `require_relative`, PHP `require`/`include`, Shell `source`/`. ./`, SQL `\i`/`SOURCE`
         if matches!(ext.as_str(), "rb" | "php" | "sh" | "bash" | "zsh" | "sql") {
             let lower_line = line.to_ascii_lowercase();
-            if lower_line.starts_with("require_relative ")
-                || lower_line.starts_with("source ")
-                || line.starts_with(". ./")
-                || line.starts_with(". ../")
-                || line.starts_with("\\i ")
-                || (ext == "php"
-                    && ["require ", "require_once ", "include ", "include_once "]
-                        .iter()
-                        .any(|p| lower_line.starts_with(p)))
-            {
+            let starts_kw = |kw: &str| {
+                lower_line
+                    .strip_prefix(kw)
+                    .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '('))
+            };
+            let matched = match ext.as_str() {
+                "rb" => starts_kw("require_relative"),
+                "php" => ["require", "require_once", "include", "include_once"]
+                    .iter()
+                    .any(|kw| starts_kw(kw)),
+                "sh" | "bash" | "zsh" => starts_kw("source") || line.starts_with(". ./") || line.starts_with(". ../"),
+                "sql" => starts_kw("source") || line.starts_with("\\i "),
+                _ => false,
+            };
+            if matched {
                 return true;
             }
         }
@@ -2311,8 +2335,9 @@ fn run_answer_only_route(
         answer_only: true,
     };
     let path = threads_dir.join(format!("{thread_id}.json"));
-    let payload = serde_json::to_string(&state).unwrap_or_else(|_| "{}".into());
-    let _ = crate::state_file::replace(&path, payload.as_bytes());
+    if let Ok(payload) = serde_json::to_string(&state) {
+        let _ = crate::state_file::replace(&path, payload.as_bytes());
+    }
 
     let _ = emit(
         out,

@@ -687,16 +687,20 @@ fn strip_outer_fence(text: &str) -> Option<&str> {
     let trimmed = text.trim();
     let (first_line, rest) = trimmed.split_once('\n')?;
     let first = first_line.trim_end_matches('\r');
-    if !first.starts_with("```") {
+    let ticks = first.bytes().take_while(|&b| b == b'`').count();
+    if ticks < 3 {
         return None;
     }
+    let is_closing = |line: &str| {
+        let t = line.trim_end_matches('\r').trim();
+        t.len() >= ticks && t.bytes().all(|b| b == b'`')
+    };
     let (inner, last_line) = rest.rsplit_once('\n').unwrap_or(("", rest));
-    if last_line.trim_end_matches('\r').trim() != "```" {
+    if !is_closing(last_line) {
         return None;
     }
-    // Refuse to unwrap if an earlier standalone closing fence exists inside the payload (which indicates
-    // multiple fenced blocks rather than one outer wrapper).
-    if inner.split('\n').any(|l| l.trim_end_matches('\r').trim() == "```") {
+    // Refuse to unwrap if an earlier standalone closing fence of matching/longer length exists inside.
+    if inner.split('\n').any(is_closing) {
         return None;
     }
     Some(inner)
@@ -4500,7 +4504,6 @@ impl Work<'_> {
                     for r in fan_results {
                         new.push(r?);
                     }
-                    council_warmed_at = Some(std::time::Instant::now());
                 }
             } else {
                 for (i, prompt) in pending {

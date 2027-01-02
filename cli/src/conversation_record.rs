@@ -658,16 +658,19 @@ impl Session {
             && cap > candidate.envelope_bytes
         {
             let lean = candidate.tokens;
+            let base_cap = cap
+                .saturating_sub(candidate.envelope_bytes)
+                .min(RECORD_BYTES.saturating_sub(128));
             let rich_cap = if refill_mode.as_deref() == Some("half") {
-                cap.saturating_sub(candidate.envelope_bytes)
-                    .min(RECORD_BYTES.saturating_sub(128))
-                    / 2
+                base_cap / 2
             } else {
-                cap - candidate.envelope_bytes
+                base_cap
             };
             if rich_cap > 0
                 && let Some(rich) = build(true, rich_cap, RECORD_BYTES).filter(|r| {
-                    r.tokens >= lean && r.tokens * 4 <= cap as u64 && (r.tokens + extra_tokens) * 2 <= fills
+                    r.tokens >= lean
+                        && r.tokens.saturating_mul(4) <= cap as u64
+                        && r.tokens.saturating_add(extra_tokens).saturating_mul(2) <= fills
                 })
             {
                 picked = Some(rich);

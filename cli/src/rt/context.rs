@@ -2519,13 +2519,13 @@ pub fn build_mode(
         .unwrap_or(1024);
     let auto_post_dedupe = std::env::var("RINGO_AUTO_POST_DEDUPE_NEED")
         .ok()
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"));
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
     if mode == "auto" {
         let (material, need) = _build(&repo, base, head, pr_text, budget, &mut objects, how(false, None))?;
         if need <= budget {
             return Ok(material);
         }
-        if auto_post_dedupe && auto_dedupe_min > 0 {
+        if auto_post_dedupe {
             let compact_how = How {
                 windowed: false,
                 structured: false,

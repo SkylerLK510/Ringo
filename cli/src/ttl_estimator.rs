@@ -154,8 +154,9 @@ fn estimate_bucket(provider: &str, default_ttl_s: u64, obs: &[TtlObservation]) -
     let mut total_w = 0.0;
     let mut total_w_sq = 0.0;
 
+    let max_grid = *TTL_GRID.last().unwrap_or(&7200);
     for o in obs {
-        if !o.age_s.is_finite() || o.age_s < 0.0 {
+        if !o.age_s.is_finite() || o.age_s < 0.0 || o.idle_s > max_grid {
             continue;
         }
         let w = (-o.age_s / DECAY_TAU_S).exp();
@@ -214,18 +215,28 @@ fn estimate_bucket(provider: &str, default_ttl_s: u64, obs: &[TtlObservation]) -
         }
     }
 
-    // Raise check: if a grid point > default_ttl_s has strong survival evidence, raise to it.
+    // Raise check: step upward monotonically across grid points > default_ttl_s.
+    // 1-step raise requires n_eff >= 25 & WLB_1s95 >= 0.50; multi-step raises require n_eff >= 35 & WLB_2s95 >= 0.50.
+    // Stops at the first unproven intermediate bin so we never skip over a gap.
     if chosen == default_ttl_s {
+        let mut steps_above = 0usize;
         for (i, &g) in TTL_GRID.iter().enumerate() {
             if g <= default_ttl_s {
                 continue;
             }
+            steps_above += 1;
             let n_i = bin_n_eff[i];
             let (wlb_1s95, _) = wilson_bounds(fitted[i], n_i, Z_1S95);
             let (wlb_2s95, _) = wilson_bounds(fitted[i], n_i, Z_2S95);
-            let ok_raise = (n_i >= 25.0 && wlb_1s95 >= 0.50) || (n_i >= 35.0 && wlb_2s95 >= 0.50);
+            let ok_raise = if steps_above == 1 {
+                n_i >= 25.0 && wlb_1s95 >= 0.50
+            } else {
+                n_i >= 35.0 && wlb_2s95 >= 0.50
+            };
             if ok_raise {
                 chosen = chosen.max(g);
+            } else {
+                break;
             }
         }
     }
@@ -369,7 +380,7 @@ pub fn ingest_usage_rows(rows: &[serde_json::Value], now_unix: u64) -> TtlEstima
             .get("is_using_overage")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
-        let hit = first_cr.saturating_mul(2) >= first_in;
+        let hit = (first_cr as u128) * 2 >= (first_in as u128);
         by_provider.entry(agent.to_string()).or_default().push(TtlObservation {
             idle_s,
             hit,

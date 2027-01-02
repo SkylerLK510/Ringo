@@ -2165,16 +2165,17 @@ pub fn backend(spec: &str) -> Result<Backend> {
         const OPENAI_PLAN_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
         let mut argv = vec!["openai-plan".to_string()];
         if let Some(chosen) = spec.strip_prefix("openai-plan@") {
-            let (model, effort) = chosen.split_once('/').unwrap_or((chosen, ""));
-            let model = model.trim();
-            let effort = effort.trim();
+            let (model, effort, has_slash) = match chosen.rsplit_once('/') {
+                Some((m, e)) => (m.trim(), e.trim(), true),
+                None => (chosen.trim(), "", false),
+            };
             if model.is_empty() && effort.is_empty() {
                 return Err(Error::value(format!(
                     "backend {} names no model or effort after @",
                     py::repr(spec)
                 )));
             }
-            if !effort.is_empty() && !OPENAI_PLAN_EFFORTS.contains(&effort) {
+            if has_slash && (effort.is_empty() || !OPENAI_PLAN_EFFORTS.contains(&effort)) {
                 return Err(Error::value(format!(
                     "backend {}: the effort is one of {}",
                     py::repr(spec),
@@ -2650,6 +2651,15 @@ impl Plan<'_> {
         } else {
             (false, None)
         };
+        struct GateGuard<'a>(Option<&'a Event>);
+        impl Drop for GateGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(g) = self.0 {
+                    g.set();
+                }
+            }
+        }
+        let _gate_guard = GateGuard(if first { gate.as_ref() } else { None });
         if let Some(ref g) = gate
             && !first
         {
@@ -2669,9 +2679,6 @@ impl Plan<'_> {
                 failures.push(exc.clone());
             }
             self.stop.set();
-        }
-        if first && let Some(ref g) = gate {
-            g.set();
         }
         result
     }
