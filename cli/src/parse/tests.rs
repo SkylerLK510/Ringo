@@ -1581,6 +1581,31 @@ fn trace_records() {
 }
 
 #[test]
+fn research_says_what_it_is_doing_in_plain_words() {
+    let lines = [
+        r#"{"step":"gather","backend":"codex-search","status":"started"}"#,
+        r#"{"step":"verify","status":"checking","sources":12}"#,
+        r#"{"step":"write","backend":"codex-chatgpt","status":"started"}"#,
+    ];
+    let said: Vec<String> = run(Style::Trace, &lines)
+        .1
+        .into_iter()
+        .filter_map(|n| match n {
+            Note::Activity { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "Searching the web for sources",
+            "Opening 12 sources to check their quotes",
+            "Writing the report from the quotes it found"
+        ]
+    );
+}
+
+#[test]
 fn a_pipeline_says_the_cost_of_a_call_only_when_it_bills_a_key() {
     let call = |backend: &str, usage: &str| {
         let line = format!(r#"{{"step":"review","backend":"{backend}","status":"ok","usage":{usage}}}"#);

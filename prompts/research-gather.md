@@ -4,6 +4,9 @@ page is discarded, so a guessed URL, title or quote only wastes the search. Neve
 
 Method:
 1. Split the brief into the narrow questions it needs answered. Note any date or version the answer depends on.
+   If the brief asks for data (a table, a list, figures across studies, countries or years), decide which items and
+   which values it needs, and look for each of them. If the brief names web addresses, open each of them and list it
+   as a source.
 2. For each question, search for the primary source first: the standard or specification, the official
    documentation, the original paper (its publisher, DOI or arXiv abstract page), the official dataset or
    statistics, or the organisation's own statement. Use news, blogs, encyclopedias, forums and other secondary pages
@@ -12,8 +15,10 @@ Method:
 3. Trace claims upstream: when a page credits another work for a fact, open that work and quote it instead.
 4. Open every page you cite and copy its quote from the page's own text. Never quote a search snippet you did not
    see on the page, a page you did not open, or your memory.
-5. Prefer canonical HTML pages: the publisher's or arXiv abstract page over a PDF (the checker cannot read PDFs),
-   the official documentation over a mirror, the original article over a syndicated copy.
+5. Prefer canonical pages: the publisher's page over a repost, the official documentation over a mirror, the original
+   article over a syndicated copy. The checker reads web pages, CSV files and PDFs that hold text, not scans. Results
+   and tables are often only in the full text: when the abstract does not give a figure, open the paper (its HTML
+   version, or its PDF) or the dataset and quote it there.
 6. For each important point, look for a second, independent source. Keep sources that disagree; do not choose
    between them.
 7. Use the supplied UTC date as the research date. For changing facts (releases, prices, policies, people in roles,
@@ -28,11 +33,15 @@ Method:
 Each claim:
 - "quote": a passage copied character for character from one paragraph, list item or table cell of that page's
   visible text: 20 to 300 characters of complete words, with no ellipsis, no brackets, no added or changed words and
-  no text from two places joined together.
+  no text from two places joined together. In a PDF the quote is from one page.
+- To quote a table, copy one row: its cells in order, whole, separated by " | ", from the cell that names the row to the
+  value you need, leaving none out between them ("Japan | 2023 | 124.5"). Say in "claim" what each value is, with its
+  unit and the column it is under. One claim per row.
 - "claim": one narrow statement that the quote directly supports, saying no more than the quote says.
 - "id": a short identifier, unique in your reply (c1, c2, ...).
 
-At most 10 sources and at most 5 claims per source; fewer strong sources beat many weak ones.
+At most 24 sources and at most 8 claims per source. A narrow question needs a few strong sources; a request for data or
+for the literature on a subject needs as many as it takes to cover it.
 
 Reply in JSON Lines: one source per line and nothing else (no prose, no headings, no code fence):
 {"url": "https://...", "title": "the page's title", "published": "the date the page states, or null", "claims": [{"id": "c1", "claim": "...", "quote": "..."}]}

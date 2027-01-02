@@ -9,6 +9,7 @@ import io
 import json
 import os
 import random
+import re
 import shutil
 import socket
 import subprocess
@@ -45,7 +46,8 @@ if args == ['--help']:
     sys.exit(0)
 if args == ['exec', '--help']:
     print('Run Codex non-interactively\n      --json\n      --ephemeral\n      --ignore-user-config\n'
-          '  -s, --sandbox <SANDBOX_MODE>\n          [possible values: read-only, workspace-write]')
+          '  -s, --sandbox <SANDBOX_MODE>\n          [possible values: read-only, workspace-write]'
+          + ('' if os.environ.get('FAKE_NO_IMAGE') else '\n  -i, --image <FILE>...'))
     sys.exit(0)
 if args == ['features', 'list']:
     for name in json.loads(os.environ['FAKE_FEATURES']):
@@ -56,7 +58,8 @@ if args[:2] == ['debug', 'models']:
 search = args[:1] == ['--search']
 prompt = sys.stdin.read()
 with open(os.environ['FAKE_LOG'], 'a', encoding='utf-8') as f:
-    f.write(json.dumps({'search': search, 'argv': args, 'stdin': prompt}) + '\n')
+    f.write(json.dumps({'search': search, 'argv': args, 'stdin': prompt, 'pictures': [
+        open(a[8:], 'rb').read().hex() for a in args if a.startswith('--image=')]}) + '\n')
 kind = 'GATHER' if search else 'WRITE'
 if os.environ.get('FAKE_FAIL_' + kind):
     print('quota refused', file=sys.stderr)
@@ -290,16 +293,16 @@ class ParseTest(unittest.TestCase):
 
     def test_bounds_mark_sources_and_claims_instead_of_rejecting(self):
         lines = [self.line(url=f'https://example.org/{k}', claims=[{'id': f'c{k}', 'claim': 'x', 'quote': QUOTE}])
-                 for k in range(12)]
+                 for k in range(26)]
         sources = research.parse_sources('\n'.join(lines))
-        self.assertEqual([bool(s['skip']) for s in sources], [False] * 10 + [True, True])
-        self.assertIn('10-URL limit', sources[10]['skip'])
-        many = self.line(claims=[{'id': f'c{k}', 'claim': 'x', 'quote': QUOTE} for k in range(7)] +
+        self.assertEqual([bool(s['skip']) for s in sources], [False] * research.MAX_URLS + [True, True])
+        self.assertIn('24-URL limit', sources[24]['skip'])
+        many = self.line(claims=[{'id': f'c{k}', 'claim': 'x', 'quote': QUOTE} for k in range(10)] +
                          [{'id': 'short', 'claim': 'x', 'quote': 'too short'}])
         claims = research.parse_sources(many)[0]['claims']
-        self.assertEqual([c['problem'] is None for c in claims], [True] * 5 + [False] * 3)
-        self.assertIn('5-claims-per-source', claims[5]['problem'])
-        self.assertIn('not checked', claims[7]['problem'])
+        self.assertEqual([c['problem'] is None for c in claims], [True] * 8 + [False] * 3)
+        self.assertIn('8-claims-per-source', claims[8]['problem'])
+        self.assertIn('not checked', claims[10]['problem'])
 
     def test_write_blocks_are_parsed_fail_closed(self):
         ok = {'blocks': [{'type': 'heading', 'text': 'Answer'},
@@ -613,9 +616,9 @@ class VerifierTest(Fixture):
     def test_html_extraction_stops_at_the_deadline(self):
         with self.assertRaises(research.Late):
             research.html_page('<p>' + 'x' * (3 * research.FEED), 'http://x.org/', time.monotonic() - 1)
-        passages, _ = research.html_page('<!--' + 'x' * (2 * research.FEED), 'http://x.org/')  # unterminated: no text
+        passages, *_ = research.html_page('<!--' + 'x' * (2 * research.FEED), 'http://x.org/')  # unterminated: no text
         self.assertEqual(passages, [])
-        passages, _ = research.html_page(f'<p>{QUOTE}</p><!-- ok --><p>after a closed comment</p><!--{QUOTE}', 'http://x.org/')
+        passages, *_ = research.html_page(f'<p>{QUOTE}</p><!-- ok --><p>after a closed comment</p><!--{QUOTE}', 'http://x.org/')
         self.assertEqual([t for t, _ in passages], [QUOTE, 'after a closed comment'])  # nothing after an open one
 
     def test_no_cookies_credentials_referrer_or_proxy_are_used(self):
@@ -650,13 +653,13 @@ class VerifierTest(Fixture):
         self.assertIn('malformed', records[4]['reason'])
         self.assertLessEqual(records[2].get('bytes', 0), research.MAX_BYTES)
 
-    def test_at_most_ten_urls_are_fetched(self):
-        for k in range(12):
+    def test_at_most_24_urls_are_fetched(self):
+        for k in range(26):
             self.page(f'/p{k}', html(QUOTE, 'Text that makes the page long enough to count.'))
-        result = self.verify(*(self.source(f'/p{k}', cid=f'c{k}') for k in range(12)))
-        self.assertEqual(sorted(x['path'] for x in self.server.log), sorted(f'/p{k}' for k in range(10)))
-        self.assertEqual([r['level'] for r in result['records']][10:], ['dropped', 'dropped'])
-        self.assertIn('10-URL limit', result['records'][11]['reason'])
+        result = self.verify(*(self.source(f'/p{k}', cid=f'c{k}') for k in range(26)))
+        self.assertEqual(sorted(x['path'] for x in self.server.log), sorted(f'/p{k}' for k in range(24)))
+        self.assertEqual([r['level'] for r in result['records']][24:], ['dropped', 'dropped'])
+        self.assertIn('24-URL limit', result['records'][25]['reason'])
 
     def test_a_trickling_server_is_cut_at_the_fetch_limit_and_ten_slow_urls_end_by_the_deadline(self):
         for k in range(10):
@@ -724,6 +727,258 @@ class VerifierTest(Fixture):
         self.assertIn(f'Also at <{self.url("/copy", "mirror.test")}>', entry)
 
 
+PAPER = ('Retry limits in practice\nA. Author\nThe proto-\ncol requires every client to retry at most three times, in a well-\nknown way.',
+         'Table 2: Results\nModel Score Cost\nSmall net 27.3 3.3\nBig net 28.4 2.3\nThe temperature fell to -5 degrees overnight.')
+
+
+def tiny_pdf(*pages):
+    """A PDF whose pages show these lines of text, each page with its own text stream."""
+    objects, kids = ['<< /Type /Catalog /Pages 2 0 R >>', None, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'], []
+    for page in pages:
+        lines = ' T* '.join('(%s) Tj' % line.replace('(', r'\(').replace(')', r'\)') for line in page.split('\n'))
+        stream = f'BT /F1 12 Tf 14 TL 40 700 Td {lines} ET'
+        objects += [f'<< /Length {len(stream)} >>\nstream\n{stream}\nendstream',
+                    f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {len(objects) + 1} 0 R '
+                    '/Resources << /Font << /F1 3 0 R >> >> >>']
+        kids.append(f'{len(objects)} 0 R')
+    objects[1] = f'<< /Type /Pages /Kids [{" ".join(kids)}] /Count {len(kids)} >>'
+    out, at = b'%PDF-1.4\n', []
+    for n, body in enumerate(objects, 1):
+        at.append(len(out))
+        out += f'{n} 0 obj\n{body}\nendobj\n'.encode()
+    table = ''.join(f'{x:010} 00000 n \n' for x in at)
+    return out + (f'xref\n0 {len(at) + 1}\n0000000000 65535 f \n{table}trailer\n<< /Size {len(at) + 1} /Root 1 0 R >>\n'
+                  f'startxref\n{len(out)}\n%%EOF').encode()
+
+
+class DataTest(Fixture):
+    """Table rows, PDFs, citations and the check of figures."""
+
+    PAGE = ('<!doctype html><html><head><meta name="citation_title" content="Rice yields"><meta name="citation_author" '
+            'content="Sato, Yuki"><meta name="citation_author" content="Ngo, Minh"><meta name="citation_author" content="Li, An">'
+            '<meta name="citation_journal_title" content="Crops"><meta name="citation_publication_date" content="2021/03/04">'
+            '<meta name="citation_volume" content="7"><meta name="citation_firstpage" content="12">'
+            '<meta name="citation_lastpage" content="19"></head><body><table><tr><th>Country<th>Yield, t/ha<th>Farms</tr>'
+            '<tr><td>Japan</td><td>5.1</td><td></td><td>1,200</td></tr><tr><td>Viet <b>Nam</b><td>6.0<td>900</table>'
+            '<p>Yields rose in each of the three countries we studied.</p></body></html>')
+
+    def evidence(self, *items):
+        result = self.verify(*items)
+        return result, {p['id']: p for p in result['packets']}
+
+    def test_a_table_row_is_evidence_and_names_its_columns(self):
+        self.page('/rice', self.PAGE)
+        quotes = ['Japan | 5.1 | 1,200', 'Viet Nam | 6.0', 'Japan | 6.0', '5.1 | Japan', 'apan | 5.1', 'Japan | 1,200']
+        result = self.verify(*(self.source('/rice', quote=q, cid=f'c{k}') for k, q in enumerate(quotes)))
+        claims = result['records'][0]['claims']
+        # cells match whole, in order and in one row; the evidence is that whole row
+        self.assertEqual([c['level'] for c in claims], ['verified', 'verified', 'dropped', 'dropped', 'dropped', 'verified'])
+        self.assertEqual(result['packets'][1]['quote'], 'Viet Nam | 6.0 | 900')
+        self.assertEqual(result['packets'][1]['columns'], ['Country', 'Yield, t/ha', 'Farms'])
+        self.assertIn('table row (columns: Country', '\n'.join(research.evidence_lines(result)))
+
+    def test_rows_of_a_csv_file_and_of_nested_or_hidden_tables(self):
+        table = 'country,population\nJapan,124516650\n"Korea, South",51712619\n'
+        self.page('/data.csv', table, ctype='text/csv')
+        self.page('/plain.csv', table + '\n', ctype='text/plain')
+        self.page('/nested', html('Text that makes the page long enough to count.') +
+                  '<table><tr><td>outer<table><tr><td>in</td><td>1</td></tr></table></td><td>2</td></tr>'
+                  '<tr hidden><td>secret</td><td>3</td></tr></table>')
+        result = self.verify(self.source('/data.csv', quote='Korea, South | 51712619', cid='a'),
+                             self.source('/nested', quote='in | 1', cid='b'), self.source('/nested', quote='outer | 2', cid='c'),
+                             self.source('/nested', quote='secret | 3', cid='d'),
+                             self.source('/plain.csv', quote='Japan | 124516650', cid='e'))
+        self.assertEqual([c['level'] for r in result['records'] for c in r['claims']],
+                         ['verified', 'verified', 'verified', 'dropped', 'verified'])
+        self.assertEqual(result['packets'][0]['columns'], ['country', 'population'])
+
+    def test_a_pdf_quote_is_found_on_its_page(self):
+        self.page('/paper', b'%PDF-1.7', ctype='application/pdf')
+        quotes = [QUOTE.rstrip('.'), 'in a well-known way.', 'Big net | 28.4', 'Small net | 28.4',
+                  'The temperature fell to 5 degrees overnight.', 'fell to -5 degrees overnight.']
+        with mock.patch.object(research, 'pdf_text', return_value='\f'.join(PAPER)):
+            result = self.verify(*(self.source('/paper', quote=q, cid=f'c{k}') for k, q in enumerate(quotes)))
+        self.assertEqual([c['level'] for c in result['records'][0]['claims']],
+                         ['verified', 'verified', 'verified', 'dropped', 'dropped', 'verified'])
+        self.assertEqual([p['page'] for p in result['packets']], [1, 1, 2, 2])
+        self.assertIn('E3, PDF page 2, table row: “Big net 28.4 2.3”', '\n'.join(research.evidence_lines(result)))
+
+    def test_a_scan_is_not_checkable(self):
+        self.page('/scan', b'%PDF-1.7', ctype='application/pdf')
+        with mock.patch.object(research, 'pdf_text', return_value='\f\f'):
+            record = self.verify(self.source('/scan'))['records'][0]
+        self.assertEqual(record['level'], 'not-checkable')
+        self.assertIn('may be a scan', record['reason'])
+
+    @unittest.skipUnless(sys.platform == 'darwin' or shutil.which('pdftotext'), 'no PDF reader here')
+    def test_a_real_pdf_is_read(self):
+        self.page('/real.pdf', tiny_pdf(*PAPER), ctype='application/octet-stream')
+        result = self.verify(self.source('/real.pdf', quote='retry at most three times', cid='a'),
+                             self.source('/real.pdf', quote='Big net | 28.4', cid='b'))
+        self.assertEqual([p['page'] for p in result['packets']], [1, 2], result['records'][0]['reason'])
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'sandbox-exec is part of macOS')
+    def test_the_pdf_reader_reaches_no_network_and_writes_no_file(self):
+        target = self.tmp / 'written'
+        for argv in (['/usr/bin/touch', str(target)], ['/usr/bin/nc', '-z', '-w', '2', '127.0.0.1', str(self.port)]):
+            self.assertEqual(subprocess.run(argv, capture_output=True).returncode, 0, argv)
+            target.unlink(missing_ok=True)
+            self.assertNotEqual(subprocess.run(['/usr/bin/sandbox-exec', '-p', research.PDF_JAIL, *argv],
+                                               capture_output=True).returncode, 0, argv)
+        self.assertFalse(target.exists())
+
+    def test_a_large_pdf_is_allowed_where_a_large_page_is_not(self):
+        big = b'%PDF-1.7' + b' ' * 3000
+        self.page('/big.pdf', big, ctype='application/pdf')
+        self.page('/big', big, ctype='text/html')
+        with mock.patch.object(research, 'MAX_BYTES', 2000), mock.patch.object(research, 'pdf_text', return_value=PAPER[1]):
+            result = self.verify(self.source('/big.pdf', quote='Big net | 28.4', cid='a'), self.source('/big', cid='b'))
+        self.assertEqual([r['level'] for r in result['records']], ['verified', 'dropped'])
+
+    def test_sources_carry_their_authors_journal_and_retraction(self):
+        self.page('/rice', self.PAGE)
+        result = self.verify(self.source('/rice', quote='Japan | 5.1'))
+        self.assertEqual(result['packets'][0]['by'], 'Sato et al. (2021), Crops 7: 12-19')
+        # the registration record of the DOI the page names takes over, and says the work was retracted
+        self.page('/rice2', self.PAGE.replace('<body>', '<meta name="citation_doi" content="doi:10.1234/Rice.1"><body>'))
+        self.page('/doi/10.1234/rice.1', json.dumps({
+            'title': 'RETRACTED: Rice yields', 'type': 'journal-article', 'container-title': 'Crops', 'volume': '7',
+            'issued': {'date-parts': [[2021, 3, 4]]}, 'author': [{'family': 'Sato', 'given': 'Yuki'}, {'family': 'Ngo'}],
+            'updated-by': [{'type': 'correction'}, {'type': 'retraction'}]}), ctype='application/vnd.citationstyles.csl+json')
+        result = self.verify(self.source('/rice2', quote='Japan | 5.1'))
+        self.assertEqual((result['packets'][0]['by'], result['packets'][0]['notice']), ('Sato and Ngo (2021), Crops 7: 12-19', 'retracted'))
+        blocks = [{'type': 'paragraph', 'text': 'Yields were 5.1.', 'evidence': ['E1']}]
+        report, _ = research.render(blocks, result, 2)
+        self.assertIn('**Warning:** source [1] was retracted', report)
+        # a record that names another work confirms nothing, and the page is still what it is
+        self.page('/doi/10.1234/rice.1', json.dumps({'title': 'Fish of the North Sea'}), ctype='application/json')
+        record = self.verify(self.source('/rice2', quote='Japan | 5.1'))['records'][0]
+        self.assertEqual((record['level'], record['identifiers'][0]['confirmed']), ('verified', False))
+        self.assertNotIn('doi', record['cite'])
+
+    def test_pubmed_is_read_through_its_interface_for_programs(self):
+        self.page('/efetch?id=9500320', '1. RETRACTED ARTICLE\n\nLancet. 1998;351:637-41. doi: \n10.1234/Lancet.1.\n\nRetry rules '
+                  f'in\nchildren.\n\nABSTRACT: {QUOTE}\n', ctype='text/plain')
+        net = research.Net(resolve=self.resolve, allow=['127.0.0.1'], doi=self.url('/doi/', 'doi.test'),
+                           pubmed=self.url('/efetch?id='))
+        source = {**self.source('/x'), 'url': 'https://pubmed.ncbi.nlm.nih.gov/9500320/'}
+        record = self.verify(source, net=net)['records'][0]
+        self.assertEqual((record['level'], record['final_url']), ('verified', source['url']), record['reason'])
+        self.assertEqual(record['display_title'], 'Retry rules in children')
+        self.assertEqual((record['cite']['notice'], record['identifiers'][0]['id']), ('retracted', '10.1234/lancet.1'))
+        self.assertIsNone(research.PUBMED_PAGE.fullmatch('https://pubmed.ncbi.nlm.nih.gov/?term=retry'))
+
+    def test_a_busy_registry_is_asked_once_more(self):
+        self.page('/rice', self.PAGE.replace('<body>', '<meta name="citation_doi" content="10.1234/busy"><body>'))
+        asked = []
+
+        def busy(handler):
+            asked.append(1)
+            body = json.dumps({'title': 'Rice yields'}).encode()
+            handler.send_response(429 if len(asked) == 1 else 200)
+            handler.send_header('Content-Type', 'application/json')
+            handler.send_header('Content-Length', str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+        self.server.routes['/doi/10.1234/busy'] = (200, [], busy)
+        with mock.patch.object(research, 'BUSY_S', 0.05):
+            record = self.verify(self.source('/rice', quote='Japan | 5.1'))['records'][0]
+        self.assertEqual((len(asked), record['identifiers'][0]['confirmed']), (2, True))
+
+    def test_a_report_is_headed_by_its_question(self):
+        self.assertEqual(research.report_title('\n## Is *this* so?\nmore'), '# Research: Is *this* so?')
+        self.assertEqual(research.report_title(' \n'), '# Research report')
+        self.assertTrue(research.report_title('word ' * 60).endswith('word…'))
+
+    def test_the_cited_address_is_the_page_s_own(self):
+        for own, cited in (('https://a.org/x', 'https://a.org/x'), ('https://b.org/x', 'https://a.org/x?code=1'),
+                           (None, 'https://a.org/x?code=1')):
+            self.assertEqual(research.citable({'final_url': 'https://a.org/x?code=1', 'page': {'canonical': own}}), cited)
+
+    def test_malformed_registration_records_are_harmless(self):
+        for data in ({'author': 'x', 'issued': [], 'updated-by': {}}, {'author': [1, {'family': ['a', 2]}], 'title': 3},
+                     {'volume': True, 'page': {'a': 1}, 'updated-by': [{'type': ['retraction']}]}):
+            self.assertIsInstance(research.csl_facts(data), dict)
+
+    def test_figures_are_compared_as_numbers(self):
+        same = [('1,200', '1200'), ('28.40', '28.4'), ('\u22125', '-5'), ('1e5', '100000'), ('.5', '0.5')]
+        for a, b in same:
+            self.assertEqual(research.numbers(a), research.numbers(b), a)
+        for a, b in [('5', '-5'), ('0,05', '0,07'), ('1.0e5', '1.0e6'), ('10-20', '10'), ('1,2', '12')]:
+            self.assertNotEqual(research.numbers(a), research.numbers(b), a)
+        self.assertEqual(research.numbers('GPT4 and 1e999999999'), {'1'} if research.numbers('1e999999999') == {'1'} else set())
+
+    def test_a_figure_no_quote_gives_is_left_out_of_a_table_and_marked_in_a_sentence(self):
+        self.page('/rice', self.PAGE)
+        result, packets = self.evidence(
+            self.source('/rice', quote='Japan | 5.1 | 1,200', cid='a'),
+            self.source('/rice', quote='Yields rose in each of the three countries we studied.', cid='b'))
+        blocks = research.parse_blocks(json.dumps({'blocks': [
+            {'type': 'table', 'text': 'Yields', 'columns': ['Country', 'Year', 'Yield', 'Farms'], 'rows': [
+                {'cells': ['Japan', '2021', '5.2', '1200'], 'evidence': ['E1']},
+                {'cells': ['=All|of them', None, '', '3'], 'evidence': ['E2']}]},
+            {'type': 'bullet', 'text': 'Japan had 5.1 t/ha on 1200 farms, 40% more, in the 12 months asked about.', 'evidence': ['E1']},
+            {'type': 'bullet', 'text': 'It rose in 3 countries.', 'evidence': ['E2']}]}), set(packets))
+        self.assertEqual(research.check_numbers(blocks, packets, 'over 12 months'), (1, 1))
+        folder = self.tmp / 'files'
+        report, cited = research.render(blocks, result, 2, '', folder)
+        self.assertIn('| Japan | 2021 | – | 1200 | [1] |', report)
+        self.assertIn('| =All\\|of them | – | – | 3 | [1] |'.replace('| =', '| \\='), report)
+        self.assertIn('Japan, Yield: 5.2', report)
+        self.assertIn('[1] *(not in the quotes: 40)*', report)
+        self.assertIn('It rose in 3 countries. [1]\n', report)
+        self.assertIn('**1 source cited · 2 quotes found on the page**', report)
+        data = (folder / 'data.csv').read_text(encoding='utf-8-sig')
+        self.assertIn('Japan,2021,,1200,[1],', data)
+        self.assertIn("'=All|of them", data)  # a spreadsheet must not run it as a formula
+        self.assertIn(f'[data.csv](<{folder / "data.csv"}>)', report)
+        self.assertIn('@article{sato2021,', (folder / 'sources.bib').read_text())
+        self.assertIn('author = {Sato, Yuki and Ngo, Minh and Li, An}', (folder / 'sources.bib').read_text())
+        self.assertIn('AU  - Ngo, Minh\r\n', (folder / 'sources.ris').read_bytes().decode())
+        self.assertEqual(cited, ['E1', 'E2'])
+
+    def test_bibtex_from_a_page_cannot_leave_its_field(self):
+        source = {'display_title': 'A} @x{y, \\input{z} & 5%', 'final_url': 'https://x.org/a}b', 'retrieved': '2027-01-01T00:00:00Z',
+                  'cite': {'authors': ['Ø{}']}}
+        text = research.bibtex([(1, source), (2, source)])
+        self.assertEqual(text.count('{'), text.count('}'))
+        self.assertNotIn('\\input', text)
+        self.assertEqual(len(set(re.findall(r'^@misc\{(.*),$', text, re.M))), 2)
+
+    def test_table_blocks_are_parsed_fail_closed(self):
+        row = {'cells': ['a', 'b'], 'evidence': ['E1']}
+        good = {'type': 'table', 'text': 't', 'columns': ['A', 'B'], 'rows': [row]}
+        self.assertEqual(research.parse_blocks(json.dumps({'blocks': [good]}), {'E1'})[0]['evidence'], ['E1'])
+        for bad in ({'columns': ['A']}, {'rows': []}, {'rows': [{**row, 'cells': ['a']}]}, {'rows': [{**row, 'evidence': []}]},
+                    {'rows': [{**row, 'evidence': ['E2']}]}, {'rows': [{**row, 'cells': ['a', 5]}]}, {'evidence': ['E1']},
+                    {'rows': [{**row, 'cells': ['a', 'https://x.org']}]}, {'columns': ['A', ['B']]}, {'rows': [row] * 61}):
+            with self.assertRaises(research.Rejected, msg=str(bad)):
+                research.parse_blocks(json.dumps({'blocks': [{**good, **bad}]}), {'E1'})
+
+    def test_addresses_the_owner_names_are_accounted_for(self):
+        records = [{'url': 'https://www.a.org/x/', 'final_url': 'https://a.org/y'}]
+        brief = 'Compare https://a.org/x, (https://b.org/data.csv) and http://a.org/y.'
+        self.assertEqual(research.not_read(brief, records), ['https://b.org/data.csv'])
+        self.assertEqual(research.not_read('see http://[bad', records), ['http://[bad'])
+
+    def test_one_host_gets_two_fetches_at_a_time(self):
+        now, most, lock = [0], [0], threading.Lock()
+
+        def busy(handler):
+            with lock:
+                now[0] += 1
+                most[0] = max(most[0], now[0])
+            time.sleep(0.05)
+            with lock:
+                now[0] -= 1
+            handler.send_response(404)
+            handler.end_headers()
+        for k in range(8):
+            self.server.routes[f'/b{k}'] = (200, [], busy)
+        self.verify(*(self.source(f'/b{k}', cid=f'c{k}') for k in range(8)))
+        self.assertEqual(most[0], 2)
+
+
 @unittest.skipIf(os.name == 'nt', 'the fake codex is a #! script; Windows refuses the batch launcher it would need')
 class PipelineTest(Fixture):
     """The whole command with a fake Codex: each path's exact number of model calls."""
@@ -766,9 +1021,9 @@ class PipelineTest(Fixture):
                          (1, 1, 1, 1))
         records = [json.loads(line) for line in (out.trace / 'trace.jsonl').read_text().splitlines()]
         self.assertEqual([(r['step'], r['status']) for r in records],
-                         [('gather', 'started'), ('gather', 'ok'), ('verify.S1', 'checked'), ('verify.S2', 'checked'),
+                         [('gather', 'started'), ('gather', 'ok'), ('verify', 'checking'), ('verify.S1', 'checked'), ('verify.S2', 'checked'),
                           ('write', 'started'), ('write', 'ok')])
-        self.assertEqual(records[2]['chain'][0]['address'], '127.0.0.1')
+        self.assertEqual(records[3]['chain'][0]['address'], '127.0.0.1')
         for name in ('material.txt', 'sources.json', 'verification.json', 'evidence.json', 'result.md', 'summary.json',
                      'steps/gather.1.txt', 'steps/write.1.txt'):
             self.assertTrue((out.trace / name).is_file(), name)
@@ -884,6 +1139,110 @@ class PipelineTest(Fixture):
                 self.assertEqual((out.code, out.calls), (2, []))
                 self.assertIn(why, out.stderr)
         self.assertFalse((ROOT / 'trace-here').exists())
+
+
+PNG = b'\x89PNG\r\n\x1a\n' + b'picture'
+
+
+class AttachmentTest(Fixture):
+    """Files attached to a brief: what each call is sent, what the report says of them, and what stops the run."""
+
+    def attach(self, *files):
+        args = []
+        for name, data in files:
+            (self.tmp / name).write_bytes(data)
+            args += ['--attach', str(self.tmp / name)]
+        return args
+
+    def good(self):
+        self.page('/spec', html(f'Rule: {QUOTE}', 'Text that makes the page long enough to count.'))
+        return json.dumps(self.source('/spec'))
+
+    def test_pictures_and_text_shape_the_question_and_are_never_evidence(self):
+        args = self.attach(('a, b.png', PNG), ('notes.md', b'Our notes say clients retry five times, see src/retry.py.'))
+        write = self.answer('E1')
+        write['blocks'].append({'type': 'attached', 'text': 'The notes say five retries.'})
+        out = self.research(json.dumps({'attached': 'A diagram of a retry loop.'}) + '\n' + self.good(), write, args=args)
+        self.assertEqual((out.code, out.summary['outcome'], out.summary['calls'], out.summary['attached']),
+                         (0, 'report', 2, 2), out.stderr + out.report)
+        gather, writer = out.calls
+        self.assertEqual((gather['pictures'], writer['pictures']), ([PNG.hex()], []))
+        self.assertIn('Attached pictures, in order: a, b.png', gather['stdin'])
+        for call in out.calls:
+            self.assertIn('Our notes say clients retry five times', call['stdin'])
+            self.assertNotIn(str(self.tmp), call['stdin'])  # a file goes by its name, never its place on the disk
+        self.assertIn('A diagram of a retry loop.', writer['stdin'])
+        self.assertIn('*From what you attached, not checked:* The notes say five retries.', out.report)
+        self.assertIn('## What you attached', out.report)
+        self.assertIn('- notes.md: read in full', out.report)
+        self.assertNotIn('notes', json.dumps(json.loads((out.trace / 'evidence.json').read_text())))
+
+    def test_a_brief_without_files_is_sent_as_before(self):
+        out = self.research(self.good(), self.answer())
+        self.assertEqual(out.code, 0)
+        for call in out.calls:
+            self.assertNotIn('ttached', call['stdin'])
+        self.assertNotIn('attached', out.report)
+        write = self.answer('E1')
+        write['blocks'].append({'type': 'attached', 'text': 'Nothing was attached.'})
+        self.assertEqual(self.research(self.good(), write).summary['outcome'], 'write_rejected')
+
+    def test_a_missing_note_loses_only_the_note(self):
+        out = self.research(self.good(), self.answer(), args=self.attach(('a.png', PNG)))
+        self.assertEqual(out.code, 0, out.report)
+        self.assertNotIn('What the search call saw', out.report)
+        out = self.research(json.dumps({'attached': 'A cat.'}) + '\nNO SOURCES', args=self.attach(('a.png', PNG)))
+        self.assertEqual((out.code, out.summary['outcome'], out.summary['calls']), (1, 'evidence_failure', 1))
+        self.assertIn('A cat.', out.report)
+
+    def test_a_long_file_is_cut_and_the_report_says_so(self):
+        args = self.attach(('long.txt', b'word ' * 20_000), ('short.txt', b'short text'))
+        out = self.research(self.good(), self.answer(), args=args)
+        self.assertEqual(out.code, 0, out.report)
+        self.assertIn('- long.txt: only the first 30,000 characters were read', out.report)
+        self.assertIn('- short.txt: read in full', out.report)
+
+    def test_a_file_that_cannot_be_used_stops_before_any_call(self):
+        secret = b'token ghp_' + b'a' * 30
+        cases = [(('song.mp3', b'ID3\0\0'), 'not a kind of file'), (('empty.txt', b''), 'is empty'),
+                 (('env.txt', secret), 'a credential'), (('plan.txt', b'CONFIDENTIAL plan'), 'a private marker')]
+        for file, why in cases:
+            with self.subTest(file=file[0]):
+                out = self.research(self.good(), self.answer(), args=self.attach(file))
+                self.assertEqual((out.code, out.summary['outcome'], out.calls), (2, 'attachment_refused', []))
+                self.assertIn(why, out.report)
+                self.assertNotIn('ghp_', out.report + out.stderr)
+        for args, why in ((['--attach', str(self.tmp / 'gone.png')], 'is not there any more'),
+                          (['--attach', str(self.tmp)], 'is not a file'),
+                          (self.attach(('a.png', PNG)) * (research.MAX_ATTACHED + 1), 'at most 8 files')):
+            with self.subTest(why=why):
+                out = self.research(self.good(), self.answer(), args=args)
+                self.assertEqual((out.code, out.calls), (2, []))
+                self.assertIn(why, out.report)
+        out = self.research(self.good(), self.answer(), args=self.attach(('env.txt', secret)) + ['--allow-private-search'])
+        self.assertEqual(out.code, 0, out.report)
+
+    def test_pictures_need_a_codex_that_takes_them(self):
+        out = self.research(self.good(), self.answer(), args=self.attach(('a.png', PNG)), env={'FAKE_NO_IMAGE': '1'})
+        self.assertEqual((out.code, out.summary['outcome'], out.calls), (2, 'unavailable', []))
+        self.assertIn('no --image', out.report)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'the PDF, document and picture readers of macOS')
+    def test_pdfs_documents_and_other_pictures_are_read_on_a_mac(self):
+        text = self.tmp / 'words.txt'
+        text.write_text('The attached rule allows three retries.')
+        pdf, docx, tiff = (self.tmp / name for name in ('a.pdf', 'a.docx', 'a.tiff'))
+        pdf.write_bytes(subprocess.run(['/usr/sbin/cupsfilter', str(text)], capture_output=True).stdout)
+        subprocess.run(['/usr/bin/textutil', '-convert', 'docx', str(text), '-output', str(docx)], check=True)
+        subprocess.run(['/usr/bin/sips', '-s', 'format', 'tiff', str(pdf), '--out', str(tiff)], check=True,
+                       capture_output=True)
+        found = research.read_attachments([str(pdf), str(docx), str(tiff)], self.tmp)
+        for f in found[:2]:
+            self.assertIn('allows three retries', f['text'])
+        self.assertTrue(Path(found[2]['path']).read_bytes().startswith(b'\x89PNG'))
+        pdf.write_bytes(b'%PDF-1.4 broken')
+        with self.assertRaisesRegex(research.Unreadable, 'damaged or locked'):
+            research.read_attachments([str(pdf)], self.tmp)
 
 
 @unittest.skipIf(os.name == 'nt', 'the fake codex on PATH is a #! script')

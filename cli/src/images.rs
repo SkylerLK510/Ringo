@@ -20,6 +20,20 @@ pub fn has_images(text: &str) -> bool {
     text.contains(PREFIX)
 }
 
+/// `text` without its picture markers, and the pictures they name.
+pub fn split(text: &str) -> (String, Vec<PathBuf>) {
+    let (mut words, mut paths, mut rest) = (String::new(), Vec::new(), text);
+    while let Some((before, tail)) = rest.split_once(PREFIX)
+        && let Some((path, after)) = tail.split_once(']')
+    {
+        words.push_str(before);
+        paths.push(PathBuf::from(path));
+        rest = after;
+    }
+    words.push_str(rest);
+    (words.trim().to_string(), paths)
+}
+
 pub fn marker(path: &Path) -> String {
     format!("{PREFIX}{}]", path.display())
 }
@@ -386,6 +400,13 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn split_takes_the_pictures_out_of_the_words() {
+        let text = format!("What is {} this?", marker(Path::new("/a b/c.png")));
+        assert_eq!(split(&text), ("What is  this?".into(), vec!["/a b/c.png".into()]));
+        assert_eq!(split("plain [image:"), ("plain [image:".into(), vec![]));
     }
 
     #[test]
