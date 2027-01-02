@@ -836,7 +836,7 @@ fn find(rest: &str, from_grep: bool) -> Step {
 }
 
 /// The heredoc a line opens: what stands before `<<TAG`, and the tag.
-pub(super) fn heredoc(line: &str) -> Option<(&str, &str)> {
+pub(crate) fn heredoc(line: &str) -> Option<(&str, &str)> {
     let (before, tail) = line.rsplit_once("<<")?;
     let tag = tail.trim_start_matches('-').trim().trim_matches(['"', '\'']);
     let word = tag.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -846,7 +846,7 @@ pub(super) fn heredoc(line: &str) -> Option<(&str, &str)> {
 
 /// Whether `line` ends the text that `opener` opened with `<<tag`: the tag alone, at the start of the line or as far
 /// in as the opener is. One further in is text, as in a shell: a script being written may well hold one.
-pub(super) fn closes(line: &str, opener: &str, tag: &str) -> bool {
+pub(crate) fn closes(line: &str, opener: &str, tag: &str) -> bool {
     let lead = &opener[..opener.len() - opener.trim_start().len()];
     let line = line.trim_end();
     line == tag

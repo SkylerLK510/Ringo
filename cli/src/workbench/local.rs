@@ -112,7 +112,8 @@ pub fn from_call(name: &str, args: &Value) -> Option<String> {
             let new_body = new.strip_suffix('\n').unwrap_or(new);
             let combined = format!("{old_body}\n{new_body}");
             let tag = heredoc_tag(&combined);
-            if new_body.is_empty() {
+            // nothing at all deletes; a line break alone is a blank line in its place
+            if new.is_empty() {
                 format!("edit {path} <<{tag}\n{old_body}\n==>\n{tag}")
             } else {
                 format!("edit {path} <<{tag}\n{old_body}\n==>\n{new_body}\n{tag}")
@@ -305,6 +306,16 @@ mod tests {
         );
         assert_eq!(edited.len(), 1);
         assert_eq!(edited[0].label(), "edit a.py");
+        // a blank line in its place is not a deletion
+        let swap = |new: &str| {
+            from_call(
+                "edit_block",
+                &serde_json::json!({"path": "a.py", "old": "x = 1\n", "new": new}),
+            )
+            .unwrap()
+        };
+        assert_eq!(swap(""), "edit a.py <<RINGO_END\nx = 1\n==>\nRINGO_END");
+        assert_eq!(swap("\n"), "edit a.py <<RINGO_END\nx = 1\n==>\n\nRINGO_END");
         // Embedded bare `==>` in old_text is rejected so it cannot corrupt the heredoc split
         assert_eq!(
             from_call(

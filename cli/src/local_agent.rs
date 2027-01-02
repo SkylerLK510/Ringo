@@ -3132,27 +3132,54 @@ pub(crate) fn http_post_json_within(endpoint: &LocalEndpoint, body: &Value, limi
     post_json(endpoint, body, Some(Instant::now() + limit))
 }
 
-/// A stream whose reads all end at one deadline: a server that sends a byte at a time cannot stretch a call.
+/// How long a model server may send nothing before the call is given up.
+const QUIET_LIMIT: Duration = Duration::from_secs(300);
+/// How long one streamed answer may take in all, a slow model on a long answer included.
+const STREAM_LIMIT: Duration = Duration::from_secs(1800);
+/// The most one response may hold, head and framing included.
+const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A stream whose reads all end at one deadline and one size: a server that sends a byte at a time cannot stretch a
+/// call, and one that never stops cannot fill the memory.
 struct Until {
     stream: TcpStream,
     deadline: Option<Instant>,
+    room: u64,
+}
+
+impl Until {
+    fn new(stream: TcpStream, deadline: Option<Instant>) -> Self {
+        Self {
+            stream,
+            deadline,
+            room: MAX_RESPONSE_BYTES,
+        }
+    }
 }
 
 impl Read for Until {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let Some(deadline) = self.deadline else {
-            return self.stream.read(buf);
-        };
-        let late = || io::Error::new(io::ErrorKind::TimedOut, "no answer within the time limit");
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(late());
+        if self.room == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "the answer is too long"));
         }
-        self.stream.set_read_timeout(Some(left))?;
-        self.stream.read(buf).map_err(|e| match e.kind() {
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => late(),
-            _ => e,
-        })
+        let most = buf.len().min(usize::try_from(self.room).unwrap_or(usize::MAX));
+        let buf = &mut buf[..most];
+        let n = if let Some(deadline) = self.deadline {
+            let late = || io::Error::new(io::ErrorKind::TimedOut, "no answer within the time limit");
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(late());
+            }
+            self.stream.set_read_timeout(Some(left.min(QUIET_LIMIT)))?;
+            self.stream.read(buf).map_err(|e| match e.kind() {
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => late(),
+                _ => e,
+            })?
+        } else {
+            self.stream.read(buf)?
+        };
+        self.room -= n as u64;
+        Ok(n)
     }
 }
 
@@ -3182,7 +3209,7 @@ fn post_json(endpoint: &LocalEndpoint, body: &Value, deadline: Option<Instant>) 
 
     let mut stream = connect(&endpoint.host_port, deadline)
         .map_err(|e| format!("could not connect to local model server at {}: {e}", endpoint.host_port))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+    let _ = stream.set_read_timeout(Some(QUIET_LIMIT));
     let write_limit = deadline.map_or(Duration::from_secs(30), |d| {
         d.saturating_duration_since(Instant::now())
             .clamp(Duration::from_millis(1), Duration::from_secs(30))
@@ -3200,7 +3227,7 @@ fn post_json(endpoint: &LocalEndpoint, body: &Value, deadline: Option<Instant>) 
         .map_err(|e| format!("write HTTP request: {e}"))?;
     stream.flush().map_err(|e| format!("flush HTTP request: {e}"))?;
 
-    let mut reader = BufReader::new(Until { stream, deadline });
+    let mut reader = BufReader::new(Until::new(stream, deadline));
     let mut status_line = String::new();
     reader
         .read_line(&mut status_line)
@@ -3262,121 +3289,102 @@ fn read_chunked_body(reader: &mut impl BufRead) -> Result<Vec<u8>, String> {
         if size == 0 {
             break;
         }
-        let mut chunk = vec![0u8; size];
-        reader
-            .read_exact(&mut chunk)
+        // grown as it arrives, never by the size the server claims
+        let got = reader
+            .by_ref()
+            .take(size as u64)
+            .read_to_end(&mut out)
             .map_err(|e| format!("read chunk payload: {e}"))?;
-        out.extend_from_slice(&chunk);
+        if got < size {
+            return Err("read chunk payload: the connection closed early".into());
+        }
         let mut crlf = String::new();
         let _ = reader.read_line(&mut crlf);
     }
     Ok(out)
 }
 
-/// Incrementally filters streaming assistant deltas so live `partial` UI events show prose
-/// immediately while suppressing fenced workbench command blocks (` ```do `, ` ```ringo `, ` ```steps `).
+/// Lets the prose of a streamed answer through as it arrives and holds back its blocks of steps, by the rules
+/// `workbench::local::asked` reads them with.
 #[derive(Default)]
 struct PartialFilter {
-    in_suppressed_fence: bool,
-    at_line_start: bool,
-    started: bool,
+    /// Inside a block of steps.
+    block: bool,
+    /// Inside the text of an edit in that block, where a fence is the text's own: its opening line and its tag.
+    text_until: Option<(String, String)>,
+    /// Part of the line being written was already let through, so it opens no block.
+    mid_line: bool,
     pending: String,
 }
 
 impl PartialFilter {
-    fn is_workbench_fence_open(trimmed: &str) -> bool {
-        let Some(rest) = trimmed.strip_prefix("```") else {
-            return false;
-        };
-        let tag = rest.split_whitespace().next().unwrap_or("");
-        matches!(tag, "do" | "ringo" | "steps")
+    const TAGS: [&'static str; 3] = ["do", "ringo", "steps"];
+
+    fn opens(line: &str) -> bool {
+        line.trim()
+            .strip_prefix("```")
+            .is_some_and(|info| Self::TAGS.contains(&info.trim()))
     }
 
-    fn could_start_fence(trimmed: &str) -> bool {
-        trimmed.is_empty()
-            || "```do".starts_with(trimmed)
-            || "```ringo".starts_with(trimmed)
-            || "```steps".starts_with(trimmed)
-            || trimmed.starts_with("```do")
-            || trimmed.starts_with("```ringo")
-            || trimmed.starts_with("```steps")
+    /// Whether a line begun so may still turn out to open a block.
+    fn may_open(begun: &str) -> bool {
+        let begun = begun.trim_start();
+        if "```".starts_with(begun) {
+            return true;
+        }
+        let Some(info) = begun.strip_prefix("```").map(str::trim_start) else {
+            return false;
+        };
+        let word = info.trim_end();
+        Self::TAGS
+            .iter()
+            .any(|tag| *tag == word || word.len() == info.len() && tag.starts_with(word))
     }
 
     fn push(&mut self, chunk: &str) -> Option<String> {
-        if !self.started {
-            self.started = true;
-            self.at_line_start = true;
-        }
-        if chunk.is_empty() {
-            return None;
-        }
         self.pending.push_str(chunk);
         let mut visible = String::new();
-        loop {
-            if self.pending.is_empty() {
-                break;
-            }
-            if self.in_suppressed_fence {
-                let Some(nl) = self.pending.find('\n') else {
-                    break;
-                };
-                let line: String = self.pending.drain(..=nl).collect();
-                if line.trim().starts_with("```") {
-                    self.in_suppressed_fence = false;
+        while let Some(nl) = self.pending.find('\n') {
+            let line: String = self.pending.drain(..=nl).collect();
+            if std::mem::take(&mut self.mid_line) {
+                visible.push_str(&line);
+            } else if let Some((opener, tag)) = &self.text_until {
+                if crate::workbench::script::closes(&line, opener, tag) {
+                    self.text_until = None;
                 }
-                self.at_line_start = true;
-                continue;
-            }
-            if self.at_line_start {
-                let trimmed = self.pending.trim_start_matches([' ', '\t']);
-                if let Some(nl) = self.pending.find('\n') {
-                    let line: String = self.pending.drain(..=nl).collect();
-                    let line_trimmed = line.trim();
-                    if Self::is_workbench_fence_open(line_trimmed) {
-                        self.in_suppressed_fence = true;
-                    } else {
-                        visible.push_str(&line);
-                    }
-                    self.at_line_start = true;
-                    continue;
+            } else if self.block {
+                if line.trim() == "```" {
+                    self.block = false;
+                } else {
+                    self.text_until = crate::workbench::script::heredoc(line.trim_end())
+                        .map(|(_, tag)| tag.to_string())
+                        .map(|tag| (line, tag));
                 }
-                if Self::could_start_fence(trimmed) {
-                    break;
-                }
-                visible.push_str(&self.pending);
-                self.pending.clear();
-                self.at_line_start = false;
-                break;
-            }
-            if let Some(nl) = self.pending.find('\n') {
-                let piece: String = self.pending.drain(..=nl).collect();
-                visible.push_str(&piece);
-                self.at_line_start = true;
+            } else if Self::opens(&line) {
+                self.block = true;
             } else {
-                visible.push_str(&self.pending);
-                self.pending.clear();
-                break;
+                visible.push_str(&line);
             }
         }
-        if visible.is_empty() { None } else { Some(visible) }
+        if !self.block && !self.pending.is_empty() && (self.mid_line || !Self::may_open(&self.pending)) {
+            visible.push_str(&std::mem::take(&mut self.pending));
+            self.mid_line = true;
+        }
+        (!visible.is_empty()).then_some(visible)
     }
 
-    fn finish(mut self) -> Option<String> {
-        if self.in_suppressed_fence || self.pending.is_empty() {
-            return None;
-        }
-        let trimmed = self.pending.trim();
-        if self.at_line_start && Self::is_workbench_fence_open(trimmed) {
-            return None;
-        }
-        Some(std::mem::take(&mut self.pending))
+    fn finish(self) -> Option<String> {
+        (!self.block && !self.pending.is_empty() && !Self::opens(&self.pending)).then_some(self.pending)
     }
 }
 
-/// Incremental HTTP/1.1 `Transfer-Encoding: chunked` reader so SSE events stream as they arrive.
+/// Incremental HTTP/1.1 `Transfer-Encoding: chunked` reader so SSE events stream as they arrive. A body that stops
+/// before its last chunk is an error, not an end.
 struct ChunkedReader<R: BufRead> {
     inner: R,
     remaining: usize,
+    /// The line break after a chunk is still to be read: waiting for it must not hold the chunk back.
+    line_break: bool,
     done: bool,
 }
 
@@ -3385,6 +3393,7 @@ impl<R: BufRead> ChunkedReader<R> {
         Self {
             inner,
             remaining: 0,
+            line_break: false,
             done: false,
         }
     }
@@ -3395,36 +3404,35 @@ impl<R: BufRead> Read for ChunkedReader<R> {
         if self.done || buf.is_empty() {
             return Ok(0);
         }
-        while self.remaining == 0 {
+        let bad = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
+        let early = || io::Error::new(io::ErrorKind::UnexpectedEof, "the connection closed early");
+        if self.remaining == 0 {
+            if self.line_break {
+                let mut end = [0u8; 2];
+                self.inner.read_exact(&mut end)?;
+                if &end != b"\r\n" {
+                    return Err(bad("a chunk does not end where it said".into()));
+                }
+                self.line_break = false;
+            }
             let mut size_line = String::new();
-            let n = self.inner.read_line(&mut size_line)?;
-            if n == 0 {
+            if self.inner.read_line(&mut size_line)? == 0 {
+                return Err(early());
+            }
+            let hex = size_line.split(';').next().unwrap_or("").trim();
+            self.remaining = usize::from_str_radix(hex, 16).map_err(|e| bad(format!("bad chunk size '{hex}': {e}")))?;
+            if self.remaining == 0 {
                 self.done = true;
                 return Ok(0);
             }
-            let hex = size_line.trim().split(';').next().unwrap_or("").trim();
-            if hex.is_empty() {
-                continue;
-            }
-            let size = usize::from_str_radix(hex, 16)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad chunk size '{hex}': {e}")))?;
-            if size == 0 {
-                self.done = true;
-                return Ok(0);
-            }
-            self.remaining = size;
         }
         let to_read = buf.len().min(self.remaining);
         let n = self.inner.read(&mut buf[..to_read])?;
         if n == 0 {
-            self.done = true;
-            return Ok(0);
+            return Err(early());
         }
         self.remaining -= n;
-        if self.remaining == 0 {
-            let mut crlf = String::new();
-            let _ = self.inner.read_line(&mut crlf);
-        }
+        self.line_break = self.remaining == 0;
         Ok(n)
     }
 }
@@ -3442,13 +3450,14 @@ pub fn http_post_json_stream(
         obj.insert("stream".to_string(), Value::Bool(true));
         obj.insert("stream_options".to_string(), json!({"include_usage": true}));
     }
-    match post_json_stream_once(endpoint, &req_body, None, on_delta) {
+    let deadline = Some(Instant::now() + STREAM_LIMIT); // one for both tries
+    match post_json_stream_once(endpoint, &req_body, deadline, on_delta) {
         Ok(v) => Ok(v),
         Err((Some(400), _)) => {
             if let Some(obj) = req_body.as_object_mut() {
                 obj.remove("stream_options");
             }
-            post_json_stream_once(endpoint, &req_body, None, on_delta).map_err(|(_, msg)| msg)
+            post_json_stream_once(endpoint, &req_body, deadline, on_delta).map_err(|(_, msg)| msg)
         }
         Err((_, msg)) => Err(msg),
     }
@@ -3467,7 +3476,7 @@ fn post_json_stream_once(
             format!("could not connect to local model server at {}: {e}", endpoint.host_port),
         )
     })?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+    let _ = stream.set_read_timeout(Some(QUIET_LIMIT));
     let write_limit = deadline.map_or(Duration::from_secs(30), |d| {
         d.saturating_duration_since(Instant::now())
             .clamp(Duration::from_millis(1), Duration::from_secs(30))
@@ -3485,7 +3494,7 @@ fn post_json_stream_once(
         .map_err(|e| (None, format!("write HTTP request: {e}")))?;
     stream.flush().map_err(|e| (None, format!("flush HTTP request: {e}")))?;
 
-    let mut reader = BufReader::new(Until { stream, deadline });
+    let mut reader = BufReader::new(Until::new(stream, deadline));
     let mut status_line = String::new();
     reader
         .read_line(&mut status_line)
@@ -3565,41 +3574,66 @@ fn post_json_stream_once(
     Ok(v)
 }
 
-fn parse_sse_stream(reader: &mut impl BufRead, on_delta: &mut dyn FnMut(&str)) -> Result<Value, String> {
-    let mut content = String::new();
-    let mut tool_calls: std::collections::BTreeMap<usize, (String, String, String)> = std::collections::BTreeMap::new();
-    let mut finish_reason: Option<String> = None;
-    let mut usage: Option<Value> = None;
+/// The next whole JSON event of an SSE stream, or `None` once the server says it is done. An event may be spread over
+/// several `data:` lines; one that never becomes JSON is an error, as a piece of the answer would be missing unseen.
+fn next_sse_event(reader: &mut impl BufRead) -> Result<Option<Value>, String> {
+    let mut data = String::new();
     let mut line = String::new();
-
     loop {
         line.clear();
         let n = reader
             .read_line(&mut line)
             .map_err(|e| format!("read SSE stream: {e}"))?;
+        let text = line.trim();
+        if let Some(piece) = text.strip_prefix("data:").map(str::trim) {
+            if data.is_empty() && piece == "[DONE]" {
+                return Ok(None);
+            }
+            if !data.is_empty() {
+                data.push('\n');
+            }
+            data.push_str(piece);
+            if let Ok(event) = serde_json::from_str(&data) {
+                return Ok(Some(event));
+            }
+        } else if (text.is_empty() || n == 0) && !data.is_empty() {
+            return Err("the local model server sent an event that is not JSON, so its answer is incomplete".into());
+        }
         if n == 0 {
-            break;
+            return Err("the local model server closed the connection before its answer was complete".into());
         }
-        let trimmed = line.trim();
-        let Some(data) = trimmed.strip_prefix("data:") else {
-            continue;
+    }
+}
+
+fn parse_sse_stream(reader: &mut impl BufRead, on_delta: &mut dyn FnMut(&str)) -> Result<Value, String> {
+    let mut content = String::new();
+    let mut tool_calls: std::collections::BTreeMap<usize, (String, String, String)> = std::collections::BTreeMap::new();
+    let mut finish_reason: Option<String> = None;
+    let mut usage: Option<Value> = None;
+    let mut answered = false;
+
+    loop {
+        let chunk = match next_sse_event(reader) {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            // some servers close without `[DONE]`; only a finish reason says that the answer is whole
+            Err(_) if finish_reason.is_some() => break,
+            Err(e) => return Err(e),
         };
-        let data = data.trim();
-        if data.is_empty() {
-            continue;
+        if let Some(error) = chunk.get("error").filter(|e| !e.is_null()) {
+            let why = error["message"].as_str().or(error.as_str());
+            return Err(format!(
+                "local model server: {}",
+                why.map_or_else(|| error.to_string(), str::to_string)
+            ));
         }
-        if data == "[DONE]" {
-            break;
-        }
-        let Ok(chunk) = serde_json::from_str::<Value>(data) else {
-            continue;
-        };
         if let Some(u) = chunk.get("usage")
             && !u.is_null()
         {
             usage = Some(u.clone());
         }
         if let Some(choice) = chunk["choices"].as_array().and_then(|c| c.first()) {
+            answered = true;
             if let Some(fr) = choice["finish_reason"].as_str() {
                 finish_reason = Some(fr.to_string());
             }
@@ -3632,6 +3666,10 @@ fn parse_sse_stream(reader: &mut impl BufRead, on_delta: &mut dyn FnMut(&str)) -
                 }
             }
         }
+    }
+
+    if !answered {
+        return Err("the local model server ended its stream without an answer".into());
     }
 
     let mut msg = json!({
@@ -5465,6 +5503,60 @@ mod tests {
             shown.push_str(&tail);
         }
         assert_eq!(shown, "Let me check the file.\nFound it!");
+    }
+
+    #[test]
+    fn partial_filter_hides_a_block_however_it_is_cut_up() {
+        let whole = "Look:\n``` do\nwrite README.md <<END\n# Use\n```sh\nmake\n```\nEND\nrun make\n```\nThen `x`.\n```rust\nfn a() {}\n```\n```done\nno\n```";
+        let prose = "Look:\nThen `x`.\n```rust\nfn a() {}\n```\n```done\nno\n```";
+        for size in 1..=whole.len() {
+            let mut f = PartialFilter::default();
+            let mut shown = String::new();
+            for chunk in whole.as_bytes().chunks(size) {
+                shown.extend(f.push(std::str::from_utf8(chunk).unwrap()));
+            }
+            shown.extend(f.finish());
+            assert_eq!(shown, prose, "in pieces of {size}");
+        }
+    }
+
+    #[test]
+    fn a_broken_stream_is_an_error_never_a_whole_answer() {
+        let piece = |text: &str, end: &str| {
+            format!(
+                "data: {}\n\n",
+                json!({"choices": [{"delta": {"content": text}, "finish_reason": if end.is_empty() { Value::Null } else { end.into() }}]})
+            )
+        };
+        let read = |wire: &str| parse_sse_stream(&mut std::io::Cursor::new(wire.as_bytes()), &mut |_| {});
+        let begun = piece("```do\nrun make", "");
+
+        // cut off in the middle of a step: nothing may be run
+        assert!(read(&begun).unwrap_err().contains("before its answer was complete"));
+        assert!(
+            read(&format!(
+                "{begun}data: {{\"choi\n\n{}data: [DONE]\n\n",
+                piece("!", "stop")
+            ))
+            .is_err()
+        );
+        assert!(read("data: [DONE]\n\n").is_err());
+        let failed = format!("{begun}data: {{\"error\":{{\"message\":\"out of memory\"}}}}\n\ndata: [DONE]\n\n");
+        assert!(read(&failed).unwrap_err().contains("out of memory"));
+
+        // whole ones, in the shapes servers send them
+        assert!(read(&piece("hi", "stop")).is_ok());
+        assert!(read(&format!("{}data: [DONE]\n\n", piece("hi", ""))).is_ok());
+        let spread = "data: {\"choices\":\ndata: [{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
+        assert_eq!(read(spread).unwrap()["choices"][0]["message"]["content"], "hi");
+
+        // a chunk that stops short, or runs past its size
+        for wire in ["ff\r\ndata: x", "4\r\ndata: x\r\n0\r\n\r\n", "4\r\ndata\r\n"] {
+            let mut all = Vec::new();
+            let got = ChunkedReader::new(std::io::Cursor::new(wire.as_bytes())).read_to_end(&mut all);
+            assert!(got.is_err(), "{wire:?}");
+        }
+        assert!(read_chunked_body(&mut std::io::Cursor::new(b"ffffffffffffff\r\nab".as_slice())).is_err());
     }
 
     #[test]
