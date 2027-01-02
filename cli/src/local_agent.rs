@@ -20,6 +20,7 @@ pub const DEFAULT_LOCAL_PORT: u16 = 11434;
 pub const DEFAULT_LOCAL_PATH: &str = "/v1/chat/completions";
 pub const DEFAULT_LOCAL_MODEL: &str = "ringo-coder";
 pub const DEFAULT_LOCAL_WINDOW: u64 = 32_768;
+pub const DEFAULT_LOCAL_TEMPERATURE: f64 = 0.0;
 const MAX_TOOL_ROUNDS: usize = 12;
 /// How long one `run_command` may run before it and everything it started are killed
 /// (override with `RINGO_LOCAL_COMMAND_TIMEOUT_S`).
@@ -93,6 +94,7 @@ pub struct LocalWorkerConfig {
     pub endpoint: LocalEndpoint,
     pub model: String,
     pub window: u64,
+    pub temperature: f64,
     pub resume: Option<String>,
     pub allow_writes: bool,
     /// `run_command` is offered only when this is set (`--allow-commands` or `RINGO_LOCAL_COMMANDS=1`) and the mode is
@@ -157,6 +159,11 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(DEFAULT_LOCAL_WINDOW);
+    let mut temperature = std::env::var("RINGO_LOCAL_TEMPERATURE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|t| t.is_finite() && (0.0..=2.0).contains(t))
+        .unwrap_or(DEFAULT_LOCAL_TEMPERATURE);
     let mut resume: Option<String> = None;
     let mut allow_writes = false;
     let mut allow_commands = std::env::var("RINGO_LOCAL_COMMANDS")
@@ -204,6 +211,18 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
                     .ok_or("--window requires an integer")?
                     .parse::<u64>()
                     .map_err(|_| "--window must be a positive integer")?;
+            }
+            "--temperature" => {
+                i += 1;
+                let t = args
+                    .get(i)
+                    .ok_or("--temperature requires a number")?
+                    .parse::<f64>()
+                    .map_err(|_| "--temperature must be a number in 0.0..=2.0")?;
+                if !t.is_finite() || !(0.0..=2.0).contains(&t) {
+                    return Err("--temperature must be in 0.0..=2.0".into());
+                }
+                temperature = t;
             }
             "--resume" => {
                 i += 1;
@@ -279,6 +298,7 @@ fn parse_args(args: &[String]) -> Result<LocalWorkerConfig, String> {
         endpoint,
         model,
         window,
+        temperature,
         resume,
         allow_writes,
         allow_commands,
@@ -317,13 +337,23 @@ fn emit(out: &mut impl Write, v: &Value) -> io::Result<()> {
 }
 
 pub fn run_worker(cfg: &LocalWorkerConfig, out: &mut impl Write) -> Result<(), String> {
-    run_worker_with(cfg, out, |body| http_post_json(&cfg.endpoint, body))
+    run_worker_with_stream(cfg, out, |body, on_delta| {
+        http_post_json_stream(&cfg.endpoint, body, on_delta)
+    })
 }
 
 pub fn run_worker_with(
     cfg: &LocalWorkerConfig,
     out: &mut impl Write,
     mut post_json: impl FnMut(&Value) -> Result<Value, String>,
+) -> Result<(), String> {
+    run_worker_with_stream(cfg, out, |body, _| post_json(body))
+}
+
+fn run_worker_with_stream(
+    cfg: &LocalWorkerConfig,
+    out: &mut impl Write,
+    mut post_json: impl FnMut(&Value, &mut dyn FnMut(&str)) -> Result<Value, String>,
 ) -> Result<(), String> {
     use crate::trace::{RuntimeProvenance, SpanExtras, SpanKind, SpanTokens, TraceChain, sha256_hex};
     let turn_started = std::time::Instant::now();
@@ -437,7 +467,7 @@ pub fn run_worker_with(
                 adapter_sha256: std::env::var("RINGO_ADAPTER_SHA256").ok().filter(|s| !s.is_empty()),
                 system_prompt_sha256: sha256_hex(sys_prompt.as_bytes()),
                 endpoint: Some(format!("{}{}", cfg.endpoint.host_port, cfg.endpoint.path)),
-                temperature: Some("0.2".to_string()),
+                temperature: Some(cfg.temperature.to_string()),
                 seed: None,
                 num_ctx: Some(cfg.window),
                 max_tokens: None,
@@ -516,13 +546,22 @@ pub fn run_worker_with(
         );
     }
 
+    let repo_map = if cfg.resume.is_none() && !cfg.compact_handoff && !cfg.answer_only {
+        crate::agent_command::repo_orientation(&cfg.cwd)
+    } else {
+        None
+    };
     let preloaded_blocks =
         preload_small_named_files(cfg, &mut ledger, &mut chain, turn_span_id.clone(), &turn_uid, out);
-    let initial_user_content = if preloaded_blocks.is_empty() {
-        user_content
-    } else {
-        format!("{preloaded_blocks}\n\n{user_content}")
-    };
+    let mut initial_parts: Vec<String> = Vec::new();
+    if let Some(map) = repo_map {
+        initial_parts.push(map);
+    }
+    if !preloaded_blocks.is_empty() {
+        initial_parts.push(preloaded_blocks);
+    }
+    initial_parts.push(user_content);
+    let initial_user_content = initial_parts.join("\n\n");
     messages.push(json!({"role": "user", "content": initial_user_content}));
 
     let tools = build_tool_schemas(cfg.allow_writes, cfg.allow_writes && cfg.allow_commands);
@@ -537,7 +576,6 @@ pub fn run_worker_with(
     let mut usage_known = true;
     let mut final_reply = String::new();
     let mut nudged_unknown_tool = false;
-    let mut last_reminder_idx: Option<usize> = None;
 
     for round in 0..MAX_TOOL_ROUNDS {
         let _ = emit(
@@ -550,7 +588,7 @@ pub fn run_worker_with(
             "messages": messages,
             "tools": tools,
             "stream": false,
-            "temperature": 0.2
+            "temperature": cfg.temperature
         });
         if bench.is_some()
             && let Some(body) = body.as_object_mut()
@@ -559,7 +597,19 @@ pub fn run_worker_with(
         }
 
         let call_t0 = std::time::Instant::now();
-        let resp = post_json(&body)?;
+        let mut filter = PartialFilter::default();
+        let resp = post_json(&body, &mut |chunk| {
+            if let Some(visible) = filter.push(chunk)
+                && !visible.is_empty()
+            {
+                let _ = emit(out, &json!({"type": "partial", "text": visible}));
+            }
+        })?;
+        if let Some(tail) = filter.finish()
+            && !tail.is_empty()
+        {
+            let _ = emit(out, &json!({"type": "partial", "text": tail}));
+        }
         let call_ms = call_t0.elapsed().as_millis() as u64;
         let usage = &resp["usage"];
         let has_usage = usage["prompt_tokens"].is_u64() && usage["completion_tokens"].is_u64();
@@ -651,12 +701,11 @@ pub fn run_worker_with(
                 );
                 if round + 2 == MAX_TOOL_ROUNDS {
                     result.push_str("\n(No more steps after this: answer now, in plain words.)");
+                } else if round >= 1 && round + 1 < MAX_TOOL_ROUNDS {
+                    append_goal_reminder_suffix(&mut result, &cfg.prompt);
                 }
                 messages.push(json!({"role": "assistant", "content": asked.said}));
                 messages.push(json!({"role": "user", "content": result}));
-                if round >= 1 && round + 1 < MAX_TOOL_ROUNDS {
-                    append_post_tool_reminder(&mut messages, &mut last_reminder_idx, &cfg.prompt);
-                }
                 continue;
             }
             tool_calls.clear();
@@ -745,8 +794,15 @@ pub fn run_worker_with(
                 "content": tool_output
             }));
         }
-        if round >= 1 && round + 1 < MAX_TOOL_ROUNDS {
-            append_post_tool_reminder(&mut messages, &mut last_reminder_idx, &cfg.prompt);
+        if round >= 1
+            && round + 1 < MAX_TOOL_ROUNDS
+            && let Some(last_msg) = messages.last_mut()
+            && last_msg["role"].as_str() == Some("tool")
+            && let Some(existing) = last_msg["content"].as_str()
+        {
+            let mut updated = existing.to_string();
+            append_goal_reminder_suffix(&mut updated, &cfg.prompt);
+            last_msg["content"] = Value::String(updated);
         }
     }
     let _ = chain.record(
@@ -2021,7 +2077,7 @@ fn run_answer_only_route(
     turn_uid: &str,
     turn_started: std::time::Instant,
     out: &mut impl Write,
-    mut post_json: impl FnMut(&Value) -> Result<Value, String>,
+    mut post_json: impl FnMut(&Value, &mut dyn FnMut(&str)) -> Result<Value, String>,
 ) -> Result<(), String> {
     use crate::trace::{SpanExtras, SpanKind, SpanTokens, sha256_hex};
 
@@ -2064,11 +2120,15 @@ fn run_answer_only_route(
         "model": cfg.model,
         "messages": messages,
         "stream": false,
-        "temperature": 0.2
+        "temperature": cfg.temperature
     });
 
     let call_t0 = std::time::Instant::now();
-    let resp = post_json(&body)?;
+    let resp = post_json(&body, &mut |chunk| {
+        if !chunk.is_empty() {
+            let _ = emit(out, &json!({"type": "partial", "text": chunk}));
+        }
+    })?;
     let call_ms = call_t0.elapsed().as_millis() as u64;
     let usage = &resp["usage"];
     let has_usage = usage["prompt_tokens"].is_u64() && usage["completion_tokens"].is_u64();
@@ -2444,24 +2504,20 @@ fn extract_reminder_question(prompt: &str) -> String {
     }
 }
 
-/// Repeats the user's original question right after the latest tool results on multi-round chains so
-/// small local models stay anchored on the goal. Tracks the injected reminder by index so a user prompt
-/// starting with the reminder prefix can never be deleted.
-fn append_post_tool_reminder(messages: &mut Vec<Value>, last_reminder_idx: &mut Option<usize>, prompt: &str) {
+/// Appends the user's original question to the tail of the latest tool/workbench result on
+/// multi-round chains without mutating or deleting earlier messages, preserving LLM KV prefix
+/// caching across every round.
+fn append_goal_reminder_suffix(text: &mut String, prompt: &str) {
     let body = extract_reminder_question(prompt);
     if body.is_empty() {
         return;
     }
-    if let Some(idx) = last_reminder_idx.take()
-        && idx < messages.len()
-    {
-        messages.remove(idx);
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
     }
-    *last_reminder_idx = Some(messages.len());
-    messages.push(json!({
-        "role": "user",
-        "content": format!("{POST_TOOL_REMINDER_PREFIX}{body}")
-    }));
+    text.push('\n');
+    text.push_str(POST_TOOL_REMINDER_PREFIX);
+    text.push_str(&body);
 }
 
 fn build_tool_schemas(allow_writes: bool, allow_commands: bool) -> Vec<Value> {
@@ -3217,6 +3273,400 @@ fn read_chunked_body(reader: &mut impl BufRead) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Incrementally filters streaming assistant deltas so live `partial` UI events show prose
+/// immediately while suppressing fenced workbench command blocks (` ```do `, ` ```ringo `, ` ```steps `).
+#[derive(Default)]
+struct PartialFilter {
+    in_suppressed_fence: bool,
+    at_line_start: bool,
+    started: bool,
+    pending: String,
+}
+
+impl PartialFilter {
+    fn is_workbench_fence_open(trimmed: &str) -> bool {
+        let Some(rest) = trimmed.strip_prefix("```") else {
+            return false;
+        };
+        let tag = rest.split_whitespace().next().unwrap_or("");
+        matches!(tag, "do" | "ringo" | "steps")
+    }
+
+    fn could_start_fence(trimmed: &str) -> bool {
+        trimmed.is_empty()
+            || "```do".starts_with(trimmed)
+            || "```ringo".starts_with(trimmed)
+            || "```steps".starts_with(trimmed)
+            || trimmed.starts_with("```do")
+            || trimmed.starts_with("```ringo")
+            || trimmed.starts_with("```steps")
+    }
+
+    fn push(&mut self, chunk: &str) -> Option<String> {
+        if !self.started {
+            self.started = true;
+            self.at_line_start = true;
+        }
+        if chunk.is_empty() {
+            return None;
+        }
+        self.pending.push_str(chunk);
+        let mut visible = String::new();
+        loop {
+            if self.pending.is_empty() {
+                break;
+            }
+            if self.in_suppressed_fence {
+                let Some(nl) = self.pending.find('\n') else {
+                    break;
+                };
+                let line: String = self.pending.drain(..=nl).collect();
+                if line.trim().starts_with("```") {
+                    self.in_suppressed_fence = false;
+                }
+                self.at_line_start = true;
+                continue;
+            }
+            if self.at_line_start {
+                let trimmed = self.pending.trim_start_matches([' ', '\t']);
+                if let Some(nl) = self.pending.find('\n') {
+                    let line: String = self.pending.drain(..=nl).collect();
+                    let line_trimmed = line.trim();
+                    if Self::is_workbench_fence_open(line_trimmed) {
+                        self.in_suppressed_fence = true;
+                    } else {
+                        visible.push_str(&line);
+                    }
+                    self.at_line_start = true;
+                    continue;
+                }
+                if Self::could_start_fence(trimmed) {
+                    break;
+                }
+                visible.push_str(&self.pending);
+                self.pending.clear();
+                self.at_line_start = false;
+                break;
+            }
+            if let Some(nl) = self.pending.find('\n') {
+                let piece: String = self.pending.drain(..=nl).collect();
+                visible.push_str(&piece);
+                self.at_line_start = true;
+            } else {
+                visible.push_str(&self.pending);
+                self.pending.clear();
+                break;
+            }
+        }
+        if visible.is_empty() { None } else { Some(visible) }
+    }
+
+    fn finish(mut self) -> Option<String> {
+        if self.in_suppressed_fence || self.pending.is_empty() {
+            return None;
+        }
+        let trimmed = self.pending.trim();
+        if self.at_line_start && Self::is_workbench_fence_open(trimmed) {
+            return None;
+        }
+        Some(std::mem::take(&mut self.pending))
+    }
+}
+
+/// Incremental HTTP/1.1 `Transfer-Encoding: chunked` reader so SSE events stream as they arrive.
+struct ChunkedReader<R: BufRead> {
+    inner: R,
+    remaining: usize,
+    done: bool,
+}
+
+impl<R: BufRead> ChunkedReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            remaining: 0,
+            done: false,
+        }
+    }
+}
+
+impl<R: BufRead> Read for ChunkedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
+        while self.remaining == 0 {
+            let mut size_line = String::new();
+            let n = self.inner.read_line(&mut size_line)?;
+            if n == 0 {
+                self.done = true;
+                return Ok(0);
+            }
+            let hex = size_line.trim().split(';').next().unwrap_or("").trim();
+            if hex.is_empty() {
+                continue;
+            }
+            let size = usize::from_str_radix(hex, 16)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad chunk size '{hex}': {e}")))?;
+            if size == 0 {
+                self.done = true;
+                return Ok(0);
+            }
+            self.remaining = size;
+        }
+        let to_read = buf.len().min(self.remaining);
+        let n = self.inner.read(&mut buf[..to_read])?;
+        if n == 0 {
+            self.done = true;
+            return Ok(0);
+        }
+        self.remaining -= n;
+        if self.remaining == 0 {
+            let mut crlf = String::new();
+            let _ = self.inner.read_line(&mut crlf);
+        }
+        Ok(n)
+    }
+}
+
+/// Streaming HTTP/1.1 SSE client for local OpenAI-compatible servers (MLX, Ollama, llama.cpp, vLLM).
+/// Emits content deltas via `on_delta` as they arrive and reassembles a standard chat-completion JSON.
+/// Automatically falls back to plain JSON responses or retries once without `stream_options` on HTTP 400.
+pub fn http_post_json_stream(
+    endpoint: &LocalEndpoint,
+    body: &Value,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<Value, String> {
+    let mut req_body = body.clone();
+    if let Some(obj) = req_body.as_object_mut() {
+        obj.insert("stream".to_string(), Value::Bool(true));
+        obj.insert("stream_options".to_string(), json!({"include_usage": true}));
+    }
+    match post_json_stream_once(endpoint, &req_body, None, on_delta) {
+        Ok(v) => Ok(v),
+        Err((Some(400), _)) => {
+            if let Some(obj) = req_body.as_object_mut() {
+                obj.remove("stream_options");
+            }
+            post_json_stream_once(endpoint, &req_body, None, on_delta).map_err(|(_, msg)| msg)
+        }
+        Err((_, msg)) => Err(msg),
+    }
+}
+
+fn post_json_stream_once(
+    endpoint: &LocalEndpoint,
+    body: &Value,
+    deadline: Option<Instant>,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<Value, (Option<u16>, String)> {
+    let payload = serde_json::to_string(body).map_err(|e| (None, format!("serialize request: {e}")))?;
+    let mut stream = connect(&endpoint.host_port, deadline).map_err(|e| {
+        (
+            None,
+            format!("could not connect to local model server at {}: {e}", endpoint.host_port),
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+    let write_limit = deadline.map_or(Duration::from_secs(30), |d| {
+        d.saturating_duration_since(Instant::now())
+            .clamp(Duration::from_millis(1), Duration::from_secs(30))
+    });
+    let _ = stream.set_write_timeout(Some(write_limit));
+
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: text/event-stream, application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        endpoint.path,
+        endpoint.host_port,
+        payload.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| (None, format!("write HTTP request: {e}")))?;
+    stream.flush().map_err(|e| (None, format!("flush HTTP request: {e}")))?;
+
+    let mut reader = BufReader::new(Until { stream, deadline });
+    let mut status_line = String::new();
+    reader
+        .read_line(&mut status_line)
+        .map_err(|e| (None, format!("read HTTP status: {e}")))?;
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+
+    let mut chunked = false;
+    let mut is_sse = false;
+    loop {
+        let mut header = String::new();
+        let n = reader
+            .read_line(&mut header)
+            .map_err(|e| (None, format!("read HTTP header: {e}")))?;
+        if n == 0 || header == "\r\n" || header == "\n" {
+            break;
+        }
+        let lower = header.to_ascii_lowercase();
+        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+            chunked = true;
+        }
+        if lower.starts_with("content-type:") && lower.contains("text/event-stream") {
+            is_sse = true;
+        }
+    }
+
+    if !(200..300).contains(&status_code) {
+        let raw_body = if chunked {
+            read_chunked_body(&mut reader).map_err(|e| (Some(status_code), e))?
+        } else {
+            let mut buf = Vec::new();
+            let _ = reader.read_to_end(&mut buf);
+            buf
+        };
+        let body_text = String::from_utf8_lossy(&raw_body);
+        return Err((
+            Some(status_code),
+            format!("local model HTTP {status_code}: {}", body_text.trim()),
+        ));
+    }
+
+    if is_sse {
+        let val = if chunked {
+            let mut sse_reader = BufReader::new(ChunkedReader::new(reader));
+            parse_sse_stream(&mut sse_reader, on_delta)
+        } else {
+            parse_sse_stream(&mut reader, on_delta)
+        };
+        return val.map_err(|e| (Some(status_code), e));
+    }
+
+    // Plain JSON fallback when server ignores `stream: true`
+    let raw_body = if chunked {
+        read_chunked_body(&mut reader).map_err(|e| (Some(status_code), e))?
+    } else {
+        let mut buf = Vec::new();
+        reader
+            .read_to_end(&mut buf)
+            .map_err(|e| (Some(status_code), format!("read HTTP body: {e}")))?;
+        buf
+    };
+    let body_text = String::from_utf8_lossy(&raw_body);
+    let v: Value = serde_json::from_str(&body_text).map_err(|e| {
+        (
+            Some(status_code),
+            format!("invalid JSON from local model server: {e} (body: {})", body_text.trim()),
+        )
+    })?;
+    if let Some(s) = v["choices"][0]["message"]["content"].as_str()
+        && !s.is_empty()
+    {
+        on_delta(s);
+    }
+    Ok(v)
+}
+
+fn parse_sse_stream(reader: &mut impl BufRead, on_delta: &mut dyn FnMut(&str)) -> Result<Value, String> {
+    let mut content = String::new();
+    let mut tool_calls: std::collections::BTreeMap<usize, (String, String, String)> = std::collections::BTreeMap::new();
+    let mut finish_reason: Option<String> = None;
+    let mut usage: Option<Value> = None;
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("read SSE stream: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        let Some(data) = trimmed.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() {
+            continue;
+        }
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        if let Some(u) = chunk.get("usage")
+            && !u.is_null()
+        {
+            usage = Some(u.clone());
+        }
+        if let Some(choice) = chunk["choices"].as_array().and_then(|c| c.first()) {
+            if let Some(fr) = choice["finish_reason"].as_str() {
+                finish_reason = Some(fr.to_string());
+            }
+            let delta = &choice["delta"];
+            if let Some(piece) = delta["content"].as_str()
+                && !piece.is_empty()
+            {
+                content.push_str(piece);
+                on_delta(piece);
+            }
+            if let Some(tcs) = delta["tool_calls"].as_array() {
+                for tc in tcs {
+                    let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                    let entry = tool_calls.entry(idx).or_default();
+                    if let Some(id) = tc["id"].as_str()
+                        && !id.is_empty()
+                    {
+                        entry.0 = id.to_string();
+                    }
+                    if let Some(name) = tc["function"]["name"].as_str()
+                        && !name.is_empty()
+                    {
+                        entry.1.push_str(name);
+                    }
+                    if let Some(args) = tc["function"]["arguments"].as_str()
+                        && !args.is_empty()
+                    {
+                        entry.2.push_str(args);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut msg = json!({
+        "role": "assistant",
+        "content": content,
+    });
+    if !tool_calls.is_empty() {
+        let calls: Vec<Value> = tool_calls
+            .into_iter()
+            .map(|(idx, (id, name, args))| {
+                json!({
+                    "id": if id.is_empty() { format!("call_sse_{idx}") } else { id },
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "arguments": args,
+                    }
+                })
+            })
+            .collect();
+        msg["tool_calls"] = Value::Array(calls);
+    }
+    let mut out = json!({
+        "choices": [{
+            "index": 0,
+            "message": msg,
+            "finish_reason": finish_reason.unwrap_or_else(|| "stop".to_string()),
+        }]
+    });
+    if let Some(u) = usage {
+        out["usage"] = u;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3240,6 +3690,7 @@ mod tests {
             endpoint: LocalEndpoint::default_ollama(),
             model: "ringo-coder".into(),
             window: 16_384,
+            temperature: DEFAULT_LOCAL_TEMPERATURE,
             resume: None,
             allow_writes: false,
             allow_commands: false,
@@ -3426,6 +3877,7 @@ mod tests {
             endpoint: LocalEndpoint::default_ollama(),
             model: "ringo-coder".into(),
             window: 16_384,
+            temperature: DEFAULT_LOCAL_TEMPERATURE,
             resume: None,
             allow_writes: true,
             allow_commands: true,
@@ -3544,6 +3996,7 @@ mod tests {
             endpoint: LocalEndpoint::default_ollama(),
             model: "ringo-coder".into(),
             window: 16_384,
+            temperature: DEFAULT_LOCAL_TEMPERATURE,
             resume: None,
             allow_writes: false,
             allow_commands: false,
@@ -4986,16 +5439,56 @@ mod tests {
     }
 
     #[test]
-    fn post_tool_reminder_tracks_index_without_deleting_spoofed_user_prompt() {
-        let spoofed = format!("{POST_TOOL_REMINDER_PREFIX}original prompt");
-        let mut msgs = vec![json!({"role": "user", "content": spoofed})];
-        let mut idx = None;
-        append_post_tool_reminder(&mut msgs, &mut idx, &spoofed);
-        append_post_tool_reminder(&mut msgs, &mut idx, &spoofed);
-        // Original user message at index 0 must remain intact; only 1 injected reminder exists at index 1.
-        assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0]["content"].as_str(), Some(spoofed.as_str()));
-        assert_eq!(idx, Some(1));
+    fn goal_reminder_suffix_appends_without_mutating_prior_messages() {
+        let mut result = "ok: 12 lines".to_string();
+        append_goal_reminder_suffix(&mut result, "Fix the parser bug");
+        assert!(result.starts_with("ok: 12 lines\n\n"), "{result}");
+        assert!(result.contains(POST_TOOL_REMINDER_PREFIX), "{result}");
+        assert!(result.contains("Fix the parser bug"), "{result}");
+    }
+
+    #[test]
+    fn partial_filter_suppresses_workbench_fences_and_streams_prose() {
+        let mut f = PartialFilter::default();
+        let mut shown = String::new();
+        for chunk in [
+            "Let me check ",
+            "the file.\n```do",
+            "\nopen src/lib.rs\n",
+            "```\nFound it!",
+        ] {
+            if let Some(s) = f.push(chunk) {
+                shown.push_str(&s);
+            }
+        }
+        if let Some(tail) = f.finish() {
+            shown.push_str(&tail);
+        }
+        assert_eq!(shown, "Let me check the file.\nFound it!");
+    }
+
+    #[test]
+    fn parse_sse_stream_over_chunked_reader_emits_deltas_and_usage() {
+        let sse1 = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"},\"finish_reason\":null}]}\n\n";
+        let sse2 = "data: {\"choices\":[{\"delta\":{\"content\":\"world!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
+        let wire = format!(
+            "{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            sse1.len(),
+            sse1,
+            sse2.len(),
+            sse2
+        );
+        let cursor = std::io::Cursor::new(wire.into_bytes());
+        let mut reader = BufReader::new(ChunkedReader::new(cursor));
+        let mut deltas = Vec::new();
+        let resp = parse_sse_stream(&mut reader, &mut |d| {
+            deltas.push(d.to_string());
+        })
+        .unwrap();
+        assert_eq!(deltas, vec!["Hello ", "world!"]);
+        assert_eq!(resp["choices"][0]["message"]["content"].as_str(), Some("Hello world!"));
+        assert_eq!(resp["usage"]["prompt_tokens"].as_u64(), Some(10));
+        assert_eq!(resp["usage"]["completion_tokens"].as_u64(), Some(2));
     }
 
     #[test]
