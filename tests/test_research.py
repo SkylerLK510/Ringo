@@ -979,7 +979,11 @@ class DataTest(Fixture):
         self.assertEqual(most[0], 2)
 
 
-@unittest.skipIf(os.name == 'nt', 'the fake codex is a #! script; Windows refuses the batch launcher it would need')
+needs_fake_codex = unittest.skipIf(
+    os.name == 'nt', 'the fake codex is a #! script; Windows refuses the batch launcher it would need')
+
+
+@needs_fake_codex
 class PipelineTest(Fixture):
     """The whole command with a fake Codex: each path's exact number of model calls."""
 
@@ -1158,6 +1162,7 @@ class AttachmentTest(Fixture):
         self.page('/spec', html(f'Rule: {QUOTE}', 'Text that makes the page long enough to count.'))
         return json.dumps(self.source('/spec'))
 
+    @needs_fake_codex
     def test_pictures_and_text_shape_the_question_and_are_never_evidence(self):
         args = self.attach(('a, b.png', PNG), ('notes.md', b'Our notes say clients retry five times, see src/retry.py.'))
         write = self.answer('E1')
@@ -1177,6 +1182,7 @@ class AttachmentTest(Fixture):
         self.assertIn('- notes.md: read in full', out.report)
         self.assertNotIn('notes', json.dumps(json.loads((out.trace / 'evidence.json').read_text())))
 
+    @needs_fake_codex
     def test_a_brief_without_files_is_sent_as_before(self):
         out = self.research(self.good(), self.answer())
         self.assertEqual(out.code, 0)
@@ -1187,6 +1193,7 @@ class AttachmentTest(Fixture):
         write['blocks'].append({'type': 'attached', 'text': 'Nothing was attached.'})
         self.assertEqual(self.research(self.good(), write).summary['outcome'], 'write_rejected')
 
+    @needs_fake_codex
     def test_a_missing_note_loses_only_the_note(self):
         out = self.research(self.good(), self.answer(), args=self.attach(('a.png', PNG)))
         self.assertEqual(out.code, 0, out.report)
@@ -1195,6 +1202,7 @@ class AttachmentTest(Fixture):
         self.assertEqual((out.code, out.summary['outcome'], out.summary['calls']), (1, 'evidence_failure', 1))
         self.assertIn('A cat.', out.report)
 
+    @needs_fake_codex
     def test_a_long_file_is_cut_and_the_report_says_so(self):
         args = self.attach(('long.txt', b'word ' * 20_000), ('short.txt', b'short text'))
         out = self.research(self.good(), self.answer(), args=args)
@@ -1219,9 +1227,14 @@ class AttachmentTest(Fixture):
                 out = self.research(self.good(), self.answer(), args=args)
                 self.assertEqual((out.code, out.calls), (2, []))
                 self.assertIn(why, out.report)
+
+    @needs_fake_codex
+    def test_a_credential_goes_along_when_the_owner_allows_it(self):
+        secret = b'token ghp_' + b'a' * 30
         out = self.research(self.good(), self.answer(), args=self.attach(('env.txt', secret)) + ['--allow-private-search'])
         self.assertEqual(out.code, 0, out.report)
 
+    @needs_fake_codex
     def test_pictures_need_a_codex_that_takes_them(self):
         out = self.research(self.good(), self.answer(), args=self.attach(('a.png', PNG)), env={'FAKE_NO_IMAGE': '1'})
         self.assertEqual((out.code, out.summary['outcome'], out.calls), (2, 'unavailable', []))
